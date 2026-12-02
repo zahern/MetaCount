@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "metacountregressor"
 dynamic = ["version"]
-description = "JAX-first hierarchical search and fitting for count, CMF, duration, linear, and survival models."
+description = "JAX-first hierarchical model search and fitting for count, CMF, duration, linear, survival, Tobit, and multivariate models."
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { file = "LICENSE.txt" }
 requires-python = ">=3.10"

@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "metacountregressor"
 dynamic = ["version"]
-description = "JAX-first hierarchical search and fitting for count, CMF, duration, linear, and pavement CLR models."
+description = "JAX-first hierarchical model search and fitting for count, CMF, duration, linear, survival, Tobit, multivariate, and pavement models."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-  # JAX ecosystem — required for all model fitting and search
+  # JAX ecosystem - required for all model fitting and search
   # Lower bounds only so this stays compatible with SearchLibrium
   # (numpy>=2.0,<3, jax>=0.4.30) and HPC `zigenv` (numpy 2.3.x, jax 0.11.x).
   "jax>=0.4.30",
