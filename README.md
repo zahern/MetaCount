@@ -1,19 +1,28 @@
-﻿# metacountregressor
+# metacountregressor
 
-A JAX-first Python package for hierarchical model fitting and metaheuristic-driven model structure search.  Supports count, CMF, duration, and linear models with random parameters, latent classes, zero-inflation, and heterogeneity in means â€” all with one unified API.
+A JAX-first Python package for hierarchical model fitting and metaheuristic-driven model structure search.  Supports count, CMF, duration, and linear models with random parameters, latent classes, zero-inflation, and heterogeneity in means - all with one unified API.
 
 ---
 
-## Table of Contents
+## How to use this page
 
-- [Install](#install)
-- [Experiment copilot CLI](#experiment-copilot-cli)
-- [Tutorials & resources](#tutorials--resources)
-- [Quick Start](#quick-start)
+Five steps, in order. Everything after them is reference.
+
+| In order | Section | You end up with |
+| --- | --- | --- |
+| 1 | [Install](#install) | the package importable |
+| 2 | [Tutorials & resources](#tutorials--resources) | notebooks on disk |
+| 3 | [Quick start](#quick-start) | a fitted specification and its BIC |
+| 4 | [Where your run's results appear](#where-your-runs-results-appear) | one JSON per run |
+| 5 | [Use your own data](#use-your-own-data) | your data fitted |
+
+Reference:
+
 - [What the package does](#what-the-package-does)
 - [Data loaders](#data-loaders)
 - [ExperimentBuilder API](#experimentbuilder-api)
 - [ModelConstraints API](#modelconstraints-api)
+- [Bayesian Compilation](#bayesian-compilation)
 - [Role codes](#role-codes)
 - [Search algorithms](#search-algorithms)
 - [Model families](#model-families)
@@ -22,9 +31,9 @@ A JAX-first Python package for hierarchical model fitting and metaheuristic-driv
   - [Duration models](#duration-models)
   - [Linear models](#linear-models)
 - [Latent class models](#latent-class-models)
-- [Output and saving results](#output-and-saving-results)
 - [Help system](#help-system)
 - [Running on HPC clusters](#running-on-hpc-clusters)
+- [Common validation errors](#common-validation-errors)
 - [Getting help](#getting-help)
 
 ---
@@ -42,7 +51,15 @@ Quick import check:
 python -c "from metacountregressor import __version__, load_example16_3_raw_data; print(__version__, load_example16_3_raw_data().shape)"
 ```
 
-### Experiment copilot CLI
+To work on the package itself, install the checkout in editable mode:
+
+```bash
+python -m pip install -e .
+```
+
+The PyPI install above is the normal user path.
+
+### Optional: let the copilot wizard write the specification
 
 From version **1.0.216**, the installed package includes an interactive
 experiment-setup wizard. No separate `metacount-copilot` package is needed:
@@ -70,7 +87,7 @@ python -m metacountregressor.copilot
 ### GPU acceleration (optional)
 
 The package runs on CPU out of the box and **automatically uses a GPU when
-JAX can see one** â€” no code changes required.  Install the CUDA flavour of
+JAX can see one** - no code changes required.  Install the CUDA flavour of
 JAX instead of the CPU wheel:
 
 ```bash
@@ -90,9 +107,9 @@ Behaviour and controls:
 | Concern | Default | Override |
 | ------- | ------- | -------- |
 | Platform choice | Auto-detect (GPU if visible, else CPU) | `METACOUNT_JAX_PLATFORM=cpu\|gpu\|tpu` or `configure_jax(platform='cpu')` |
-| Float precision | float64 enabled (required by the estimators) | â€” |
-| GPU memory | Grows on demand â€” safe for shared clusters (XLA's default grabs ~75% of VRAM up front) | `METACOUNT_GPU_PREALLOCATE=1` for exclusive nodes |
-| GPU out-of-memory | Fits transparently retry once after clearing JAX caches, then fall back to the CPU device instead of crashing the search | â€” |
+| Float precision | float64 enabled (required by the estimators) | - |
+| GPU memory | Grows on demand - safe for shared clusters (XLA's default grabs ~75% of VRAM up front) | `METACOUNT_GPU_PREALLOCATE=1` for exclusive nodes |
+| GPU out-of-memory | Fits transparently retry once after clearing JAX caches, then fall back to the CPU device instead of crashing the search | - |
 
 Transient GPU failures never poison a structure search: candidate structures
 that fail *only* because of device memory are retried, not blacklisted.
@@ -106,7 +123,7 @@ Everything you need to learn the package in one place.
 ### Bundled notebook tutorials
 
 Six tutorial notebooks ship **inside the wheel** and use the bundled
-Example 16-3 crash-frequency dataset, so every cell runs out of the box â€”
+Example 16-3 crash-frequency dataset, so every cell runs out of the box -
 no need to source your own data. Copy them into your working directory:
 
 ```python
@@ -117,9 +134,9 @@ get_templates()          # copies all six .ipynb files to the current folder
 | # | Notebook | What you learn | Time |
 | --- | -------- | -------------- | ---- |
 | 00 | [00_quickstart.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/00_quickstart.ipynb) | Install, load bundled data, first search run end-to-end | ~10 min |
-| 01 | [01_crash_frequency_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) | Mixed Negative Binomial search â€” constraints, roles, re-fit with more draws | ~20 min |
-| 02 | [02_latent_class_fc_validation.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) | 2-class latent class model â€” fit, extract class probabilities, validate against functional class | ~20 min |
-| 03 | [03_cmf_aadt_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) | CMF model â€” baseline + AADT-interaction structure search | ~20 min |
+| 01 | [01_crash_frequency_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) | Mixed Negative Binomial search - constraints, roles, re-fit with more draws | ~20 min |
+| 02 | [02_latent_class_fc_validation.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) | 2-class latent class model - fit, extract class probabilities, validate against functional class | ~20 min |
+| 03 | [03_cmf_aadt_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) | CMF model - baseline + AADT-interaction structure search | ~20 min |
 | 04 | [04_linear_speed_prediction.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb) | Gaussian linear model search (platform speed prediction) | ~20 min |
 | 05 | [05_batch_script_tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb) | Batch scripts, parallel seeds, PBS/SLURM HPC job templates, result collection | ~30 min |
 
@@ -135,9 +152,16 @@ jupyter lab   # after get_templates(), the notebooks are in your working directo
 | -------- | ------ | ---- |
 | Hierarchical CMF tutorial (full worked analysis) | Python script | [examples/manual_hierarchical_cmf_tutorial.py](https://github.com/zahern/MetaCount/blob/master/metacountregressor/examples/manual_hierarchical_cmf_tutorial.py) |
 | Hierarchical CMF narrative guide | Markdown | [examples/TUTORIAL_HIERARCHICAL_CMF.md](https://github.com/zahern/MetaCount/blob/master/metacountregressor/examples/TUTORIAL_HIERARCHICAL_CMF.md) |
-| General tutorial (search â†’ fit â†’ interpret) | Jupyter notebook | [Tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/Tutorial.ipynb) |
+| General tutorial (search -> fit -> interpret) | Jupyter notebook | [Tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/Tutorial.ipynb) |
 | Batch / HPC workflow deep dive | Jupyter notebook | [Tutorial_Batch.ipynb](https://github.com/zahern/MetaCount/blob/master/Tutorial_Batch.ipynb) |
 | Batch / HPC workflow deep dive | Markdown | [Tutorial_Batch.md](https://github.com/zahern/MetaCount/blob/master/Tutorial_Batch.md) |
+| CMF vs count, for a non-technical audience | Notebook | [cmf_vs_count_general_audience.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/cmf_vs_count_general_audience.ipynb) |
+| CMF vs count, slide deck | Markdown | [cmf_vs_count_comparison_slides.md](https://github.com/zahern/MetaCount/blob/master/metacountregressor/cmf_vs_count_comparison_slides.md) |
+
+Export the slide deck to PDF with
+`npx @marp-team/marp-cli cmf_vs_count_comparison_slides.md --pdf --allow-local-files`,
+or render it with Quarto:
+`quarto render cmf_vs_count_comparison_slides.md --to beamer`.
 
 ### Built-in help system (no internet needed)
 
@@ -151,7 +175,7 @@ get_help()                    # list all available topics
 
 | Topic | Contents |
 | ----- | -------- |
-| `get_help('roles')` | Role-code reference (0â€“8) and random-parameter distributions |
+| `get_help('roles')` | Role-code reference (0-8) and random-parameter distributions |
 | `get_help('constraints')` | Full `ModelConstraints` API with examples |
 | `get_help('metaheuristics')` | SA / DE / HS comparison and tuning parameters |
 | `get_help('crash_frequency')` | End-to-end count-model workflow |
@@ -170,7 +194,9 @@ get_help()                    # list all available topics
 
 ---
 
-## Quick Start
+## Quick start
+
+You do not need the reference dataset, a source checkout, an HPC account, or PBS to start.
 
 ```python
 import numpy as np
@@ -182,12 +208,12 @@ from metacountregressor import (
     get_help,
 )
 
-# â”€â”€ 1. Load the bundled crash-frequency dataset â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# 1. Load the bundled crash-frequency dataset
 df = load_example16_3_model_data()
 exposure = df['LENGTH'] * df['AADT'] * 365 / 1e8
 df['OFFSET'] = np.log(exposure.clip(lower=1e-9))
 
-# â”€â”€ 2. Build constraints â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# 2. Build constraints
 c = (
     ModelConstraints()
     .force_include('OFFSET')
@@ -197,12 +223,12 @@ c = (
     .mutual_exclusion(['SPEED', 'CURVES'])   # at most one active at a time
 )
 
-# â”€â”€ 3. Create the experiment â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# 3. Create the experiment
 builder = ExperimentBuilder(df, id_col='ID', y_col='FREQ', offset_col='OFFSET')
 builder.describe()              # print data summary
 get_help('crash_frequency')     # print end-to-end workflow guide
 
-# â”€â”€ 4. Build the structure evaluator â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# 4. Build the structure evaluator
 evaluator = builder.build_evaluator(
     variables=['AADT', 'LENGTH', 'SPEED', 'CURVES', 'URB', 'AVEPRE'],
     constraints=c,
@@ -211,7 +237,7 @@ evaluator = builder.build_evaluator(
     R=200,
 )
 
-# â”€â”€ 5. Run the search â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# 5. Run the search
 result = builder.run(
     evaluator,
     algo='sa',          # 'sa' | 'de' | 'hs'
@@ -222,12 +248,70 @@ result = builder.run(
 print('Best BIC:', result['best_score'])
 print('Saved to:', result.get('saved_to'))
 
-# â”€â”€ 6. Re-fit with more draws â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# 6. Re-fit with more draws
 fit = builder.fit_manual_model(manual_spec=result['model_spec'], model='nb', R=500)
 print(fit)
 ```
 
-### Use your own data
+## Where your run's results appear
+
+A search keeps its result in memory until you give it somewhere to write. Pass a `SearchOutputConfig` to `run()` (or to `run_search()`) and every run writes one JSON file:
+
+```python
+from metacountregressor import SearchOutputConfig
+
+output_config = SearchOutputConfig(
+    output_dir='results',
+    experiment_name='example16_3_count',
+    search_description='NB count search on Example 16-3',
+    save_json=True,
+)
+result = builder.run(evaluator, algo='sa', max_iter=2000, output_config=output_config)
+print(result['saved_to'])   # results/example16_3_count_count_sa_20261120_161500.json
+```
+
+The file is written to `output_dir` as `<experiment_name>_<family>_<algorithm>_<timestamp>.json` and holds:
+
+- `config` - the output configuration, including the experiment name and description
+- `family` and `algorithm` - which model family and search ran
+- `metadata` - hyperparameters used, candidate variables, elapsed time
+- `result` - the normalized result payload, including `best_score` (BIC) and the best specification
+
+`result['saved_to']` is the path just written. Without `output_config` nothing is saved and the run exists only in memory. To rank the runs in a folder afterwards:
+
+```python
+import json, pathlib
+
+runs = [json.loads(p.read_text()) for p in pathlib.Path('results').glob('*.json')]
+best = min(runs, key=lambda run: run['result']['best_score'])
+print(best['result']['best_score'], best['algorithm'], best['config']['experiment_name'])
+```
+
+A long search survives a walltime kill by setting `checkpoint_every` (for example `checkpoint_every=200`). The incumbent is written atomically to `<experiment_name>_checkpoint.json` during the search, and `checkpoint["best_decision"]` from that file can be passed as `init_solutions` to warm-start a rerun.
+
+### Exporting fitted output to Markdown or Marp slides
+
+`print_coefficients(fit)` returns the coefficient table as a `DataFrame`, so
+the same numbers can go straight into a notebook, a Markdown table, or a Marp
+deck:
+
+```python
+from pathlib import Path
+
+coef_df = builder.print_coefficients(fit)
+slide_dir = Path('results/slide_assets')
+slide_dir.mkdir(parents=True, exist_ok=True)
+(slide_dir / 'fit_coefficients.md').write_text(
+    coef_df.to_markdown(index=False), encoding='utf-8')
+(slide_dir / 'fit_coefficients.html').write_text(
+    coef_df.to_html(index=False), encoding='utf-8')
+```
+
+The `00_quickstart` and `05_batch_script_tutorial` notebooks use this pattern.
+
+---
+
+## Use your own data
 
 Keep the Quick Start structure and change only the data mapping:
 
@@ -235,7 +319,7 @@ Keep the Quick Start structure and change only the data mapping:
 | --- | --- |
 | `load_example16_3_model_data()` | `pd.read_csv('my_segments.csv')` |
 | `id_col='ID'` | your row-identifier column |
-| `y_col='FREQ'` | your outcome column (counts, durations, speedsâ€¦) |
+| `y_col='FREQ'` | your outcome column (counts, durations, speeds...) |
 | `offset_col='OFFSET'` | your log-exposure column, or `None` |
 | `group_id_col='FC'` | your grouping column, or `None` |
 | `variables=[...]` | your candidate predictor columns |
@@ -255,8 +339,8 @@ builder = ExperimentBuilder(
 builder.describe()   # check column types before searching
 ```
 
-For a first run on your data, keep the search small â€” `default_roles=[0, 1, 2]`,
-`R=50`, `max_iter=20` â€” then refit the winning specification with a larger
+For a first run on your data, keep the search small - `default_roles=[0, 1, 2]`,
+`R=50`, `max_iter=20` - then refit the winning specification with a larger
 `R` for final standard errors. Pick the worked notebook matching your outcome
 from [Tutorials & resources](#tutorials--resources) and mirror its constraint
 block.
@@ -267,9 +351,9 @@ block.
 
 `metacountregressor` solves two related problems:
 
-1. **Structure search** â€” automatically discover which variables to include, whether each coefficient should be fixed or random, and whether the model needs latent classes, zero-inflation, or heterogeneity in means.  The search is driven by metaheuristic algorithms (SA, DE, HS) that minimise BIC.
+1. **Structure search** - automatically discover which variables to include, whether each coefficient should be fixed or random, and whether the model needs latent classes, zero-inflation, or heterogeneity in means.  The search is driven by metaheuristic algorithms (SA, DE, HS) that minimise BIC.
 
-2. **Model estimation** â€” fit the discovered (or manually specified) model structure using JAX-accelerated simulation-based maximum likelihood with Halton draws.
+2. **Model estimation** - fit the discovered (or manually specified) model structure using JAX-accelerated simulation-based maximum likelihood with Halton draws.
 
 The same API handles crash-frequency count models, CMF (Crash Modification Factor) models, duration models, and linear (Gaussian) models.
 
@@ -317,12 +401,21 @@ from metacountregressor import ExperimentBuilder
 
 builder = ExperimentBuilder(
     df=df,
-    id_col='ID',           # required â€” observation identifier
-    y_col='FREQ',          # required â€” outcome variable
-    offset_col='OFFSET',   # optional â€” log-exposure offset (count models)
-    group_id_col='FC',     # optional â€” group/panel identifier
+    id_col='ID',           # required - observation identifier
+    y_col='FREQ',          # required - outcome variable
+    offset_col='OFFSET',   # optional - log-exposure offset (count models)
+    group_id_col='FC',     # optional - group/panel identifier
 )
 ```
+
+### Which arguments can be `None`
+
+In `ExperimentBuilder(...)`, `id_col` and `y_col` are required; `offset_col` and
+`group_id_col` accept `None`. In `build_evaluator(...)`, `variables`,
+`fixed_override`, `membership_override`, `exclude` and `default_roles` are all
+optional: leave one out and the builder uses every candidate column, no
+per-variable override, or the family default. In the CMF helpers, `offset_col`,
+`group_id_col` and `variables` accept `None`.
 
 ### Key methods
 
@@ -360,6 +453,19 @@ evaluator = builder.build_evaluator(
     budget_col='AADT',
 )
 ```
+
+Per-variable role restrictions, without building a `ModelConstraints` object:
+
+```python
+evaluator = builder.build_evaluator(
+    variables=['AADT', 'SPEED', 'URB'],
+    fixed_override={'AADT': [1]},          # AADT restricted to role 1
+    membership_override={'URB': [7, 8]},   # URB restricted to membership roles
+)
+```
+
+`R` trades time for accuracy: a small `R` (50) is enough to rank structures
+during the search, and a large `R` (500) is for the final standard errors.
 
 ---
 
@@ -453,7 +559,7 @@ get_help('constraints')
 | `4` | Grouped | Group-level random effect (shared within group) |
 | `5` | Heterogeneity | Explains variation in random-parameter means |
 | `6` | Zero Inflation | Enters the zero-inflation probability equation |
-| `7` | Membership only | Drives latent-class probability â€” not the outcome |
+| `7` | Membership only | Drives latent-class probability - not the outcome |
 | `8` | Membership + Fixed | Drives class membership AND has class-specific outcome effect |
 
 Random-parameter distributions: `normal`, `lognormal`, `triangular`, `uniform`.
@@ -468,9 +574,10 @@ get_help('roles')   # full reference with examples
 
 | Alias | Algorithm | Best for |
 | ----- | --------- | -------- |
-| `'sa'` | Simulated Annealing | Robust default â€” escapes local minima via cooling schedule |
-| `'de'` | Differential Evolution | Thorough population-based search â€” use when SA converges early |
-| `'hs'` | Harmony Search | Fast initial convergence â€” good for a quick first pass |
+| `'sa'` | Simulated Annealing | Robust default - escapes local minima via cooling schedule |
+| `'de'` | Differential Evolution | Thorough population-based search - use when SA converges early |
+| `'hs'` | Harmony Search | Fast initial convergence - good for a quick first pass |
+| `'hc'` | Hill Climbing | Greedy local search |
 
 ```python
 # Run the same evaluator with different algorithms
@@ -541,6 +648,56 @@ fit = cmf.fit_best_model(search, final_R=500)
 cmf.print_report(search, fit)
 ```
 
+#### Manual CMF specification
+
+```python
+from metacountregressor import CMFExperimentBuilder
+
+cmf_builder = CMFExperimentBuilder(
+    df=df,
+    y_col='FREQ',
+    aadt_col='AADT',
+    baseline_vars=['URB', 'ACCESS'],
+    local_vars=['CURVES', 'SLOPE'],
+)
+
+manual_cmf_spec = cmf_builder.make_manual_cmf_spec(
+    baseline_fixed=['URB'],
+    baseline_correlated=['ACCESS'],
+    local_random=['CURVES'],
+    local_correlated=['SLOPE'],
+    hetro_in_means=['AVEPRE'],
+    zi_terms=['INTECHAG'],
+    membership_terms=['FC_ENCODED'],
+    dispersion=1,
+    latent_classes=2,
+)
+
+cmf_fit = cmf_builder.fit_manual_cmf_model(
+    id_col='ID',
+    offset_col='OFFSET',
+    group_id_col='FC',
+    manual_spec=manual_cmf_spec,
+    model='nb',
+    R=200,
+)
+```
+
+#### Legacy GA route
+
+`cmf_driver='ga'` selects the classic GA search instead of the default
+`'jax_count'` architecture:
+
+```python
+legacy_cmf = builder.build_evaluator(
+    model_family='cmf',
+    cmf_driver='ga',
+    aadt_col='AADT',
+    baseline_vars=['URB', 'ACCESS'],
+    local_vars=['CURVES', 'SLOPE'],
+)
+```
+
 ```python
 get_help('cmf')   # full workflow guide
 ```
@@ -565,6 +722,29 @@ fit = duration_builder.fit_manual_model(manual_spec=result['model_spec'],
                                         model='lognormal', R=500)
 ```
 
+#### Time until the next speeding vehicle
+
+```python
+from metacountregressor import load_example_platform_gap_duration_data
+
+gap_df = load_example_platform_gap_duration_data()
+gap_builder = ExperimentBuilder(
+    df=gap_df, id_col='PLATFORM_ID', y_col='DURATION_UNTIL_NEXT_SPEEDING')
+
+evaluator = gap_builder.build_evaluator(
+    variables=['PRECEDING_VEHICLE_SPEED', 'FOLLOWING_VEHICLE_SPEED',
+               'POSTED_SPEED', 'PLATFORM_HEIGHT', 'PLATFORM_WIDTH',
+               'APPROACH_VOLUME'],
+    model_family='duration',
+    budget_col='POSTED_SPEED',
+    default_roles=[0, 1, 2, 3, 4, 5, 7, 8],
+    max_latent_classes=2, R=200,
+)
+result = gap_builder.run(evaluator, algo='sa', max_iter=1500, seed=22)
+fit = gap_builder.fit_manual_model(
+    manual_spec=result['model_spec'], model='lognormal', R=200)
+```
+
 ### Linear models
 
 ```python
@@ -584,6 +764,27 @@ evaluator = speed_builder.build_evaluator(
 result = speed_builder.run(evaluator, algo='sa', max_iter=500, seed=42)
 fit = speed_builder.fit_manual_model(manual_spec=result['model_spec'],
                                      model='gaussian', R=500)
+```
+
+#### Speed relative to a platform
+
+`load_example_platform_speed_data()` also carries `RELATIVE_SPEED` and
+`PLATFORM_TYPE`, which suit a mixed-effects style model of speed relative to
+the platform:
+
+```python
+platform_df = load_example_platform_speed_data()
+platform_builder = ExperimentBuilder(
+    df=platform_df, id_col='PLATFORM_ID', y_col='RELATIVE_SPEED',
+    offset_col=None, group_id_col='PLATFORM_TYPE')
+
+evaluator = platform_builder.build_evaluator(
+    variables=['DIST_TO_PLATFORM', 'POSTED_SPEED', 'APPROACH_ACCEL',
+               'PLATFORM_HEIGHT', 'PLATFORM_WIDTH', 'AT_PLATFORM'],
+    model_family='linear',
+    default_roles=[0, 1, 2, 3, 4, 5, 7, 8],
+    max_latent_classes=2, R=200,
+)
 ```
 
 ---
@@ -652,40 +853,6 @@ get_help('latent_class')   # full workflow guide
 
 ---
 
-## Output and saving results
-
-```python
-from metacountregressor import SearchOutputConfig
-
-output_config = SearchOutputConfig(
-    output_dir='results',
-    experiment_name='example16_3_count',
-    search_description='NB count model search on Example 16-3',
-    save_json=True,
-)
-
-result = builder.run(evaluator, algo='sa', max_iter=2000,
-                     output_config=output_config)
-print('Saved to:', result.get('saved_to'))
-```
-
-Each saved JSON contains: experiment name, description, model family, algorithm, best BIC, and the best structural specification.
-
-Collect results from multiple runs:
-
-```python
-import json, pathlib
-
-results = sorted(
-    [json.load(open(f)) for f in pathlib.Path('results').glob('*.json')],
-    key=lambda r: r.get('best_score', float('inf'))
-)
-print('Best BIC:', results[0]['best_score'])
-print('Algorithm:', results[0]['algorithm'])
-```
-
----
-
 ## Help system
 
 The package includes a built-in interactive help system:
@@ -711,7 +878,7 @@ get_help('batch')             # batch script and HPC guide
 
 ### Automatic walltime detection
 
-On PBS/Torque or SLURM, the package reads the scheduler walltime automatically and uses it as a `max_time` limit â€” the search stops cleanly before the job is killed.
+On PBS/Torque or SLURM, the package reads the scheduler walltime automatically and uses it as a `max_time` limit - the search stops cleanly before the job is killed.
 
 | Scheduler | Environment variable | Format |
 | --------- | ------------------- | ------ |
@@ -769,9 +936,22 @@ get_help('batch')   # inline guide
 
 ---
 
+## Common validation errors
+
+The package raises clear errors rather than fitting something wrong:
+
+- a column named in `id_col`, `y_col`, `offset_col`, `group_id_col`,
+  `variables` or a constraint that does not exist in the data
+- family-specific arguments passed to the wrong family
+- a CMF specification without `aadt_col`, `baseline_vars` or `local_vars`
+- CMF data with non-positive `AADT`
+- latent-class probabilities requested from a single-class fit
+
+---
+
 ## Getting help
 
-- Revisit the [Tutorials & resources](#tutorials--resources) section â€” the six bundled notebooks cover the full API surface with runnable examples.
+- Revisit the [Tutorials & resources](#tutorials--resources) section - the six bundled notebooks cover the full API surface with runnable examples.
 - Ask the package itself: `get_help()` lists every built-in guide.
 - Found a bug or want a feature? Open an issue at [github.com/zahern/MetaCount/issues](https://github.com/zahern/MetaCount/issues).
 

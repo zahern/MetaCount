@@ -39,7 +39,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    # Core scientific stack — lower bounds only (plus generous major guards)
+    # Core scientific stack - lower bounds only (plus generous major guards)
     # so this stays installable alongside SearchLibrium (numpy>=2.0,<3,
     # scipy>=1.10, jax>=0.4.30) and the HPC `zigenv` env (numpy 2.3.x,
     # scipy 1.15.x, jax 0.11.x, pandas 3.x, psutil 7.x, rich 14.x, ...).
@@ -84,7 +84,7 @@ gpu = [
     "jax[cuda12]>=0.4.30",
     "jaxlib[cuda12]>=0.4.30",
 ]
-# GIS / spatial helpers — not imported by core code; install only if needed.
+# GIS / spatial helpers - not imported by core code; install only if needed.
 # Upper bounds intentionally generous so zigenv (geopandas 1.1.x,
 # xarray 2025.10.x, pyarrow 22.x) satisfies them.
 gis = [
