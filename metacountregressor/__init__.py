@@ -197,6 +197,22 @@ __all__ = [
     "AFT_FAMILIES",
     "PH_FAMILIES",
     "ALL_SURVIVAL_FAMILIES",
+    # Sparse risk surfaces (metacountregressor.sparse)
+    "RiskPredictor",
+    "RiskPanel",
+    "PanelGeometry",
+    "FeatureContract",
+    "SparseBayesianRegressor",
+    "SparseSolver",
+    "quick_sparsity_path",
+    "VariantRunner",
+    "Variant",
+    "VariantOutput",
+    "BootstrapEnsemble",
+    "SparseVariantFactory",
+    "PanelVariantFactory",
+    "run_variants",
+    "build_fixture_dataframe",
 ]
 
 _EXPORTS = {
@@ -360,6 +376,22 @@ _EXPORTS = {
     "compare_pavement_coefficients": ("pavement_bayes", "compare_coefficients"),
     "compare_pavement_outcomes": ("pavement_bayes", "compare_outcomes"),
     "make_pavement_bayes_report": ("pavement_bayes", "make_bayes_report"),
+    # Sparse risk surfaces
+    "RiskPredictor": ("sparse", "RiskPredictor"),
+    "RiskPanel": ("sparse", "RiskPanel"),
+    "PanelGeometry": ("sparse", "PanelGeometry"),
+    "FeatureContract": ("sparse", "FeatureContract"),
+    "SparseBayesianRegressor": ("sparse", "SparseBayesianRegressor"),
+    "SparseSolver": ("sparse", "SparseSolver"),
+    "quick_sparsity_path": ("sparse", "quick_sparsity_path"),
+    "VariantRunner": ("sparse", "VariantRunner"),
+    "Variant": ("sparse", "Variant"),
+    "VariantOutput": ("sparse", "VariantOutput"),
+    "BootstrapEnsemble": ("sparse", "BootstrapEnsemble"),
+    "SparseVariantFactory": ("sparse", "SparseVariantFactory"),
+    "PanelVariantFactory": ("sparse", "PanelVariantFactory"),
+    "run_variants": ("sparse", "run_variants"),
+    "build_fixture_dataframe": ("sparse", "build_fixture_dataframe"),
 }
 
 _LEGACY_EXPORTS = {

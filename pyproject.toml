@@ -47,6 +47,7 @@ dependencies = [
     "numpy>=1.26.4,<3",
     "scipy>=1.11,<2",
     "pandas>=2.1,<4",
+    "joblib>=1.3",
     "psutil>=5.9",
     "scikit-learn>=1.3,<2",
     "statsmodels>=0.14,<1",
@@ -67,7 +68,7 @@ dependencies = [
     # pyproj, openmatrix, larch, ortools, rich, typer, pyarrow, xarray,
     # tables) are NOT imported anywhere in the package (verified 2026-09-07:
     # only numpy/scipy/pandas/sklearn/statsmodels/matplotlib/seaborn/jax/
-    # jaxopt/psutil/texttable/latextable are imported). They live in
+    # jaxopt/psutil/joblib/texttable/latextable are imported). They live in
     # [project.optional-dependencies] so `pip install metacountregressor`
     # does not force them onto zigenv / SearchLibrium envs.
 ]
@@ -161,6 +162,7 @@ metacountregressor = [
     "data/*.csv",
 ]
 "metacountregressor.copilot" = ["README.md"]
+"metacountregressor.sparse" = ["README.md"]
 "metacountregressor.copilot.delphos" = ["README.md"]
 
 [tool.setuptools.packages.find]
