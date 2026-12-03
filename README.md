@@ -943,6 +943,24 @@ spec = load_book_latent_class_spec()
 fit = builder.fit_manual_model(manual_spec=spec, model='nb', R=200)
 ```
 
+### Sparse risk surfaces
+
+`metacountregressor.sparse` fits one sparse ARD regressor per (post, bucket)
+panel from attendance, kickoff-time, calendar and fixture-type covariates, and
+keeps the exact `(fixtures, posts, buckets)` shape through fitting, prediction,
+leave-one-out validation and posterior sampling.
+
+```python
+from metacountregressor import RiskPredictor
+
+predictor = RiskPredictor(posts_df=posts, n_buckets=28)
+predictor.fit(fixtures_df, risk_panel)
+risk, std = predictor.predict_panel(fixture_specs, return_std=True)
+```
+
+`example_sparse_risk_prediction.py` runs a complete synthetic example end to
+end.
+
 ### Bayesian compilation
 
 The Bayesian compiler preserves the selected structure and rebuilds its
