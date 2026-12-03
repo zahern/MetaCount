@@ -48,6 +48,8 @@ def state_from_mapping(
         role = str(cfg.get("role", "fixed"))
         transform = str(cfg.get("transform", spec.default_transform))
         dist = str(cfg.get("distribution", spec.default_distribution))
+        membership_class = int(cfg.get("membership_class", 0))
+        outcome_class = int(cfg.get("outcome_class", 0))
         terms.append(
             ModelTerm(
                 variable=spec.name,
@@ -56,6 +58,8 @@ def state_from_mapping(
                 distribution=dist,
                 block=spec.block,
                 active=role != "excluded",
+                outcome_class=outcome_class,
+                membership_class=membership_class,
             )
         )
     state = CountModelState(
@@ -83,6 +87,23 @@ def action_sequence(env: DelphosCountEnv, target: CountModelState) -> List[Actio
         if tgt.active and tgt.role in RANDOM_ROLES:
             if tgt.distribution != cur.distribution:
                 actions.append(Action("dist", i, tgt.distribution))
+        if (
+            tgt.active
+            and tgt.role in ("fixed", "random_ind", "random_cor",
+                             "membership_fixed")
+            and env.space.max_latent_classes > 1
+            and int(tgt.outcome_class) != int(cur.outcome_class)
+        ):
+            actions.append(Action("class", i, str(int(tgt.outcome_class))))
+        if (
+            tgt.active
+            and tgt.role in ("membership", "membership_fixed")
+            and env.space.max_latent_classes > 1
+            and int(tgt.membership_class) != int(cur.membership_class)
+        ):
+            actions.append(
+                Action("membership", i, str(int(tgt.membership_class)))
+            )
     if env.space.allow_dispersion and int(target.dispersion) != int(start.dispersion):
         actions.append(Action("dispersion", -1, "toggle"))
     if (

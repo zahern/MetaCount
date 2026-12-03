@@ -52,10 +52,19 @@ class ModelTerm:
     distribution: str = "normal"
     block: str = "outcome"
     active: bool = False
+    # Outcome class mask: 0 = all classes, 1 = class 1, ..., C = class C.
+    outcome_class: int = 0
+    # For membership roles: 0 = all non-reference classes, 1 = class 2,
+    # ..., C-1 = class C.  Ignored for non-membership roles.
+    membership_class: int = 0
 
     def __post_init__(self) -> None:
         if self.role not in ROLE_CODES:
             raise ValueError(f"unknown role {self.role!r}")
+        if self.outcome_class < 0:
+            object.__setattr__(self, "outcome_class", 0)
+        if self.membership_class < 0:
+            object.__setattr__(self, "membership_class", 0)
         if self.role == "excluded" and self.active:
             object.__setattr__(self, "active", False)
         if self.role != "excluded" and not self.active:
@@ -176,7 +185,24 @@ class CountModelState:
         )
 
     def derived_family(self) -> str:
-        """Human-readable model family implied by the state."""
+        """Human-readable model family implied by the state.
+
+        Count/CMF models keep the Poisson/NB + random-parameter notation.
+        The other JAX families (linear, duration, tobit, survival/hazard)
+        have no NB dispersion bit, so reporting them as "poisson" was
+        misleading; use the declared family label instead.
+        """
+        family = str(self.family or "count").lower()
+        if family not in {"count", "cmf", ""}:
+            base = family
+            if self.latent_classes > 1:
+                base = f"lc{self.latent_classes}_{base}"
+            if self.has_random:
+                base = f"rp_{base}"
+            if self.has_zi:
+                base = f"zi_{base}"
+            return base
+
         base = "nb" if self.dispersion else "poisson"
         if self.latent_classes > 1:
             base = f"lc{self.latent_classes}_{base}"
@@ -184,7 +210,7 @@ class CountModelState:
             base = f"rp_{base}"
         if self.has_zi:
             base = f"zi_{base}"
-        if self.family == "cmf":
+        if family == "cmf":
             base = f"cmf_{base}"
         return base
 
@@ -198,6 +224,11 @@ class CountModelState:
                     t.distribution if t.role in RANDOM_ROLES else "",
                     t.block,
                     bool(t.active),
+                    t.outcome_class
+                    if t.role in ("fixed", "random_ind", "random_cor",
+                                  "membership_fixed") else 0,
+                    t.membership_class
+                    if t.role in ("membership", "membership_fixed") else 0,
                 )
                 for t in self.terms
             ),
@@ -216,8 +247,17 @@ class CountModelState:
             lines.append("  (no active terms)")
         for t in active[:max_terms]:
             dist = f" ~ {t.distribution}" if t.role in RANDOM_ROLES else ""
+            mem = ""
+            if t.role in ("membership", "membership_fixed"):
+                mem = ("  [all non-ref classes]" if t.membership_class == 0
+                       else f"  [class {t.membership_class + 1}]")
+            out = ""
+            if t.outcome_class and t.role in (
+                "fixed", "random_ind", "random_cor", "membership_fixed"
+            ):
+                out = f"  [outcome class {t.outcome_class}]"
             lines.append(
-                f"  {t.variable:<24} {t.transform:<10} {t.role:<16}{dist}"
+                f"  {t.variable:<24} {t.transform:<10} {t.role:<16}{dist}{out}{mem}"
                 + (f"  [{t.block}]" if t.block != "outcome" else "")
             )
         if len(active) > max_terms:
@@ -301,6 +341,11 @@ class SearchSpace:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "variables", tuple(self.variables))
+        object.__setattr__(
+            self,
+            "uses_membership_masks",
+            bool(self.max_latent_classes > 1),
+        )
         columns: list[str] = []
         column_index: dict[str, int] = {}
         column_to_var: dict[str, int] = {}
@@ -396,6 +441,16 @@ class SearchSpace:
         latent = 1
         if self.max_latent_classes > 1 and len(dec) > 2 * d + 1:
             latent = int(dec[2 * d + 1]) % self.max_latent_classes + 1
+        class_mask = np.zeros(d, dtype=int)
+        membership_mask = np.zeros(d, dtype=int)
+        if self.max_latent_classes > 1 and len(dec) >= 3 * d + 2:
+            class_mask = dec[2 * d + 2: 3 * d + 2].astype(int)
+            class_mask = np.clip(class_mask, 0, self.max_latent_classes)
+        if self.max_latent_classes > 1 and len(dec) >= 4 * d + 2:
+            membership_mask = dec[3 * d + 2: 4 * d + 2].astype(int)
+            membership_mask = np.clip(
+                membership_mask, 0, max(self.max_latent_classes - 1, 0)
+            )
 
         terms = []
         for spec in self.variables:
@@ -442,6 +497,17 @@ class SearchSpace:
                     distribution=dist,
                     block=spec.block,
                     active=role != "excluded",
+                    outcome_class=(
+                        int(class_mask[idx])
+                        if role in ("fixed", "random_ind", "random_cor",
+                                    "membership_fixed")
+                        else 0
+                    ),
+                    membership_class=(
+                        int(membership_mask[idx])
+                        if role in ("membership", "membership_fixed")
+                        else 0
+                    ),
                 )
             )
 
@@ -453,11 +519,25 @@ class SearchSpace:
             task=self.task,
         )
 
-    def to_decision(self, state: CountModelState) -> np.ndarray:
-        """Encode a state as the integer decision vector the evaluator wants."""
+    def to_decision(
+        self,
+        state: CountModelState,
+        *,
+        include_masks: Optional[bool] = None,
+    ) -> np.ndarray:
+        """Encode a state as the integer decision vector the evaluator wants.
+
+        ``include_masks=True`` appends the per-class outcome masks and the
+        membership masks expected by ``StructureEvaluatorLC`` (4D+2).  The
+        default keeps the compact 2D+2/3D+2 form used by tests and for
+        warm-start padding; DelphosCountEnv passes True when the search
+        catalogue actually offers membership roles.
+        """
         d = self.n_columns
         roles = np.zeros(d, dtype=float)
         dists = np.zeros(d, dtype=float)
+        outcome = np.zeros(d, dtype=float)
+        membership = np.zeros(d, dtype=float)
         for i, spec in enumerate(self.variables):
             term = state.terms[i]
             if spec.forced_role is not None:
@@ -476,11 +556,29 @@ class SearchSpace:
             allowed_dists = spec.allowed_distributions
             if dist in allowed_dists:
                 dists[idx] = allowed_dists.index(dist)
+            if role in ("fixed", "random_ind", "random_cor",
+                        "membership_fixed"):
+                outcome[idx] = float(
+                    min(
+                        max(int(term.outcome_class), 0),
+                        max(self.max_latent_classes, 1),
+                    )
+                )
+            if role in ("membership", "membership_fixed"):
+                membership[idx] = float(
+                    min(
+                        max(int(term.membership_class), 0),
+                        max(self.max_latent_classes - 1, 0),
+                    )
+                )
 
         parts = [roles, dists, np.array([float(state.dispersion if self.allow_dispersion else 0)])]
         if self.max_latent_classes > 1:
             lc = min(max(int(state.latent_classes), 1), self.max_latent_classes)
             parts.append(np.array([float(lc - 1)]))
+            if include_masks:
+                parts.append(outcome)                    # outcome class masks
+                parts.append(membership)                 # membership masks
         return np.concatenate(parts)
 
     def normalize(self, state: CountModelState) -> CountModelState:
@@ -502,6 +600,14 @@ class SearchSpace:
                     distribution=dist,
                     block=spec.block,
                     active=role != "excluded" or spec.forced_role is not None,
+                    outcome_class=min(
+                        max(int(term.outcome_class), 0),
+                        max(1, self.max_latent_classes),
+                    ),
+                    membership_class=min(
+                        max(int(term.membership_class), 0),
+                        max(1, self.max_latent_classes) - 1,
+                    ),
                 )
             )
         return replace(

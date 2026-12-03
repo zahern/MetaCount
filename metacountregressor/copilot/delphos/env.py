@@ -22,7 +22,7 @@ from .state import (
 class Action:
     """One feasible modelling action."""
 
-    kind: str  # role | dist | transform | dispersion | latent | terminate
+    kind: str  # role | dist | transform | class | membership | dispersion | latent | terminate
     var_index: int = -1
     value: str = ""
     index: int = -1
@@ -42,6 +42,24 @@ class ActionSpace:
             if len(spec.transform_columns) > 1:
                 for transform, _ in spec.transform_columns:
                     actions.append(Action("transform", i, transform))
+            if space.max_latent_classes > 1 and any(
+                r in spec.allowed_roles
+                for r in ("fixed", "random_ind", "random_cor",
+                          "membership_fixed")
+            ):
+                # 0 = all classes, 1 = class 1, ..., C = class C.
+                for k in range(space.max_latent_classes + 1):
+                    actions.append(Action("class", i, str(k)))
+            if (
+                space.max_latent_classes > 1
+                and (
+                    "membership" in spec.allowed_roles
+                    or "membership_fixed" in spec.allowed_roles
+                )
+            ):
+                # 0 = all non-reference classes, 1 = class 2, ...
+                for k in range(space.max_latent_classes):
+                    actions.append(Action("membership", i, str(k)))
         if space.allow_dispersion:
             actions.append(Action("dispersion", -1, "toggle"))
         for k in range(1, max(1, space.max_latent_classes) + 1):
@@ -98,6 +116,22 @@ class ActionSpace:
             return state.with_term(
                 action.var_index, transform=transform, block=v.block
             )
+        if action.kind == "class":
+            return state.with_term(
+                action.var_index,
+                outcome_class=min(
+                    max(int(action.value), 0),
+                    max(self.space.max_latent_classes, 1),
+                ),
+            )
+        if action.kind == "membership":
+            return state.with_term(
+                action.var_index,
+                membership_class=min(
+                    max(int(action.value), 0),
+                    max(self.space.max_latent_classes - 1, 0),
+                ),
+            )
         if action.kind == "dispersion":
             return replace(state, dispersion=1 - int(bool(state.dispersion)))
         if action.kind == "latent":
@@ -143,6 +177,23 @@ class ActionSpace:
             elif action.kind == "transform":
                 term = state.terms[action.var_index]
                 if action.value == term.transform:
+                    continue
+            elif action.kind == "class":
+                term = state.terms[action.var_index]
+                if term.role not in ("fixed", "random_ind", "random_cor",
+                                     "membership_fixed"):
+                    continue
+                if state.latent_classes <= 1:
+                    continue
+                if int(action.value) == int(term.outcome_class):
+                    continue
+            elif action.kind == "membership":
+                term = state.terms[action.var_index]
+                if term.role not in ("membership", "membership_fixed"):
+                    continue
+                if state.latent_classes <= 1:
+                    continue
+                if int(action.value) == int(term.membership_class):
                     continue
             elif action.kind == "dispersion":
                 if not self.space.allow_dispersion:
@@ -214,10 +265,11 @@ class DelphosCountEnv:
         start_mode: str = "linear",
         seed: int = 0,
         verbose: bool = False,
+        action_space=None,
     ):
         self.evaluator = evaluator
         self.space = space
-        self.actions = ActionSpace(space)
+        self.actions = action_space if action_space is not None else ActionSpace(space)
         self.max_steps = int(max_steps or (2 * space.n_variables + 4))
         self.failure_penalty = float(failure_penalty)
         self.reward_mode = str(reward_mode)
@@ -302,7 +354,11 @@ class DelphosCountEnv:
         return self._baseline_eval
 
     def evaluate_state(self, state: CountModelState) -> EvalResult:
-        key = tuple(self.space.to_decision(state).tolist())
+        key = tuple(
+            self.space.to_decision(
+                state, include_masks=self.space.uses_membership_masks
+            ).tolist()
+        )
         if key in self._eval_cache:
             cached = self._eval_cache[key]
             return replace(cached, from_cache=True)
@@ -324,7 +380,9 @@ class DelphosCountEnv:
         *,
         compute_reward: bool = True,
     ) -> EvalResult:
-        decision = self.space.to_decision(state)
+        decision = self.space.to_decision(
+            state, include_masks=self.space.uses_membership_masks
+        )
         if key is None:
             key = tuple(decision.tolist())
 
@@ -443,7 +501,9 @@ class DelphosCountEnv:
     # ------------------------------------------------------------------
     def current_decision(self) -> np.ndarray:
         assert self.state is not None
-        return self.space.to_decision(self.state)
+        return self.space.to_decision(
+            self.state, include_masks=self.space.uses_membership_masks
+        )
 
     def best(self) -> Tuple[Optional[CountModelState], Optional[EvalResult]]:
         return self.best_state, self.best_eval

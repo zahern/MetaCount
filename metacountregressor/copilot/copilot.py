@@ -110,6 +110,12 @@ class ExperimentCopilot:
         order = ["response", "family", "id_col", "offset_col", "group_id_col"]
         if self.spec.family == "cmf":
             order += ["aadt_col"]
+        if self.spec.family in {"survival", "hazard", "aft"}:
+            order += ["event_col"]
+        if self.spec.family == "duration":
+            order += ["budget_col"]
+        if self.spec.family == "multivariate":
+            order += ["activity_cols"]
         order += ["variables"]
         if self.spec.family == "cmf":
             order += ["baseline_vars", "local_vars"]
@@ -152,7 +158,10 @@ class ExperimentCopilot:
 
     def _handle_family(self, value, raw: str) -> None:
         family = str(value).strip().lower()
-        if family not in {"count", "cmf", "duration", "linear", "multivariate", "survival"}:
+        if family not in {
+            "count", "cmf", "duration", "linear", "tobit",
+            "multivariate", "survival",
+        }:
             raise ValueError(f"unsupported family {family!r}")
         self.spec.family = family
         if family == "cmf":
@@ -200,6 +209,33 @@ class ExperimentCopilot:
 
     def _handle_group_id_col(self, value, raw: str) -> None:
         self.spec.group_id_col = self._optional_name(value, "group_id_col")
+
+    def _handle_event_col(self, value, raw: str) -> None:
+        name = self._optional_name(value, "event_col")
+        if not name:
+            raise ValueError(
+                "survival/hazard family requires a 0/1 event/censoring column"
+            )
+        col = self.profile.column(name)
+        if col is not None and not col.is_binary:
+            raise ValueError(
+                f"{name!r} must be a 0/1 event flag for the hazard likelihood"
+            )
+        self.spec.event_col = name
+
+    def _handle_budget_col(self, value, raw: str) -> None:
+        name = self._optional_name(value, "budget_col")
+        if not name:
+            raise ValueError("duration family requires a per-period budget column")
+        self.spec.budget_col = name
+
+    def _handle_activity_cols(self, value, raw: str) -> None:
+        names = [n for n in parse_list(value) if n in self.profile.names]
+        if len(names) < 2:
+            raise ValueError(
+                "multivariate family needs at least two activity outcome columns"
+            )
+        self.spec.activity_cols = names
 
     def _handle_aadt_col(self, value, raw: str) -> None:
         name = self._optional_name(value, "aadt_col")
@@ -491,12 +527,15 @@ class ExperimentCopilot:
             return self._turn(
                 "What model family should the search use?",
                 "family",
-                options=["count", "cmf"],
+                options=["count", "cmf", "linear", "duration", "tobit", "survival"],
                 examples=["count"],
                 hint=(
                     "count = heterogeneous Poisson/NB with fixed, random, "
                     "grouped or latent-class terms; cmf = hierarchical "
-                    "Crash Modification Factor with baseline and log-AADT blocks."
+                    "Crash Modification Factor with baseline and log-AADT "
+                    "blocks; linear = Gaussian; duration = lognormal "
+                    "time/cost; tobit = left-censored Gaussian; survival = "
+                    "Weibull/log-logistic hazard (needs an event column)."
                 ),
             )
         if self.stage == "id_col":
@@ -539,6 +578,31 @@ class ExperimentCopilot:
                 examples=["none"],
                 hint="Usually 'none' unless you want role 4 (grouped) effects.",
             )
+        if self.stage == "event_col":
+            cand = [c.name for c in self.profile.columns if c.is_binary]
+            return self._turn(
+                "Which column is the 0/1 event or censoring flag for the hazard model?",
+                "event_col",
+                options=cand,
+                examples=cand[:1] or ["EVENT"],
+                hint=(
+                    "1 = treatment/failure observed in that interval, "
+                    "0 = right-censored. The survival likelihood needs this "
+                    "column; without it the hazard search cannot be fitted."
+                ),
+            )
+        if self.stage == "budget_col":
+            cand = [
+                n for n in self.profile.names
+                if any(tok in n.lower() for tok in ("budget", "spend", "cost"))
+            ]
+            return self._turn(
+                "Which column is the per-period budget for the duration model?",
+                "budget_col",
+                options=cand,
+                examples=cand[:1] or ["B"],
+                hint="The duration driver multiplies the predicted schedule by this budget.",
+            )
         if self.stage == "aadt_col":
             cand = [
                 n for n in self.profile.names if "aadt" in n.lower()
@@ -578,6 +642,21 @@ class ExperimentCopilot:
                     "Lower-level effects are multiplied by log(AADT). A "
                     "variable can be in both blocks; use NAME@logAADT when "
                     "scoping random parameters for this block."
+                ),
+            )
+        if self.stage == "activity_cols":
+            candidates = [
+                n for n in self.profile.names
+                if n != self.spec.response
+            ]
+            return self._turn(
+                "Which columns are the multivariate activity outcomes?",
+                "activity_cols",
+                options=candidates,
+                examples=[", ".join(candidates[:3])],
+                hint=(
+                    "List two or more count columns to model jointly with a "
+                    "copula (for example n_work, n_shop, n_rec)."
                 ),
             )
         if self.stage == "variables":

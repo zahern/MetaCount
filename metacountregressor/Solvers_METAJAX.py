@@ -8,6 +8,23 @@ plt = None
 def _ensure_plt():
     global plt
     if plt is None:
+        import os
+        # Searches should never fail *after* a successful optimization just
+        # because the plot backend cannot open a Tk window (common on HPC,
+        # CI, and Windows environments with a broken Tcl install).  Plotting
+        # here only saves PNGs, so use a non-interactive backend unless the
+        # caller explicitly asks for another one.
+        backend = os.environ.get("META_COUNT_PLOT_BACKEND")
+        try:
+            import matplotlib
+            if backend:
+                matplotlib.use(backend, force=True)
+            elif not os.environ.get("MPLBACKEND"):
+                matplotlib.use("Agg", force=True)
+        except Exception:
+            # Let pyplot try its default if matplotlib itself is unavailable;
+            # finalize_plots() is already best-effort.
+            pass
         import matplotlib.pyplot as _plt
         plt = _plt
     return plt
@@ -764,6 +781,9 @@ class AdvancedSimulatedAnnealing:
         range(5, 5) = [] when dim_core == 5, raising immediately.
         """
         D = self.dim_core
+        # A one-variable catalogue cannot satisfy the default min_active=2;
+        # clamp rather than raising after every attempt.
+        min_active = max(1, min(int(min_active), D))
         has_lc = getattr(self.evaluator, "max_latent_classes", 1) > 1
         print(f"[SA init] searching for valid solution "
               f"(min_active={min_active}, dim_core={D}, dim={self.dim}, has_lc={has_lc})")
@@ -802,6 +822,11 @@ class AdvancedSimulatedAnnealing:
                 if has_lc and self.dim > 2 * D + 2:
                     _max_lc = getattr(self.evaluator, "max_latent_classes", 2)
                     for j in range(2 * D + 2, min(3 * D + 2, self.dim)):
+                        solution[j] = np.random.randint(0, _max_lc + 1)
+                    # Membership masks (3D+2 … 4D+1): which class(es) each
+                    # membership variable enters.  These were previously
+                    # never generated even though build_spec() reads them.
+                    for j in range(3 * D + 2, min(4 * D + 2, self.dim)):
                         solution[j] = np.random.randint(0, _max_lc + 1)
 
                 solution = self.repair(solution)
@@ -1101,8 +1126,22 @@ class AdvancedSimulatedAnnealing:
                 lc_code = np.random.randint(0, max(max_lc, 1), size=1) if max_lc > 1 else np.zeros(1, dtype=int)
                 # class_mask genes (per-class variable assignments, 0..max_lc)
                 class_mask = np.random.randint(0, max_lc + 1, size=D) if max_lc > 1 else np.zeros(D, dtype=int)
+                membership_mask = (
+                    np.random.randint(0, max_lc + 1, size=D)
+                    if max_lc > 1 and self.dim > 3 * D + 2
+                    else np.zeros(0, dtype=int)
+                )
 
-                current = np.concatenate([roles, dists, disp, lc_code, class_mask])
+                parts = [roles, dists, disp]
+                if self.dim > 2 * D + 1:
+                    parts.append(lc_code)
+                if self.dim > 2 * D + 2:
+                    parts.append(class_mask)
+                if self.dim > 3 * D + 2:
+                    parts.append(membership_mask)
+                current = np.concatenate(parts)[: self.dim]
+                if current.size < self.dim:
+                    current = np.pad(current, (0, self.dim - current.size))
                 current_score = self.evaluator.fitness(current)
                 no_improve = 0
 
@@ -1602,8 +1641,22 @@ class NSGA2Engine:
             lc_code = np.random.randint(0, max(max_lc, 1), size=1) if max_lc > 1 else np.zeros(1, dtype=int)
             # class_mask genes (per-class variable assignments, 0..max_lc)
             class_mask = np.random.randint(0, max_lc + 1, size=D) if max_lc > 1 else np.zeros(D, dtype=int)
+            membership_mask = (
+                np.random.randint(0, max_lc + 1, size=D)
+                if max_lc > 1 and self.dim > 3 * D + 2
+                else np.zeros(0, dtype=int)
+            )
 
-            candidate = np.hstack((roles, dists, disp, lc_code, class_mask))
+            parts = [roles, dists, disp]
+            if self.dim > 2 * D + 1:
+                parts.append(lc_code)
+            if self.dim > 2 * D + 2:
+                parts.append(class_mask)
+            if self.dim > 3 * D + 2:
+                parts.append(membership_mask)
+            candidate = np.concatenate(parts)[: self.dim]
+            if candidate.size < self.dim:
+                candidate = np.pad(candidate, (0, self.dim - candidate.size))
             candidate = self.repair(candidate)
 
             pop.append(candidate)

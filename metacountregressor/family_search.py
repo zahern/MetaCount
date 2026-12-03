@@ -53,6 +53,32 @@ def _run_metaheuristic(algo: str, objective_function, **kwargs):
     raise ValueError(f"Unknown algorithm '{algo}'. Choose from hs, de, sa.")
 
 
+def _fit_final_from_result(builder, result, final_R):
+    """Best-effort end-of-search MLE refit for a CMF search result."""
+    spec = (result or {}).get("model_spec")
+    if not spec or not hasattr(builder, "fit_manual_model"):
+        return None
+    model = str(
+        spec.get("model")
+        or ("nb" if int(spec.get("dispersion", 0)) else "poisson")
+    )
+    try:
+        return builder.fit_manual_model(
+            manual_spec=spec,
+            model=model,
+            R=int(final_R or 500),
+            print_report=False,
+        )
+    except Exception as exc:  # pragma: no cover - diagnostic warnings
+        warnings.warn(
+            f"end-of-search refit failed ({type(exc).__name__}: {exc}); "
+            "the search result itself is still valid.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+
 class CMFMetaheuristicObjective:
     def __init__(
         self,
@@ -235,6 +261,36 @@ class LinearSearchProblem:
         initial_solutions=None,
         **algorithm_kwargs,
     ):
+        algo = str(algo).lower()
+        if (
+            algo == "delphos_rl"
+            and self.builder is not None
+            and self.evaluator is not None
+        ):
+            try:
+                from .copilot.runner import run_delphos_evaluator
+            except ImportError:  # flat import fallback
+                from copilot.runner import run_delphos_evaluator
+            meta = self.metadata if isinstance(self.metadata, dict) else {}
+            fam = str(meta.get("family") or self.family).lower()
+            result = run_delphos_evaluator(
+                self.evaluator,
+                family=fam,
+                max_latent_classes=int(
+                    getattr(self.evaluator, "max_latent_classes", 1)
+                ),
+                R=int(algorithm_kwargs.pop("R", getattr(self.evaluator, "R", 200))),
+                n_episodes=int(algorithm_kwargs.pop("max_iter", 50)),
+                seed=int(algorithm_kwargs.pop("seed", 0)),
+                verbose=bool(algorithm_kwargs.pop("verbose", False)),
+                meta=meta,
+                df_len=len(getattr(self.evaluator, "df_train", [])),
+                objective=str(algorithm_kwargs.pop("objective", "bic")),
+            )
+            result["driver"] = "delphos_rl"
+            result[f"{fam}_metadata"] = meta
+            return result
+
         if self.builder is not None and self.evaluator is not None:
             result = self.builder.run_search(self.evaluator, algo=algo, **algorithm_kwargs)
             # The same wrapper class serves every JAX family (linear, tobit,
@@ -287,6 +343,35 @@ class DurationSearchProblem:
         algo: str = "sa",
         **algorithm_kwargs,
     ) -> dict[str, Any]:
+        algo = str(algo).lower()
+        if (
+            algo == "delphos_rl"
+            and self.builder is not None
+            and self.evaluator is not None
+        ):
+            try:
+                from .copilot.runner import run_delphos_evaluator
+            except ImportError:  # flat import fallback
+                from copilot.runner import run_delphos_evaluator
+            meta = self.metadata if isinstance(self.metadata, dict) else {}
+            result = run_delphos_evaluator(
+                self.evaluator,
+                family="duration",
+                max_latent_classes=int(
+                    getattr(self.evaluator, "max_latent_classes", 1)
+                ),
+                R=int(algorithm_kwargs.pop("R", getattr(self.evaluator, "R", 200))),
+                n_episodes=int(algorithm_kwargs.pop("max_iter", 50)),
+                seed=int(algorithm_kwargs.pop("seed", 0)),
+                verbose=bool(algorithm_kwargs.pop("verbose", False)),
+                meta=meta,
+                df_len=len(getattr(self.evaluator, "df_train", [])),
+                objective=str(algorithm_kwargs.pop("objective", "bic")),
+            )
+            result["driver"] = "delphos_rl"
+            result["duration_metadata"] = meta
+            return result
+
         if self.builder is not None and self.evaluator is not None:
             result = self.builder.run_search(self.evaluator, algo=algo, **algorithm_kwargs)
             result["family"] = "duration"
@@ -355,6 +440,48 @@ class CMFFamilySearchProblem:
         algo = algo.lower()
         R = kwargs.pop("R", 200)
 
+        if algo == "delphos_rl":
+            if self.id_col is None:
+                raise ValueError(
+                    "Delphos/RL CMF search requires id_col so the evaluator "
+                    "can build the panel likelihood."
+                )
+            general_builder, evaluator, metadata = self.builder.build_jax_count_evaluator(
+                id_col=self.id_col,
+                offset_col=self.offset_col,
+                group_id_col=self.group_id_col,
+                variables=kwargs.pop("variables", None),
+                fixed_override=kwargs.pop("fixed_override", None),
+                membership_override=kwargs.pop("membership_override", None),
+                exclude=kwargs.pop("exclude", None),
+                mode=kwargs.pop("mode", "single"),
+                max_latent_classes=int(kwargs.pop("max_latent_classes", 1)),
+                R=R,
+                default_roles=kwargs.pop("default_roles", None),
+                force_aadt_term=bool(kwargs.pop("force_aadt_term", True)),
+                constraints=kwargs.pop("constraints", None),
+            )
+            try:
+                from .copilot.runner import run_delphos_evaluator
+            except ImportError:  # flat import fallback
+                from copilot.runner import run_delphos_evaluator
+            result = run_delphos_evaluator(
+                evaluator,
+                family="cmf",
+                max_latent_classes=int(getattr(evaluator, "max_latent_classes", 1)),
+                R=R,
+                n_episodes=int(kwargs.pop("max_iter", 50)),
+                seed=int(kwargs.pop("seed", 0)),
+                verbose=bool(kwargs.pop("verbose", False)),
+                meta=metadata,
+                cmf_meta=metadata,
+                df_len=len(getattr(evaluator, "df_train", [])),
+                objective=str(kwargs.pop("objective", "bic")),
+            )
+            result["driver"] = "delphos_rl"
+            result["cmf_metadata"] = metadata
+            return result
+
         if algo in {"ga", "cmf"}:
             search_result = self.builder.run_search(R=R)
             output = {"search_result": search_result, "driver": "ga", "family": "cmf"}
@@ -403,6 +530,13 @@ class CMFFamilySearchProblem:
                 result["family"] = "cmf"
                 result["driver"] = "jax_hierarchical"
                 result["cmf_metadata"] = metadata
+                if fit_final:
+                    fit_result = _fit_final_from_result(
+                        general_builder, result,
+                        final_R or kwargs.pop("final_R", 500),
+                    )
+                    if fit_result is not None:
+                        result["fit_result"] = fit_result
                 return result
 
             objective = CMFMetaheuristicObjective(
@@ -486,10 +620,171 @@ class UnifiedCMFSearchProblem:
     family: str = "cmf"
 
     def run(self, **kwargs) -> dict[str, Any]:
+        algo = str(kwargs.get("algo", "sa")).lower()
+        if algo == "delphos_rl":
+            # Route the RL solver through the shared state/action/reward
+            # machinery.  Without this branch the call fell through to
+            # ExperimentBuilder.run(), whose algorithm dispatcher does not
+            # know "delphos_rl" and raised a bare ValueError.
+            try:
+                from .copilot.runner import run_delphos_evaluator
+            except ImportError:  # flat import fallback
+                from copilot.runner import run_delphos_evaluator
+
+            result = run_delphos_evaluator(
+                self.evaluator,
+                family="cmf",
+                max_latent_classes=int(
+                    getattr(self.evaluator, "max_latent_classes", 1)
+                ),
+                R=int(kwargs.pop("R", getattr(self.evaluator, "R", 200))),
+                n_episodes=int(kwargs.pop("max_iter", 50)),
+                seed=int(kwargs.pop("seed", 0)),
+                verbose=bool(kwargs.pop("verbose", False)),
+                meta=self.metadata,
+                cmf_meta=self.metadata,
+                df_len=len(getattr(self.evaluator, "df_train", [])),
+                objective=str(kwargs.pop("objective", "bic")),
+            )
+            result["driver"] = "delphos_rl"
+            result["cmf_metadata"] = self.metadata
+            return result
+
+        fit_final = bool(kwargs.pop("fit_final", False))
+        final_R = kwargs.pop("final_R", None)
         result = self.builder.run_search(self.evaluator, **kwargs)
         result["family"] = "cmf"
         result["driver"] = "jax_count"
         result["cmf_metadata"] = self.metadata
+        if fit_final:
+            fit_result = _fit_final_from_result(
+                self.builder, result, final_R or 500
+            )
+            if fit_result is not None:
+                result["fit_result"] = fit_result
+        return result
+
+
+@dataclass
+class PavementSearchProblem:
+    """Thin solver wrapper around the pavement multi-objective search."""
+
+    df: pd.DataFrame
+    id_col: str
+    psi_col: str
+    cont_vars: list[str]
+    cat_vars: list[str]
+    membership: np.ndarray
+    constraints: Any = None
+    test_df: Optional[pd.DataFrame] = None
+    time_col: str = "age"
+    treatment_col: Optional[str] = None
+    hazard_time_mode: str = "recurrent"
+    hazard_frailty: bool = True
+    hazard_default: str = "weibull"
+    pop_size: int = 24
+    generations: int = 20
+    max_time_s: Optional[float] = None
+    enable_markov: bool = False
+    enable_hazard: bool = False
+    enable_temporal: bool = True
+    temporal_candidates: Any = None
+    metadata: Optional[dict[str, Any]] = None
+
+    family: str = "pavement"
+
+    def make_evaluator(self):
+        """Build the pavement multi-objective evaluator for RL/other drivers."""
+        try:
+            from .pavement_search import PavementMultiObjectiveEvaluator
+        except ImportError:  # flat import fallback
+            from pavement_search import PavementMultiObjectiveEvaluator
+        return PavementMultiObjectiveEvaluator(
+            df=self.df,
+            id_col=self.id_col,
+            psi_col=self.psi_col,
+            cont_vars=self.cont_vars,
+            cat_vars=self.cat_vars,
+            membership=self.membership,
+            constraints=self.constraints,
+            test_df=self.test_df,
+            time_col=self.time_col,
+            treatment_col=self.treatment_col,
+            hazard_time_mode=self.hazard_time_mode,
+            hazard_frailty=self.hazard_frailty,
+            hazard_default=self.hazard_default,
+            enable_markov=self.enable_markov,
+            enable_hazard=self.enable_hazard,
+            enable_temporal=self.enable_temporal,
+            temporal_candidates=self.temporal_candidates,
+        )
+
+    def run(self, algo: str = "agds", **kwargs) -> dict[str, Any]:
+        try:
+            from .pavement_search import run_pavement_multiobjective_search
+        except ImportError:  # flat import fallback
+            from pavement_search import run_pavement_multiobjective_search
+
+        algo = str(algo).lower()
+        engine = "nsga2" if algo in {"ga", "nsga2", "genetic"} else "agds"
+        generations = int(kwargs.pop("max_iter", kwargs.pop("generations", self.generations)))
+        seed = int(kwargs.pop("seed", 0))
+        max_time_s = kwargs.pop("max_time_s", self.max_time_s)
+        result = run_pavement_multiobjective_search(
+            df=self.df,
+            id_col=self.id_col,
+            psi_col=self.psi_col,
+            cont_vars=self.cont_vars,
+            cat_vars=self.cat_vars,
+            membership=self.membership,
+            test_df=self.test_df,
+            constraints=self.constraints,
+            pop_size=self.pop_size,
+            generations=generations,
+            seed=seed,
+            time_col=self.time_col,
+            treatment_col=self.treatment_col,
+            hazard_time_mode=self.hazard_time_mode,
+            hazard_frailty=self.hazard_frailty,
+            engine=engine,
+            max_time_s=max_time_s,
+            enable_markov=self.enable_markov,
+            enable_hazard=self.enable_hazard,
+            enable_temporal=self.enable_temporal,
+            temporal_candidates=self.temporal_candidates,
+        )
+
+        objectives = np.asarray(result.get("objectives", []), dtype=float)
+        if objectives.size:
+            if objectives.ndim == 1:
+                objectives = objectives.reshape(1, -1)
+            best_idx = int(np.argmin(objectives[:, 0]))
+            best_record = None
+            records = result.get("front_records") or []
+            if best_idx < len(records):
+                best_record = records[best_idx]
+            result["best_score"] = float(objectives[best_idx, 0])
+            result["best_spec"] = (
+                {**best_record, "family": "pavement"}
+                if best_record is not None else
+                {"family": "pavement", "generation": generations}
+            )
+            result["best_solution"] = (
+                best_record.get("genome") if best_record is not None else None
+            )
+        else:
+            result["best_score"] = 1e12
+            result["best_spec"] = {"family": "pavement"}
+            result["best_solution"] = None
+        result["algorithm"] = algo
+        result["driver"] = engine
+        result["family"] = "pavement"
+        result["pavement_metadata"] = self.metadata or {
+            "psi_col": self.psi_col,
+            "cont_vars": self.cont_vars,
+            "cat_vars": self.cat_vars,
+            "membership": "provided" if self.membership is not None else None,
+        }
         return result
 
 

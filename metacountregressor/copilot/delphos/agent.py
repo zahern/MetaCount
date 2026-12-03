@@ -209,7 +209,7 @@ class DeepSetQAgent:
             + len(self.role_names)
             + len(self.dist_names)
             + len(self.block_names)
-            + 1
+            + 3  # active flag + outcome-class + membership-class fractions
         )
         # dispersion, lc fraction, has_random, has_zi, step frac, best reward,
         # n_active fraction, baseline bic scaled
@@ -266,6 +266,18 @@ class DeepSetQAgent:
                 terms[i, offset + self.block_names.index(term.block)] = 1.0
             offset += len(self.block_names)
             terms[i, offset] = 1.0 if term.active else 0.0
+            offset += 1
+            terms[i, offset] = (
+                float(term.outcome_class) / max(1, self.space.max_latent_classes)
+                if term.role in ("fixed", "random_ind", "random_cor",
+                                 "membership_fixed") else 0.0
+            )
+            offset += 1
+            denom = max(1, self.space.max_latent_classes - 1)
+            terms[i, offset] = (
+                float(term.membership_class) / denom
+                if term.role in ("membership", "membership_fixed") else 0.0
+            )
 
         ctx = np.array(
             [

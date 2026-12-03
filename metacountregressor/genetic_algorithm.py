@@ -224,6 +224,10 @@ class GeneticAlgorithmSearch:
         start = 2 * self.dim_core + 2
         return range(start, min(3 * self.dim_core + 2, self.dim))
 
+    def _membership_indices(self) -> range:
+        start = 3 * self.dim_core + 2
+        return range(start, min(4 * self.dim_core + 2, self.dim))
+
     def _sample_role(self, var_index: int, force_active: bool = False) -> int:
         """Draw one role code from the variable's allowed set."""
         var_name = self.evaluator.vars[var_index]
@@ -275,6 +279,8 @@ class GeneticAlgorithmSearch:
             individual[lc] = int(self._rng.integers(0, self.max_latent_classes))
 
         for j in self._mask_indices():
+            individual[j] = int(self._rng.integers(0, self.max_latent_classes + 1))
+        for j in self._membership_indices():
             individual[j] = int(self._rng.integers(0, self.max_latent_classes + 1))
 
         return self.repair(individual)
@@ -410,6 +416,9 @@ class GeneticAlgorithmSearch:
             child[lc] = int(self._rng.integers(0, self.max_latent_classes))
 
         for j in self._mask_indices():
+            if self._rng.random() < rate:
+                child[j] = int(self._rng.integers(0, self.max_latent_classes + 1))
+        for j in self._membership_indices():
             if self._rng.random() < rate:
                 child[j] = int(self._rng.integers(0, self.max_latent_classes + 1))
 

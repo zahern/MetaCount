@@ -72,10 +72,16 @@ class RuleBasedAdvisor:
         if field in {"max_latent_classes", "R", "max_iter", "seed"}:
             m = re.search(r"-?\d+", text)
             return {"value": int(m.group()) if m else None}
-        if field in {"variables_exclude", "variables_include", "local_vars"}:
+        if field in {
+            "variables_exclude", "variables_include", "local_vars",
+            "activity_cols",
+        }:
             return {"value": parse_list(text)}
         if field == "family":
-            for choice in ("count", "cmf", "duration", "linear", "multivariate", "survival"):
+            for choice in (
+                "count", "cmf", "duration", "linear", "tobit",
+                "multivariate", "survival",
+            ):
                 if choice in text.lower():
                     return {"value": choice}
             return {"value": "count"}
@@ -90,7 +96,10 @@ class RuleBasedAdvisor:
                 if choice in text.lower():
                     return {"value": choice}
             return {"value": "bic"}
-        if field in {"response", "id_col", "offset_col", "group_id_col", "aadt_col"}:
+        if field in {
+            "response", "id_col", "offset_col", "group_id_col",
+            "aadt_col", "event_col", "budget_col",
+        }:
             return {"value": text}
         return {"value": text}
 

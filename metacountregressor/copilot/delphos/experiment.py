@@ -408,12 +408,17 @@ def run_sa(task: Task, n_fits: int, seed: int = 0, verbose: bool = False) -> Dic
     t0 = time.time()
     buf = io.StringIO()
     init_decision = task.space.to_decision(task.space.default_state())
-    if task.space.max_latent_classes > 1:
-        # SA's decision vector also carries the per-class masks.  Our state
-        # uses the shorter (2D+2) form; pad the masks with zeros ("all
-        # classes") so MultiStartSA receives the dimension it expects.
+    try:
+        from metacountregressor.main_hpc import structure_dimension
+        want = int(structure_dimension(evaluator))
+    except Exception:
+        want = len(init_decision)
+    if want > len(init_decision):
+        # SA's decision vector also carries the per-class outcome/membership
+        # masks; our explicit state uses the shorter form.  Pad with zeros
+        # ("all classes") so MultiStartSA receives the dimension it expects.
         init_decision = np.pad(
-            init_decision, (0, task.space.n_columns), constant_values=0.0
+            init_decision, (0, want - len(init_decision)), constant_values=0.0
         )
     init = [init_decision]
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):

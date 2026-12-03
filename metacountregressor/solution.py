@@ -4419,7 +4419,7 @@ class ObjectiveFunction(object):
         corr_indices = []
         chol_count = 0
 
-        # NOTE: small loop â€” fine outside jit; can be replaced with vmap if needed
+        # NOTE: small loop — fine outside jit; can be replaced with vmap if needed
         for ii, var in enumerate(varnames):
             is_correlated = var in self.none_handler(self.rdm_cor_fit)
 
@@ -8125,7 +8125,7 @@ class ObjectiveFunction(object):
             #df_tf_scaled = df_tf_scaled - df_tf_scaled.min()
             # Reshape back to original 3D shape if necessary
             df_tf = df_tf_scaled.reshape(original_shape)
-            # Save perâ€‘column min, max for later backâ€‘transformation
+            # Save per‑column min, max for later back‑transformation
 
             self.feature_min_['array'] = scaler.data_min_
             self.feature_max_['array'] = scaler.data_max_
@@ -8143,7 +8143,7 @@ class ObjectiveFunction(object):
 
             # Convert the result back to a DataFrame
             #scaled_df = pd.DataFrame(scaled_data, columns=X.columns)
-            # Save perâ€‘column min, max for later backâ€‘transformation
+            # Save per‑column min, max for later back‑transformation
             for i, col in enumerate(float_columns):
                 self.feature_min_[col] = scaler.data_min_[i]
                 self.feature_max_[col] = scaler.data_max_[i]

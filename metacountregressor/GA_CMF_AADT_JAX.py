@@ -1,5 +1,5 @@
 ﻿# ============================================================
-# Hierarchical SPF  â€”  GA Variable + Random Parameter Selection
+# Hierarchical SPF  —  GA Variable + Random Parameter Selection
 # JAX backend  |  Single AADT  |  Per-Variable Random Effects
 # ============================================================
 #
@@ -17,9 +17,9 @@
 #   Zero random flags => pure fixed-effects, closed-form likelihood (fast).
 #
 # Why JAX?
-#   1. JIT compilation via jax.jit  â€” likelihood evaluated ~10-50x faster
-#   2. Exact analytic gradients via jax.value_and_grad  â€” no finite differences
-#   3. Exact Hessian at solution via jax.hessian  â€” precise standard errors
+#   1. JIT compilation via jax.jit  — likelihood evaluated ~10-50x faster
+#   2. Exact analytic gradients via jax.value_and_grad  — no finite differences
+#   3. Exact Hessian at solution via jax.hessian  — precise standard errors
 #   4. GPU/TPU support at zero extra cost
 #
 # Optimizer:
@@ -27,12 +27,12 @@
 #   directly via jac=True.
 #
 # Search gene layout  (total = 2*(k_base + k_loc) + 2):
-#   [0 .. k_base-1]              inclusion flags  â€” baseline vars
-#   [k_base .. k_base+k_loc-1]   inclusion flags  â€” local vars
+#   [0 .. k_base-1]              inclusion flags  — baseline vars
+#   [k_base .. k_base+k_loc-1]   inclusion flags  — local vars
 #   [k_base+k_loc]               use_halton  (0=random, 1=Halton)
 #   [k_base+k_loc+1]             model       (0=Poisson, 1=NB)
-#   [k_base+k_loc+2 .. +k_base+1] random flags â€” baseline vars
-#   [.. +k_loc]                  random flags â€” local vars
+#   [k_base+k_loc+2 .. +k_base+1] random flags — baseline vars
+#   [.. +k_loc]                  random flags — local vars
 #
 # CMF reporting (traditional road-safety format):
 #   Component A  ->  CMF = exp(alpha_k)        direct multiplier on crash rate
@@ -56,7 +56,7 @@ import jax.numpy as jnp
 from jax.scipy.special import gammaln, logsumexp
 from jaxopt import ScipyMinimize as JaxoptMinimize
 
-# Enable 64-bit floats â€” essential for numerical optimisation
+# Enable 64-bit floats — essential for numerical optimisation
 try:
     from ._jax_config import configure_jax
 except ImportError:  # flat import (script run from inside the package dir)
@@ -68,10 +68,10 @@ except ImportError:
     from nb_parameterization import nb1_logpmf, nb2_logpmf
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # HALTON / RANDOM DRAWS
 # (generated in NumPy once, then converted to JAX arrays)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 
 def _ghq_draws(n, n_rand, points=7):
     """Gauss-Hermite quadrature nodes for the standard-normal random effects.
@@ -347,9 +347,9 @@ def clear_draw_cache():
     _DRAW_CACHE.clear()
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # PARAMETER VECTOR LAYOUT
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 #
 #   alpha0
 #   [alpha_k, (sigma_alpha_k if rand)]  for each active baseline var
@@ -367,17 +367,17 @@ def count_params(rand_baseline, rand_local, model):
     return n
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # JAX LOG-LIKELIHOODS  (JIT-compiled)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 #
-# rand_baseline / rand_local are Python tuples of bools â€” they control
+# rand_baseline / rand_local are Python tuples of bools — they control
 # static code structure so they are declared as static_argnums.
 # Data arrays (y, AADT, matrices, draws) are regular traced arguments.
 #
 # Two entry-points:
-#   _fixed_ll  â€” pure fixed effects, no draws needed
-#   _mixed_ll  â€” simulation-based, draws required
+#   _fixed_ll  — pure fixed effects, no draws needed
+#   _mixed_ll  — simulation-based, draws required
 
 
 @partial(jax.jit, static_argnames=('rand_baseline', 'rand_local', 'model'))
@@ -524,7 +524,7 @@ def _mixed_ll(params, y, AADT, baseline_mat, locals_mat,
     return -jnp.sum(loglik_i)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # EXPONENTIAL-ELASTICITY FORM  (paper Eq 37-39)
 #   Np = A(z1) * AADT^{B(z2)}
 #   log A(z1) = alpha0 + sum_k alpha_k * X_ki
@@ -534,7 +534,7 @@ def _mixed_ll(params, y, AADT, baseline_mat, locals_mat,
 # Hierarchical extension keeps per-variable random effects on the
 # Component A covariates and on the Component B exponent covariates
 # (simulation-based MSL via _mixed_ll_exp).
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 
 def count_params_exp(rand_baseline, rand_local, model):
     n = 1 + len(rand_baseline) + sum(rand_baseline)   # alpha block
@@ -728,9 +728,9 @@ def spf_loglike(params, y, AADT, baseline_mat, locals_mat,
                          rand_baseline, rand_local, draws, model, offset)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # SCIPY OPTIMIZER BRIDGE
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 #
 # jax.value_and_grad returns (loss, gradient) in a single forward+backward
 # pass.  Wrapping it for scipy.minimize(jac=True) gives exact gradients
@@ -832,9 +832,9 @@ def _initial_params(labels, sigma0=0.5):
     return p
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # STANDARD ERRORS  (exact Hessian via JAX autodiff)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 
 def observed_covariance(result, y_jax, AADT_jax, baseline_jax, locals_jax,
                         rand_baseline, rand_local, draws, model, offset=None,
@@ -995,7 +995,7 @@ def compute_se(result, y_jax, AADT_jax, baseline_jax, locals_jax,
     try:
         H = np.array(hess_fn(p_star))
         H = np.where(np.isfinite(H), H, 0.0)
-        # â”€â”€ PARTE-regularized SEs (Alghamdi et al. 2026) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── PARTE-regularized SEs (Alghamdi et al. 2026) ──────────────
         # Uses data-adaptive shrinkage per eigen-direction instead of a
         # uniform ridge penalty that collapses to 1/Î» when the Hessian is
         # near-singular (producing identical SEs for all parameters).
@@ -1039,9 +1039,9 @@ def compute_se(result, y_jax, AADT_jax, baseline_jax, locals_jax,
     return se, cov
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # MODEL EVALUATOR  (called inside GA fitness)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 
 def _newton_polish(objective, params, bounds, iters=50, tol=1e-6):
     """Damped Newton finisher using the exact JAX Hessian.
@@ -1354,7 +1354,7 @@ def evaluate_model(solution,
     ll        = -float(objective(params))
     bic       = -2.0 * ll + (n_params + (1 if (rho and n_rand > 1) else 0)) * np.log(N)
 
-    # Significance penalty â€” diagonal Hessian via forward-over-reverse autodiff (O(p))
+    # Significance penalty — diagonal Hessian via forward-over-reverse autodiff (O(p))
     grad_fn   = jax.grad(objective)
     n_p       = len(params)
     diag_hess = jnp.array([
@@ -1403,9 +1403,9 @@ def _param_labels(selected_baseline, selected_local, rand_baseline, rand_local, 
     return labels
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # SOLVER-BASED SEARCH (MultiStartSA)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 
 def run_ga(data, baseline_vars, local_vars, R=200, corr_threshold=0.8,
            min_baseline=2, min_local=1,
@@ -1835,9 +1835,9 @@ def fit_final_model(data,
     return res, y_jax, AADT_jax, baseline_jax, locals_jax, draws, std_info, offset_jax
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # SUMMARY TABLE
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 
 def build_summary_table(result,
                         selected_baseline, selected_local,
@@ -1903,9 +1903,9 @@ def print_summary_table(df):
     print("=" * W + "\n")
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-# CMF REPORTING  â€”  traditional road-safety format
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
+# CMF REPORTING  —  traditional road-safety format
+# ─────────────────────────────────────────────────────────────
 
 def print_cmf_results(result,
                       selected_baseline, selected_local,
@@ -1930,19 +1930,19 @@ def print_cmf_results(result,
     col_w  = 20
 
     print("\n" + "=" * W)
-    print("   CRASH MODIFICATION FACTORS  â€”  Traditional Reporting Format")
+    print("   CRASH MODIFICATION FACTORS  —  Traditional Reporting Format")
     print("=" * W)
     print(f"   AADT reference (sample mean) : {AADT_mean:,.0f} veh/day")
     print(f"   Model                        : {model.upper()}")
     print()
-    print("   [R] = RANDOM parameter  â€” effect varies by site")
-    print("   [F] = FIXED  parameter  â€” effect constant across all sites")
+    print("   [R] = RANDOM parameter  — effect varies by site")
+    print("   [F] = FIXED  parameter  — effect constant across all sites")
 
-    # â”€â”€ Component A â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Component A ───────────────────────────────────────────
     alpha0 = params[idx]; idx += 1
 
     print(f"\n{'=' * W}")
-    print("  COMPONENT A  â€”  Site Characteristics  [CMF = exp(alpha_k)]")
+    print("  COMPONENT A  —  Site Characteristics  [CMF = exp(alpha_k)]")
     print(f"{'=' * W}")
     print(f"\n  Intercept  alpha0 = {alpha0:+.4f}  ->  exp(alpha0) = {np.exp(alpha0):.4f}")
 
@@ -1970,11 +1970,11 @@ def print_cmf_results(result,
         print()
         print("  NOTE: Mean CMF is the average effect; sigma captures site heterogeneity.")
 
-    # â”€â”€ Component B â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Component B ───────────────────────────────────────────
     beta0 = params[idx]; idx += 1
 
     print(f"\n{'=' * W}")
-    print("  COMPONENT B  â€”  AADT Elasticity  [CMF = AADT_mean ^ beta_k]")
+    print("  COMPONENT B  —  AADT Elasticity  [CMF = AADT_mean ^ beta_k]")
     print(f"  Evaluated at mean AADT = {AADT_mean:,.0f} veh/day")
     print(f"{'=' * W}")
     print(f"\n  Base elasticity  beta0 = {beta0:+.4f}")
@@ -2010,7 +2010,7 @@ def print_cmf_results(result,
             print("  NOTE: 'Eff. elast.' = beta0 + beta_k (mean elasticity when variable=1).")
             print("  Sigma captures site-level variation in the AADT-crash relationship.")
 
-    # â”€â”€ NB dispersion â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── NB dispersion ─────────────────────────────────────────
     if model == 'nb':
         theta = np.exp(params[idx])
         print(f"\n{'=' * W}")
@@ -2026,7 +2026,7 @@ def print_cmf_results(result,
         print(f"  alpha = {alpha:.4f}  ->  Var[Y] = mu * (1 + alpha)")
         print(f"  Larger alpha = greater overdispersion.")
 
-    # â”€â”€ Consolidated random-parameter summary â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Consolidated random-parameter summary ─────────────────
     any_random = any(rand_baseline) or any(rand_local)
     if any_random:
         print(f"\n{'=' * W}")
@@ -2061,9 +2061,9 @@ def print_cmf_results(result,
     print("\n" + "=" * W + "\n")
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 # MAIN
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
 
@@ -2097,8 +2097,8 @@ if __name__ == "__main__":
           f"({sum(rand_baseline)} in A,  {sum(rand_local)} in B)")
     print("-" * 72)
 
-    # â”€â”€ Final estimation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    print("\nFitting final model (R=500, JAX) â€¦")
+    # ── Final estimation ─────────────────────────────────────
+    print("\nFitting final model (R=500, JAX) …")
     (result,
      y_jax, AADT_jax, baseline_jax, locals_jax,
      draws) = fit_final_model(
@@ -2107,19 +2107,19 @@ if __name__ == "__main__":
         model=model, use_halton=use_halton, R=500
     )
 
-    # â”€â”€ Exact standard errors from JAX Hessian â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    print("\nComputing exact standard errors (JAX Hessian) â€¦")
+    # ── Exact standard errors from JAX Hessian ───────────────
+    print("\nComputing exact standard errors (JAX Hessian) …")
     se, cov = compute_se(
         result, y_jax, AADT_jax, baseline_jax, locals_jax,
         rand_baseline, rand_local, draws, R=500, model=model
     )
 
-    # â”€â”€ Coefficient table â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Coefficient table ─────────────────────────────────────
     df = build_summary_table(result, selected_baseline, selected_local,
                              rand_baseline, rand_local, model, se)
     print_summary_table(df)
 
-    # â”€â”€ CMF table â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── CMF table ─────────────────────────────────────────────
     AADT_mean = data["AADT"].mean()
     print_cmf_results(result, selected_baseline, selected_local,
                       rand_baseline, rand_local,

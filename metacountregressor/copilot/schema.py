@@ -104,6 +104,9 @@ class ExperimentSpec:
     offset_col: Optional[str] = None
     offset_expr: Optional[str] = None
     group_id_col: Optional[str] = None
+    event_col: Optional[str] = None       # survival/hazard: 0/1 censoring flag
+    budget_col: Optional[str] = None      # duration: per-period budget column
+    survival_family: str = "weibull_ph"   # weibull_ph | weibull | lognormal | loglogistic
     family: str = "count"  # count | cmf | duration | linear | multivariate | survival
     variables: List[VariableDecision] = field(default_factory=list)
     random_params: Dict[str, List[str]] = field(default_factory=dict)
@@ -116,6 +119,8 @@ class ExperimentSpec:
     seed: int = 0
     output_dir: str = "metacount_results"
     cmf: Dict[str, Any] = field(default_factory=dict)
+    activity_cols: List[str] = field(default_factory=list)  # multivariate outcomes
+    pavement: Dict[str, Any] = field(default_factory=dict)
     notes: List[str] = field(default_factory=list)
 
     @property
@@ -192,6 +197,9 @@ def spec_from_dict(data: Dict[str, Any]) -> ExperimentSpec:
         offset_col=data.get("offset_col"),
         offset_expr=data.get("offset_expr"),
         group_id_col=data.get("group_id_col"),
+        event_col=data.get("event_col"),
+        budget_col=data.get("budget_col"),
+        survival_family=str(data.get("survival_family", "weibull_ph")),
         family=str(data.get("family", "count")),
         variables=variables,
         random_params={
@@ -207,6 +215,8 @@ def spec_from_dict(data: Dict[str, Any]) -> ExperimentSpec:
         seed=int(data.get("seed", 0)),
         output_dir=str(data.get("output_dir", "metacount_results")),
         cmf=dict(data.get("cmf", {})),
+        activity_cols=[str(v) for v in (data.get("activity_cols") or [])],
+        pavement=dict(data.get("pavement", {})),
         notes=list(data.get("notes", [])),
     )
 

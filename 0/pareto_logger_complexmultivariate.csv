@@ -1,0 +1,10 @@
+bic,aic,layout,family,fixed_fit,rdm_fit,rdm_cor_fit,zi_fit,pvalues,copula,marginal,copula_flag,marginal_flag,selected_per_activity
+202.7595543654089,192.9511726937738,"[0, 0, 0, 1, 1, 1]",multivariate,,,,,,gaussian,nb,1,1,"[[""X""], [""Z""]]"
+202.7595543654089,192.9511726937738,"[1, 0, 0, 1, 0, 0]",multivariate,,,,,,gaussian,nb,0,0,"[[""X""], [""Z""]]"
+202.7595543654089,192.9511726937738,"[0, 0, 0, 1, 1, 0]",multivariate,,,,,,gaussian,nb,1,0,"[[""X""], [""Z""]]"
+202.7595543654089,192.9511726937738,"[0, 0, 0, 1, 0, 0]",multivariate,,,,,,gaussian,nb,0,0,"[[""X""], [""Z""]]"
+bic,aic,layout,family,fixed_fit,rdm_fit,rdm_cor_fit,zi_fit,pvalues,copula,marginal,copula_flag,marginal_flag,selected_per_activity
+202.7595543654089,192.9511726937738,"[0, 0, 0, 1, 0, 1]",multivariate,,,,,,gaussian,nb,0,1,"[[""X""], [""Z""]]"
+202.7595543654089,192.9511726937738,"[1, 0, 0, 1, 0, 1]",multivariate,,,,,,gaussian,nb,0,1,"[[""X""], [""Z""]]"
+202.7595543654089,192.9511726937738,"[0, 0, 0, 1, 1, 0]",multivariate,,,,,,gaussian,nb,1,0,"[[""X""], [""Z""]]"
+202.7595543654089,192.9511726937738,"[1, 0, 0, 1, 0, 1]",multivariate,,,,,,gaussian,nb,0,1,"[[""X""], [""Z""]]"

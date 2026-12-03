@@ -273,7 +273,8 @@ class CMFAGDSObjective:
     def __init__(self, data, variables, max_terms=8, min_lower=0, R=100, n_hops=1,
                  allow_models=MODELS, allow_dists=DISTS, allow_rho=RHOS,
                  integration="halton", seed=0, instance_name="run_agds_cmf",
-                 max_time=1e9, forbid_together=None, upper_only=None):
+                 max_time=1e9, forbid_together=None, upper_only=None,
+                 cmf_form="auto", max_lower=None, allow_both=True):
         self.data = data
         self.variables = list(variables)
         self.K = len(self.variables)
@@ -282,6 +283,32 @@ class CMFAGDSObjective:
         # a genuinely hierarchical CMF.  With min_lower = 0 the search may
         # return a plain random-parameters model instead; set it to 1 to keep
         # the search inside the hierarchical class.
+        # ``cmf_form`` names the two shapes this search can return, so callers
+        # do not have to reach for max_lower/min_lower:
+        #   "constant" -- every selected covariate sits in the upper tier, so
+        #                 its CMF does not move with AADT (an ordinary CMF);
+        #   "auto"     -- either tier, chosen by BIC (the historical behaviour);
+        #   "varying"  -- at least one lower-tier term, i.e. the CMF is a
+        #                 function of AADT (the hierarchical form).
+        if cmf_form not in ("auto", "constant", "varying"):
+            raise ValueError(
+                "cmf_form must be 'auto', 'constant' or 'varying', "
+                f"not {cmf_form!r}")
+        if cmf_form == "constant":
+            max_lower, min_lower = 0, 0
+        elif cmf_form == "varying":
+            min_lower = max(int(min_lower), 1)
+        self.cmf_form = cmf_form
+        # A covariate may carry a level and an AADT gradient at once
+        # (tier 3). Without it the search can only choose between a
+        # constant CMF and a pure power term, which is not the form the
+        # CMF-function literature reports.
+        self.allow_both = bool(allow_both) and cmf_form != "constant"
+        self.max_lower = (None if max_lower is None
+                          else min(int(max_lower), self.K))
+        if self.max_lower is not None and self.max_lower < int(min_lower):
+            raise ValueError(
+                f"max_lower={self.max_lower} is below min_lower={min_lower}")
         self.min_lower = int(min_lower)
         self.R = R
         self.n_hops = n_hops
@@ -317,7 +344,9 @@ class CMFAGDSObjective:
         dist_vals = [0] + list(range(1, len(self.allow_dists) + 1))
         self._discrete_values = (
             [[0, 1] for _ in range(K)]                    # include
-            + [[1] if str(v) in self.upper_only else [1, 2]
+            + [[1] if (str(v) in self.upper_only
+                     or self.max_lower == 0)
+               else ([1, 2, 3] if self.allow_both else [1, 2])
                for v in self.variables]                   # tier
             + [list(dist_vals) for _ in range(K)]         # fixed / random+dist
             + [list(range(1, len(self.allow_models) + 1))]  # model
@@ -360,13 +389,14 @@ class CMFAGDSObjective:
     def decode(self, layout):
         K = self.K
         inc = [int(layout[i]) for i in range(K)]
-        tier = [1 if str(v) in self.upper_only else int(layout[K + i])
+        tier = [1 if (str(v) in self.upper_only or self.max_lower == 0)
+                else int(layout[K + i])
                 for i, v in enumerate(self.variables)]
         dst = [int(layout[2 * K + i]) for i in range(K)]
         model = self.allow_models[int(layout[3 * K]) - 1]
         rho = self.allow_rho[int(layout[3 * K + 1])]
-        base_m = np.array([inc[i] and tier[i] == 1 for i in range(K)], float)
-        loc_m = np.array([inc[i] and tier[i] == 2 for i in range(K)], float)
+        base_m = np.array([inc[i] and tier[i] in (1, 3) for i in range(K)], float)
+        loc_m = np.array([inc[i] and tier[i] in (2, 3) for i in range(K)], float)
         rand = [d != 0 for d in dst]
         names = [self.allow_dists[d - 1] if d else "normal" for d in dst]
         return base_m, loc_m, rand, names, model, rho
@@ -394,7 +424,9 @@ class CMFAGDSObjective:
         if key in self.cache:
             return {"layout": list(layout), "bic": self.cache[key]}
         n_lower = len(sp["lower"])
-        if n_terms == 0 or n_terms > self.max_terms or n_lower < self.min_lower:
+        if (n_terms == 0 or n_terms > self.max_terms
+                or n_lower < self.min_lower
+                or (self.max_lower is not None and n_lower > self.max_lower)):
             self.cache[key] = 1e12
             return {"layout": list(layout), "bic": 1e12}
         if find_violation(sp, self.forbid_together):
