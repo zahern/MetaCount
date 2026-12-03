@@ -388,12 +388,23 @@ class CMFAGDSObjective:
                  min_shape_lower=0, min_elasticity_spread=0.0,
                  max_insig=None, pareto=False, offset_mode="log_length",
                  cmf_form="auto", allow_both=True, group=None,
-                 genes="slots"):
+                 group_choices=(), genes="slots"):
         # The column the random coefficients are drawn over.  It travels with
         # the objective because it is part of the specification: without it a
         # random parameter is heterogeneity across rows, and the partial-pooling
         # reading of its scale has no group to refer to.
         self.group = group
+        # The pooling factors the search may choose between.  Empty keeps the
+        # grouping factor a property of the experiment, which is how every
+        # archived run was produced; a non-empty tuple adds one structural gene,
+        # 0 meaning no pooling and j meaning ``group_choices[j - 1]``, so the
+        # search can price a random coefficient both as between-group variance
+        # for one partition and as per-observation heterogeneity for none.
+        self.group_choices = tuple(str(g) for g in group_choices)
+        if self.group_choices and self.group is not None:
+            raise ValueError(
+                "group fixes the pooling factor and group_choices lets the "
+                "search choose between factors; pass one or the other")
         # How the layout encodes tiers.  "slots" is two independent per-tier
         # genes (0 absent, 1 fixed, 2.. random with a mixing distribution), so a
         # covariate can sit in both tiers at once with its own status in each.
@@ -405,6 +416,13 @@ class CMFAGDSObjective:
         if genes not in ("slots", "v1"):
             raise ValueError(f"genes must be 'slots' or 'v1', not {genes!r}")
         self.genes = genes
+        # The name a saved layout is stamped with: ``slots+group`` says its last
+        # cell is the pooling choice, ``slots`` says there is no such cell.  The
+        # sweep and the converter spell the same name
+        # (``cmf_spec_encoding.encoding_name``) so one layout is readable by all
+        # three; stamping a gene-carrying layout ``slots`` is how a reader drops
+        # the pooling factor without noticing.
+        self.encoding = f"{genes}+group" if self.group_choices else genes
         self.data = data
         self.offset_mode = offset_mode
         # ``cmf_form`` names the two shapes this search can return, so callers
@@ -627,6 +645,8 @@ class CMFAGDSObjective:
                for v in self.variables]                   # lower slot
             + [list(range(1, len(self.allow_models) + 1))]  # model
             + [list(range(len(self.allow_rho)))]          # rho index
+            + ([list(range(len(self.group_choices) + 1))]  # group index
+               if self.group_choices else [])
         )
 
     # --- interface used by SparseEA_AGDS ---------------------------------
@@ -1070,7 +1090,7 @@ class CMFAGDSObjective:
             lay[K:2 * K] = up
             lay[2 * K:3 * K] = lo
             if not self.constraint_violations(self.spec(lay)):
-                return lay
+                return self._pin_group(lay)
             if (tuple(inc), tuple(up), tuple(lo)) == before:
                 break
 
@@ -1080,7 +1100,47 @@ class CMFAGDSObjective:
         left = self.constraint_violations(self.spec(lay))
         if left:
             raise ConstraintRepairError(self.instance_name, layout, left)
+        return self._pin_group(lay)
+
+    def _pin_group(self, lay):
+        """Hold the pooling gene to a value the layout can mean.
+
+        Two rules, and both exist so that one model keeps one spelling.  A gene
+        outside the declared domain is written back to the nearest legal value
+        rather than left to be decoded as a column that was never offered.  And
+        when no coefficient in the specification is random, there is nothing to
+        pool: the gene is written 0, exactly as ``rho`` is written 0 when fewer
+        than two coefficients are random.  Anything else would let a single
+        fitted model appear in the search several times under group names that
+        cannot change its likelihood.
+        """
+        if not self.group_choices:
+            return lay
+        i = 3 * self.K + 2
+        gene = int(lay[i]) if len(lay) > i else 0
+        gene = min(max(gene, 0), len(self.group_choices))
+        lay[i] = gene
+        spec = self.spec(lay)
+        if not (any(spec.get("rand_upper") or ())
+                or any(spec.get("rand_lower") or ())):
+            lay[i] = 0
         return lay
+
+    def layout_group(self, layout):
+        """The pooling column a layout names, or None for no pooling.
+
+        The gene is present only when the experiment declares choices.  Without
+        them the layout carries none and the experiment's fixed group stands,
+        so a layout recorded before the gene existed keeps the meaning it was
+        fitted under.
+        """
+        if not self.group_choices:
+            return self.group
+        i = 3 * self.K + 2
+        gene = int(layout[i]) if len(layout) > i else 0
+        gene = min(max(gene, 0), len(self.group_choices))
+        return self.group_choices[gene - 1] if gene else None
+
     def decode(self, layout):
         """The two tier masks and their per-tier mixing, from one layout.
 
@@ -1134,7 +1194,7 @@ class CMFAGDSObjective:
                 "rand_lower": pr(rand_l, loc_m),
                 "dist_upper": pn(dist_u, base_m),
                 "dist_lower": pn(dist_l, loc_m),
-                "model": model, "group": self.group,
+                "model": model, "group": self.layout_group(layout),
                 "rho": rho if sum(pr(rand_u, base_m)) + sum(
                     pr(rand_l, loc_m)) > 1 else 0.0}
 
@@ -1221,7 +1281,8 @@ class CMFAGDSObjective:
                 rand_local_all=list(rand_l), R=self.R,
                 integration=self.integration, n_hops=self.n_hops,
                 dists_all=dists_all, rho=sp["rho"],
-                offset_mode=self.offset_mode, group_col=self.group)
+                offset_mode=self.offset_mode,
+                group_col=self.layout_group(layout))
             fit = float(fit)
             coefficients = dict((info or {}).get("coefficients") or {})
             n_insig = (info or {}).get("n_insig")
@@ -1284,7 +1345,7 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
             layout, best_struct, pareto_memory, history = res
             archive = getattr(agds, "pareto_archive", pareto_memory)
             archive = [{**p, "layout": list(p["layout"]),
-                        "layout_encoding": obj.genes} for p in archive]
+                        "layout_encoding": obj.encoding} for p in archive]
             for point in archive:
                 point.setdefault("spec", obj.spec(point["layout"]))
             front = pareto_front_2d(archive)
@@ -1293,7 +1354,7 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                           "bic": float(best_struct["bic"]),
                           "n_insig": int(best_struct.get("n_insig", 1e12)),
                           "spec": obj.spec(layout),
-                          "layout_encoding": obj.genes}]
+                          "layout_encoding": obj.encoding}]
             zero = [p for p in front if int(p["n_insig"]) == 0]
             selected = min(zero or front,
                            key=lambda p: (int(p["n_insig"]), float(p["bic"])))
@@ -1315,7 +1376,7 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
             out.append({"seed": s, "fitness": fit, "layout": list(selected["layout"]),
                         # The encoding without which the layout decodes to a
                         # different model: stored beside every saved layout.
-                        "layout_encoding": obj.genes,
+                        "layout_encoding": obj.encoding,
                         "spec": spec, "n_evaluated": len(obj.cache),
                         "convergence": convergence,
                         "selected_n_insig": int(selected["n_insig"]),
@@ -1337,7 +1398,7 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     "generation_best_bic": [float(v) for v in best_collection],
                 }
             out.append({"seed": s, "fitness": float(fit), "layout": list(layout),
-                        "layout_encoding": obj.genes,
+                        "layout_encoding": obj.encoding,
                         "spec": obj.spec(layout), "n_evaluated": len(obj.cache),
                         "convergence": convergence})
             if convergence:
