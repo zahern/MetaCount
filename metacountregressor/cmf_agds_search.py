@@ -12,6 +12,7 @@ catalogue with the AADT attribution of the lower-tier terms.
 """
 
 import random
+import zlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,6 +25,75 @@ from .metaheuristics import SparseEA_AGDS
 DISTS = ("normal", "uniform", "triangular", "lognormal")
 RHOS = (0.0, 0.3, 0.6)
 MODELS = ("poisson", "nb")
+
+class ConstraintRepairError(ValueError):
+    """A layout could not be repaired inside the search's hard constraints.
+
+    Raised instead of returning the layout unchanged.  An unrepaired layout is
+    scored with the 1e12 sentinel and never fitted, so handing it back spends
+    an evaluation to learn nothing and hides a broken constraint set behind a
+    population that simply never improves.  ``violations`` names the rules that
+    could not be met, which is what a caller needs to see: it means the
+    constraint set is unsatisfiable for these candidates, or a rule has no
+    repair and one has to be written for it.
+    """
+
+    def __init__(self, instance, layout, violations):
+        self.instance = str(instance)
+        self.layout = [int(v) for v in layout]
+        self.violations = list(violations)
+        super().__init__(
+            f"{self.instance}: cannot repair a layout to satisfy "
+            f"{len(self.violations)} constraint(s): "
+            + "; ".join(self.violations))
+
+# A free-length fit estimates the exposure exponent by dropping the unit
+# offset and letting this covariate carry it, so the fitted exponent is the
+# term's own coefficient rather than one plus it.  The name is the engine's:
+# one constant, so the two sides cannot drift apart.
+FREE_LENGTH_VAR = G.EXPOSURE_LOG_VAR
+
+
+def with_free_length(data, variables):
+    """Return ``(data, variables)`` with a log-length covariate added.
+
+    Pair this with ``offset_mode='none'``: the unit exposure offset is dropped
+    and ``FREE_LENGTH_VAR`` carries the exponent, so ``beta[LOGL]`` itself is
+    the estimated exponent.  The objective keeps the term out of the elasticity
+    tier -- there it would multiply AADT, which is not what a length term means
+    -- and keeps it in every fitted model, so a free-length run always has an
+    exposure term.  Refits read the convention back off the specification
+    (``offset_mode_for``), so no flag has to travel beside it.
+    """
+    if "LENGTH" not in data.columns:
+        raise ValueError("free length needs a LENGTH column in the data")
+    data = data.copy()
+    data[FREE_LENGTH_VAR] = np.log(np.asarray(data["LENGTH"], dtype=np.float64))
+    variables = list(variables)
+    if FREE_LENGTH_VAR not in variables:
+        variables.append(FREE_LENGTH_VAR)
+    return data, variables
+
+
+def offset_mode_for(spec):
+    """Exposure convention implied by a fitted specification.
+
+    A specification with an upper-tier ``FREE_LENGTH_VAR`` estimates the
+    exponent: the unit offset was dropped and the covariate carries it.  Any
+    other specification is the conventional fixed-exponent fit.  Deriving the
+    mode from the specification, rather than passing a flag beside it, is what
+    keeps a refit from applying an offset the searched model did not have --
+    or from dropping one it did.
+
+    Raises where the covariates and the convention disagree (a length term in
+    the elasticity tier, say), so a malformed specification fails here rather
+    than fitting.
+    """
+    upper = [str(v) for v in spec.get("upper", ())]
+    lower = [str(v) for v in spec.get("lower", ())]
+    mode = "none" if FREE_LENGTH_VAR in upper else "log_length"
+    G.check_exposure_terms(upper, lower, mode)
+    return mode
 
 
 def _is_binary(series) -> bool:
@@ -264,25 +334,79 @@ def find_violation(spec, forbidden):
     return None
 
 
+def pareto_front_2d(points, bic_key="bic", insig_key="n_insig"):
+    """Non-dominated points for minimising BIC and the insignificant count.
+
+    The search itself uses the multi-objective branch of SparseEA-AGDS.  This
+    helper reduces its evaluated archive to the lower-left staircase: sort by
+    BIC ascending, then retain a point only when it improves the best
+    insignificant count seen so far.  O(n log n), unlike an all-pairs front.
+    """
+    valid = []
+    seen = set()
+    for point in points:
+        try:
+            bic = float(point[bic_key])
+            n_insig = int(point[insig_key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (np.isfinite(bic) and np.isfinite(n_insig)):
+            continue
+        if bic >= 1e12 or n_insig >= 10 ** 11:
+            continue
+        key = (bic, n_insig)
+        if key in seen:
+            continue
+        seen.add(key)
+        out = dict(point)
+        out[bic_key] = bic
+        out[insig_key] = n_insig
+        valid.append(out)
+    valid.sort(key=lambda p: (p[bic_key], p[insig_key]))
+    front = []
+    best_insig = float("inf")
+    for point in valid:
+        if point[insig_key] < best_insig:
+            front.append(point)
+            best_insig = point[insig_key]
+    return front
+
+
 class CMFAGDSObjective:
     """Adapter exposing the interface SparseEA_AGDS expects."""
 
     is_multi = False
     maximize = False
 
-    def __init__(self, data, variables, max_terms=8, min_lower=0, R=100, n_hops=1,
+    def __init__(self, data, variables, max_terms=None, max_upper=None,
+                 max_lower=None, min_lower=0, min_upper=0,
+                 min_terms=0, R=100, n_hops=1,
                  allow_models=MODELS, allow_dists=DISTS, allow_rho=RHOS,
                  integration="halton", seed=0, instance_name="run_agds_cmf",
                  max_time=1e9, forbid_together=None, upper_only=None,
-                 cmf_form="auto", max_lower=None, allow_both=True):
+                 lower_only=None, require_lower_any=None, shape_vars=None,
+                 min_shape_lower=0, min_elasticity_spread=0.0,
+                 max_insig=None, pareto=False, offset_mode="log_length",
+                 cmf_form="auto", allow_both=True, group=None,
+                 genes="slots"):
+        # The column the random coefficients are drawn over.  It travels with
+        # the objective because it is part of the specification: without it a
+        # random parameter is heterogeneity across rows, and the partial-pooling
+        # reading of its scale has no group to refer to.
+        self.group = group
+        # How the layout encodes tiers.  "slots" is two independent per-tier
+        # genes (0 absent, 1 fixed, 2.. random with a mixing distribution), so a
+        # covariate can sit in both tiers at once with its own status in each.
+        # "v1" is the archived form: one tier gene (1 upper, 2 lower, 3 both)
+        # and one mixing gene shared by whichever tiers it occupies.  The two
+        # overlap in value -- a v1 tier of 1 or 2 is a legal slot -- so reading
+        # one as the other is silent, which is why the encoding is named here
+        # rather than guessed.
+        if genes not in ("slots", "v1"):
+            raise ValueError(f"genes must be 'slots' or 'v1', not {genes!r}")
+        self.genes = genes
         self.data = data
-        self.variables = list(variables)
-        self.K = len(self.variables)
-        self.max_terms = max_terms
-        # A lower-tier term makes the AADT elasticity covariate-dependent, i.e.
-        # a genuinely hierarchical CMF.  With min_lower = 0 the search may
-        # return a plain random-parameters model instead; set it to 1 to keep
-        # the search inside the hierarchical class.
+        self.offset_mode = offset_mode
         # ``cmf_form`` names the two shapes this search can return, so callers
         # do not have to reach for max_lower/min_lower:
         #   "constant" -- every selected covariate sits in the upper tier, so
@@ -299,25 +423,61 @@ class CMFAGDSObjective:
         elif cmf_form == "varying":
             min_lower = max(int(min_lower), 1)
         self.cmf_form = cmf_form
-        # A covariate may carry a level and an AADT gradient at once
-        # (tier 3). Without it the search can only choose between a
-        # constant CMF and a pure power term, which is not the form the
-        # CMF-function literature reports.
+        # Tier 3 lets one covariate carry a level and an AADT gradient
+        # together; without it a CMF is either constant or a pure power
+        # term, never exp(a + c*logAADT).
         self.allow_both = bool(allow_both) and cmf_form != "constant"
+        self.variables = list(variables)
+        self.K = len(self.variables)
+        # With no explicit bound every candidate can enter the model.  A
+        # supplied bound is still capped at the number that exists, so callers
+        # that ask for "all" with a large number behave like max_terms=None.
+        self.max_terms = (self.K if max_terms is None
+                          else min(int(max_terms), self.K))
+        if self.max_terms < 1:
+            raise ValueError("max_terms must allow at least one selected term")
+        # Optional per-tier caps: K_U^max and K_L^max of the dimension bounds.
+        # None leaves the tier unbounded, so max_terms remains the only
+        # dimension constraint (the historical behaviour).  Enforced in
+        # get_fitness, so a violating layout is never fitted or archived.
+        self.max_upper = (None if max_upper is None
+                          else min(int(max_upper), self.K))
         self.max_lower = (None if max_lower is None
                           else min(int(max_lower), self.K))
-        if self.max_lower is not None and self.max_lower < int(min_lower):
+        for _name, _value in (("max_upper", self.max_upper),
+                              ("max_lower", self.max_lower)):
+            if _value is not None and _value < 0:
+                raise ValueError(f"{_name} must be non-negative")
+        # Hard floor on the total number of selected covariates, counting both
+        # tiers.  This is deliberately separate from max_terms: a model with
+        # only the intercept and AADT slope (plus a term or two) is not a
+        # multivariate paper model even when its BIC is good.  A violating
+        # layout is rejected in get_fitness and never enters the archive.
+        self.min_terms = int(min_terms)
+        if self.min_terms < 0:
+            raise ValueError("min_terms must be non-negative")
+        if self.min_terms > self.max_terms:
             raise ValueError(
-                f"max_lower={self.max_lower} is below min_lower={min_lower}")
+                f"min_terms={self.min_terms} exceeds max_terms={self.max_terms}")
+        # A lower-tier term makes the AADT elasticity covariate-dependent, i.e.
+        # a genuinely hierarchical CMF.  With min_lower = 0 the search may
+        # return a plain random-parameters model instead; set it to 1 to keep
+        # the search inside the hierarchical class.
         self.min_lower = int(min_lower)
+        # An upper-tier term is the conventional CMF part.  Requiring at least
+        # one keeps a lower-tier-only elasticity model from winning; 0 leaves
+        # the constraint off for callers that want it.
+        self.min_upper = int(min_upper)
         self.R = R
         self.n_hops = n_hops
         self.integration = integration
         self.allow_models = tuple(allow_models)
         self.allow_dists = tuple(allow_dists)
         self.allow_rho = tuple(allow_rho)
+        self.pareto = bool(pareto)
+        self.is_multi = self.pareto
         self._obj_1 = "bic"
-        self._obj_2 = None
+        self._obj_2 = "n_insig" if self.pareto else None
         self.instance_name = instance_name
         self._seed = seed
         self._max_time = max_time
@@ -325,8 +485,8 @@ class CMFAGDSObjective:
         self.Last_Sol = None
         # Pairs that must not be co-selected (nested indicators and the like).
         # Enforced as a hard constraint in get_fitness, alongside max_terms and
-        # min_lower: a violating layout is never scored, so the search cannot
-        # report one as its winner.
+        # min_upper/min_lower: a violating layout is never scored, so the
+        # search cannot report one as its winner.
         self.forbid_together = normalise_forbidden(forbid_together)
         # Terms whose effect is taken not to scale with AADT: they may only be
         # fitted in the upper tier, where the coefficient is a plain CMF rather
@@ -338,17 +498,133 @@ class CMFAGDSObjective:
         if unknown:
             raise ValueError(
                 f"upper_only names not among the candidates: {sorted(unknown)}")
+        # The mirror restriction: exposure and traffic-composition counts may
+        # only be fitted in the lower tier, where the coefficient modifies the
+        # AADT elasticity.  A volume variable is not a treatment, so exp(coef)
+        # over its observed range is not a CMF.
+        lower_only = {str(v) for v in (lower_only or ())}
+        unknown = lower_only - {str(v) for v in self.variables}
+        if unknown:
+            raise ValueError(
+                f"lower_only names not among the candidates: {sorted(unknown)}")
+        both = upper_only & lower_only
+        if both:
+            raise ValueError(
+                f"variables declared both upper_only and lower_only: {sorted(both)}")
+        if self.offset_mode not in G.EXPOSURE_OFFSET_MODES:
+            raise ValueError(
+                f"offset_mode must be one of {G.EXPOSURE_OFFSET_MODES}, "
+                f"not {self.offset_mode!r}")
+        # The search always fits segment-length exposure, so it is the one
+        # place that insists the column is there.  The engine's
+        # exposure_offset stays lenient for pipelines whose counts are not
+        # per unit length; without this check a fixed-exponent run on a frame
+        # that had lost LENGTH would fit the exponent as zero and score that
+        # as a legitimate model.
+        if self.offset_mode == "point":
+            # Point facilities (intersections, roundabouts): exposure is
+            # AADT with its own estimated exponent, there is no length to
+            # normalise by, and no log-length covariate to carry it.
+            if "AADT" not in data.columns:
+                raise ValueError(
+                    "offset_mode='point' needs an AADT column to carry "
+                    "the exposure")
+            if FREE_LENGTH_VAR in {str(v) for v in self.variables}:
+                raise ValueError(
+                    f"offset_mode='point' uses AADT as the exposure, so "
+                    f"{FREE_LENGTH_VAR} cannot also be a covariate")
+        if self.offset_mode == "log_length" and "LENGTH" not in data.columns:
+            raise ValueError(
+                "offset_mode='log_length' needs a LENGTH column to form the "
+                "exposure offset; the search will not fit a length-based "
+                "crash model with the exponent fixed at zero")
+        # Dropping the unit offset makes the log-length covariate the only
+        # exposure term, so it must be a candidate; and it belongs in the upper
+        # tier, where it is a plain exposure coefficient.  In the elasticity
+        # tier it would multiply AADT, which is meaningless for a length term,
+        # so the tier is overridden here rather than trusted from the caller.
+        if self.offset_mode == "none":
+            if FREE_LENGTH_VAR not in {str(v) for v in self.variables}:
+                raise ValueError(
+                    "offset_mode='none' estimates the length exponent from the "
+                    f"{FREE_LENGTH_VAR} covariate, which is not among the "
+                    "candidates; add it with with_free_length()")
+            if FREE_LENGTH_VAR in lower_only:
+                raise ValueError(
+                    f"{FREE_LENGTH_VAR} cannot be lower_only: a length term in "
+                    "the elasticity tier would multiply AADT")
+            upper_only.add(FREE_LENGTH_VAR)
         self.upper_only = frozenset(upper_only)
+        self.lower_only = frozenset(lower_only)
+        # A structural family constraint: at least one of these variables must
+        # occupy the lower tier, so the fitted AADT elasticity actually depends
+        # on the named shape/geometry family.  This is separate from
+        # ``lower_only``, which forbids the upper tier but does not require the
+        # variable to be selected at all.
+        require_lower_any = {str(v) for v in (require_lower_any or ())}
+        unknown = require_lower_any - {str(v) for v in self.variables}
+        if unknown:
+            raise ValueError(
+                f"require_lower_any names not among the candidates: {sorted(unknown)}")
+        impossible = require_lower_any & upper_only
+        if impossible:
+            raise ValueError(
+                "require_lower_any cannot contain upper_only variables: "
+                f"{sorted(impossible)}")
+        self.require_lower_any = frozenset(require_lower_any)
+        # Require a minimum number of geometry/cross-section terms in the lower
+        # tier.  ``require_lower_any`` guarantees at least one named shape term;
+        # this stronger form counts the selected shape terms, so a model cannot
+        # satisfy the constraint with a single token geometry variable when two
+        # shape effects are requested.
+        shape_vars = {str(v) for v in (shape_vars or ())}
+        unknown = shape_vars - {str(v) for v in self.variables}
+        if unknown:
+            raise ValueError(
+                f"shape_vars names not among the candidates: {sorted(unknown)}")
+        self.shape_vars = frozenset(shape_vars)
+        self.min_shape_lower = int(min_shape_lower)
+        if self.min_shape_lower < 0:
+            raise ValueError("min_shape_lower must be non-negative")
+        if self.min_shape_lower and not self.shape_vars:
+            raise ValueError("min_shape_lower requires a non-empty shape_vars set")
+        eligible_shape = self.shape_vars - upper_only
+        if self.min_shape_lower > len(eligible_shape):
+            raise ValueError(
+                "min_shape_lower exceeds the number of lower-eligible shape "
+                f"variables: requested {self.min_shape_lower}, eligible "
+                f"{len(eligible_shape)}")
+        # Require a minimum 5th-to-95th-percentile spread of the site-specific
+        # AADT elasticity.  This turns "a shape term is present" into "the
+        # shape term materially moves the AADT response".  Zero disables it.
+        self.min_elasticity_spread = float(min_elasticity_spread)
+        if self.min_elasticity_spread < 0:
+            raise ValueError("min_elasticity_spread must be non-negative")
+        # Legacy hard significance gate.  In Pareto mode significance is a
+        # second objective (``n_insig``), not a rejection rule, so the gate is
+        # deliberately disabled.
+        self.max_insig = (None if (self.pareto or max_insig is None)
+                          else int(max_insig))
+        if self.max_insig is not None and self.max_insig < 0:
+            raise ValueError("max_insig must be non-negative or None")
         self.cache = {}
         K = self.K
-        dist_vals = [0] + list(range(1, len(self.allow_dists) + 1))
+        # One slot domain per tier: 0 absent from that tier, 1 fixed, 2.. random
+        # with each mixing distribution.  This is the same code space the
+        # project's cmf_spec_encoding uses (slot * 6 + slot) provided
+        # ``allow_dists`` keeps its four-value order; a shorter or reordered set
+        # would make a sweep state and an engine layout two dialects, so the
+        # slot domain is derived from ``allow_dists`` here and nowhere restated.
+        slots = [0, 1] + list(range(2, 2 + len(self.allow_dists)))
         self._discrete_values = (
-            [[0, 1] for _ in range(K)]                    # include
-            + [[1] if (str(v) in self.upper_only
-                     or self.max_lower == 0)
-               else ([1, 2, 3] if self.allow_both else [1, 2])
-               for v in self.variables]                   # tier
-            + [list(dist_vals) for _ in range(K)]         # fixed / random+dist
+            [[1] if (self.offset_mode == "none" and v == FREE_LENGTH_VAR)
+             else [0, 1] for v in self.variables]         # include
+            + [[1] if str(v) in self.upper_only
+               else ([0] if str(v) in self.lower_only else list(slots))
+               for v in self.variables]                   # upper slot
+            + [[1] if str(v) in self.lower_only
+               else ([0] if str(v) in self.upper_only else list(slots))
+               for v in self.variables]                   # lower slot
             + [list(range(1, len(self.allow_models) + 1))]  # model
             + [list(range(len(self.allow_rho)))]          # rho index
         )
@@ -386,89 +662,684 @@ class CMFAGDSObjective:
         return self.instance_name
 
     # --- decoding ---------------------------------------------------------
+    # --- constrained reproduction --------------------------------------
+    def repair_layout(self, layout):
+        """Push a layout back inside the hard constraints, or say why not.
+
+        The genetic operators know nothing about the budget, so an
+        unconstrained offspring is mostly infeasible: under the Washington
+        constraints a uniform draw violates one 97.6% of the time.  A violating
+        individual is scored with the 1e12 sentinel and never fitted, so a
+        population that keeps proposing them cannot make progress.
+
+        The repair is deterministic given the layout -- its choices come from a
+        generator seeded by the include and tier genes -- so the same child
+        always repairs to the same specification and a seeded run replays
+        exactly.  One pass applies each rule:
+
+          1. tier genes the domain already fixes (``upper_only``,
+             ``lower_only``, the free-length covariate) are rewritten;
+          2. a forbidden pair is broken by dropping a member that is neither
+             kept nor the only term of its tier;
+          3. the term count is trimmed to ``max_terms`` (and to what the two
+             tier caps can hold), then topped up to ``min_terms``;
+          4. the set is made able to host the rules that name variables or
+             tiers: a ``require_lower_any`` term, the ``min_shape_lower`` shape
+             terms, and enough lower- and upper-eligible terms for the two tier
+             floors.  A term that is not selected cannot be moved into a tier,
+             so this has to happen before the tiers are chosen;
+          5. every selected term is given a tier by ``assign``, which solves the
+             four tier rules (``min_upper``, ``min_lower``, ``max_upper``,
+             ``max_lower``) as the one count problem they are.
+
+        Meeting the rules one at a time does not work: a floor met by moving a
+        term across can empty the other tier, a term added for a requirement can
+        re-form a forbidden pair, and two rules on the same tier can each evict
+        the other's term.  The passes therefore repeat until every rule in
+        :meth:`constraint_violations` holds or nothing changes, and a layout
+        still infeasible then raises ``ConstraintRepairError`` naming the rules.
+        Returning it unchanged would hand ``get_fitness`` a proposal it is
+        certain to reject, which is the waste this hook exists to remove.
+
+        Rules that no layout can satisfy for these candidates (a ``min_terms``
+        above the number of candidates, a floor above its cap) raise on the
+        first call instead of quietly producing a run that never fits anything.
+        """
+        K = self.K
+        names = [str(v) for v in self.variables]
+        lay = [int(v) for v in layout]
+        inc = [1 if v else 0 for v in lay[:K]]
+        up = [int(v) for v in lay[K:2 * K]]
+        lo = [int(v) for v in lay[2 * K:3 * K]]
+        # The same normalisation ``decode`` applies, done once here so every
+        # count, cap and floor in the repair measures the model that will be
+        # fitted: a declared single-tier covariate has no slot in the other
+        # tier, and ``allow_both=False`` keeps a term out of both at once.
+        for i, n in enumerate(names):
+            if n in self.upper_only:
+                lo[i] = 0
+            elif n in self.lower_only:
+                up[i] = 0
+            if not self.allow_both and up[i] and lo[i]:
+                lo[i] = 0
+        # The seed covers both slot vectors, so the repair stays a deterministic
+        # function of the layout it is given.
+        seed = zlib.crc32(bytes(max(0, min(255, v))
+                                for v in inc + up + lo))
+        rng = random.Random(seed)
+        dual = [i for i in range(K)
+                if names[i] not in self.upper_only
+                and names[i] not in self.lower_only]
+        kept = set() if self.offset_mode != "none" else {
+            i for i, n in enumerate(names) if n == FREE_LENGTH_VAR}
+        # Terms a rule asks for, or has no choice about.  They are what makes a
+        # tight budget feasible -- one term can satisfy the shape floor and the
+        # named requirement at once -- so every other rule drops them last.
+        named = ((lambda i: names[i] in self.require_lower_any)
+                 if self.require_lower_any else (lambda i: False))
+        shape = ((lambda i: names[i] in self.shape_vars)
+                 if self.min_shape_lower else (lambda i: False))
+        wanted = lambda i: named(i) or shape(i) or i in kept
+        lower_ok = lambda i: names[i] not in self.upper_only
+        upper_ok = lambda i: names[i] not in self.lower_only
+
+        def members():
+            upper = {i for i in range(K) if inc[i] and up[i]}
+            lower = {i for i in range(K) if inc[i] and lo[i]}
+            return upper, lower
+
+        def size():
+            # Coefficients, not covariates: a covariate in both tiers carries
+            # one per tier, and the budget and the caps bound coefficients.
+            return sum(1 for i in range(K) if inc[i] and up[i]) + \
+                sum(1 for i in range(K) if inc[i] and lo[i])
+
+        def chosen():
+            return {names[i] for i in range(K) if inc[i]}
+
+        def pair_ok(i):
+            trial = chosen() | {names[i]}
+            return not any(pair <= trial for pair in self.forbid_together)
+
+        def break_pairs():
+            """Drop one member of every co-selected forbidden pair."""
+            for _ in range(4 * K):
+                up, lo = members()
+                clash = [p for p in self.forbid_together if p <= chosen()]
+                if not clash:
+                    return
+                victim = []
+                for pair in clash:
+                    idx = [i for i in range(K) if inc[i] and names[i] in pair]
+                    free = [i for i in sorted(idx) if i not in kept]
+                    # Never empty a tier that has a floor: the floor would be
+                    # refilled straight away and could re-form the pair.
+                    spare = [i for i in free
+                             if (i in up and len(up) > max(self.min_upper, 1))
+                             or (i in lo and len(lo) > max(self.min_lower, 1))]
+                    victim = spare or free
+                    if victim:
+                        break
+                if not victim:
+                    return
+                inc[rng.choice(victim)] = 0
+
+        def trim():
+            """Cut the selected set down to what the caps can hold.
+
+            The budget bounds coefficients, so a dual member spends two: when the
+            set is one over, its cheaper repair is to leave one tier rather than
+            to drop a whole covariate, which would save two.
+            """
+            limit = self.max_terms
+            if self.max_upper is not None and self.max_lower is not None:
+                limit = min(limit, self.max_upper + self.max_lower)
+            for _ in range(4 * K):
+                if size() <= limit:
+                    return
+                both = [i for i in range(K)
+                        if inc[i] and up[i] and lo[i] and i not in kept]
+                if size() - limit == 1 and both:
+                    # Leave the tier that can spare the member: a floor emptied
+                    # here cannot always be refilled later.
+                    n_lo = sum(1 for j in range(K) if inc[j] and lo[j])
+                    spare = [i for i in both
+                             if n_lo - 1 >= max(self.min_lower, 1)]
+                    if spare:
+                        lo[rng.choice(spare)] = 0
+                        continue
+                up_m, lo_m = members()
+                pool = [i for i in sorted(up_m | lo_m) if i not in kept
+                        and not (i in up_m
+                                 and len(up_m) <= max(self.min_upper, 1))
+                        and not (i in lo_m
+                                 and len(lo_m) <= max(self.min_lower, 1))]
+                pool = [i for i in pool if not wanted(i)] or pool
+                pool = pool or [i for i in sorted(up_m | lo_m) if i not in kept]
+                if not pool:
+                    return
+                inc[rng.choice(pool)] = 0
+
+        def top_up():
+            """Reach the ``min_terms`` floor, respecting forbidden pairs."""
+            while size() < max(1, self.min_terms):
+                cand = [i for i in range(K) if not inc[i] and pair_ok(i)]
+                if not cand:
+                    return
+                inc[rng.choice(cand)] = 1
+
+        def ensure(count, pred):
+            """Select ``count`` terms passing ``pred``, at the cap if needed.
+
+            A rule that names variables -- or that asks for a tier -- cannot be
+            satisfied by moving a term that was never selected, so the set is
+            completed first.  When the budget is already full, a term no rule
+            wants is dropped to make room, which is what lets a
+            lower-tier-only floor be met at all when the draw happened to pick
+            only upper-eligible candidates.
+            """
+            for _ in range(4 * K):
+                have = [i for i in range(K) if inc[i] and pred(i)]
+                if len(have) >= count:
+                    return
+                cand = [i for i in range(K) if not inc[i] and pred(i) and pair_ok(i)]
+                if not cand:
+                    return
+                if size() >= self.max_terms:
+                    sel = [i for i in range(K) if inc[i]]
+                    # Make room with a term no other rule is currently relying
+                    # on: a surplus shape term can go, the last one the floor
+                    # needs cannot, and neither can the one term a named rule
+                    # is satisfied by.  Dropping the whole class instead of the
+                    # surplus is what left the named rule with no term at all.
+                    def expendable(j):
+                        if j in kept or pred(j):
+                            return False
+                        if named(j) and len([x for x in sel if named(x)]) <= 1:
+                            return False
+                        if shape(j) and len([x for x in sel if shape(x)]) <= \
+                                self.min_shape_lower:
+                            return False
+                        return True
+
+                    spare = [j for j in sel if expendable(j)]
+                    if not spare:
+                        return
+                    inc[rng.choice(spare)] = 0
+                inc[rng.choice(cand)] = 1
+
+        def assign():
+            """Give every selected term a tier inside the caps and floors.
+
+            The four tier rules are one count problem: a floor is met either by
+            moving a term across or by adding one, and applying those one at a
+            time lets one rule undo the next.  So the lower-tier count is
+            chosen once -- the smallest that meets every floor and fits both
+            caps -- and terms are then placed in priority order: terms with no
+            other tier available, then the named rules' terms (those satisfying
+            both rules first), then the flexible ones.
+            """
+            sel = [i for i in range(K) if inc[i]]
+            if not sel:
+                return False
+            # Selected but in no tier means selected and carrying no coefficient
+            # at once; place it where the draw left room.
+            for i in sel:
+                if not up[i] and not lo[i]:
+                    if upper_ok(i):
+                        up[i] = 1
+                    else:
+                        lo[i] = 1
+
+            def n_up():
+                return sum(1 for i in sel if up[i])
+
+            def n_lo():
+                return sum(1 for i in sel if lo[i])
+
+            lo_floor = max(self.min_lower, self.min_shape_lower,
+                           1 if self.require_lower_any else 0)
+            lo_cap = self.max_lower if self.max_lower is not None else 10 ** 9
+            up_cap = self.max_upper if self.max_upper is not None else 10 ** 9
+            # 1. The upper floor.  A draw can select only lower-tier terms, and
+            #    under slot genes nothing else would make room for the upper tier
+            #    the model needs.
+            for _ in range(4 * K):
+                if n_up() >= max(self.min_upper, 1):
+                    break
+                flex_lo = [i for i in sel if i in dual and lo[i] and not up[i]]
+                moved = False
+                for i in flex_lo:
+                    if n_lo() - 1 >= max(self.min_lower, 1):
+                        up[i], lo[i], moved = lo[i], 0, True
+                        break
+                if not moved:
+                    for i in flex_lo:
+                        if n_up() + 1 <= up_cap:
+                            up[i], moved = lo[i], True
+                            break
+                if not moved:
+                    return False
+            # 2. The lower floor.  Prefer moving a flexible member across, which
+            #    keeps the coefficient count unchanged; when the upper tier cannot
+            #    spare one, put it in both tiers instead -- the placement the
+            #    single tier gene could not express.
+            for _ in range(4 * K):
+                if n_lo() >= lo_floor:
+                    break
+                flex_up = [i for i in sel if i in dual and up[i] and not lo[i]]
+                moved = False
+                for i in flex_up:
+                    if n_up() - 1 >= max(self.min_upper, 1):
+                        lo[i], up[i], moved = up[i], 0, True
+                        break
+                if not moved:
+                    for i in flex_up:
+                        if n_lo() + 1 <= lo_cap:
+                            lo[i], moved = up[i], True
+                            break
+                if not moved:
+                    return False
+            # 3. The caps.  A dual member leaves one tier before a whole
+            #    covariate is dropped, which would spend two coefficients to
+            #    save one.
+            for _ in range(4 * K):
+                over_up, over_lo = n_up() - up_cap, n_lo() - lo_cap
+                if over_up <= 0 and over_lo <= 0:
+                    return True
+                both = [i for i in sel if up[i] and lo[i]]
+                if over_up > 0:
+                    spare = [i for i in both
+                             if n_up() - 1 >= max(self.min_upper, 1)]
+                    if spare:
+                        up[spare[0]] = 0
+                        continue
+                if over_lo > 0:
+                    spare = [i for i in both
+                             if n_lo() - 1 >= max(self.min_lower, 1)]
+                    if spare:
+                        lo[spare[0]] = 0
+                        continue
+                    # Nothing dual to demote: carry a flexible lower member up,
+                    # which is the move the single tier gene made for every term.
+                    movers = [i for i in sel
+                              if i in dual and lo[i] and not up[i]
+                              and n_up() + 1 <= up_cap]
+                    if movers:
+                        up[movers[0]], lo[movers[0]] = lo[movers[0]], 0
+                        continue
+                if over_up > 0:
+                    movers = [i for i in sel
+                              if i in dual and up[i] and not lo[i]
+                              and n_lo() + 1 <= lo_cap]
+                    if movers:
+                        lo[movers[0]], up[movers[0]] = up[movers[0]], 0
+                        continue
+                return False
+            return True
+
+        def fix_pass():
+            # 1. tiers the gene domains already fix.  The surviving slot keeps
+            #    its drawn status, so forcing a tier does not quietly reset a
+            #    random coefficient to a fixed one.
+            for i, n in enumerate(names):
+                if n in self.upper_only:
+                    up[i], lo[i] = (up[i] or 1), 0
+                elif n in self.lower_only:
+                    lo[i], up[i] = (lo[i] or 1), 0
+            for i in kept:
+                inc[i], up[i], lo[i] = 1, (up[i] or 1), 0
+            # 2. forbidden pairs, then 3. the term budget
+            break_pairs()
+            trim()
+            top_up()
+            # 4. the terms the rules need to exist at all
+            if self.require_lower_any:
+                ensure(1, named)
+            if self.min_shape_lower:
+                ensure(self.min_shape_lower, shape)
+            ensure(max(self.min_lower, 1), lower_ok)
+            ensure(max(self.min_upper, 1), upper_ok)
+            # A dual-tier term cannot fill both floors at once, so the set also
+            # has to be long enough to hold them side by side: one term that may
+            # sit in either tier is enough for neither when both tiers have a
+            # floor of their own.
+            lo_need = max(self.min_lower, self.min_shape_lower,
+                          1 if self.require_lower_any else 0)
+            floor = max(1, self.min_terms, self.min_upper + lo_need)
+            while size() < floor and size() < self.max_terms:
+                cand = [i for i in range(K) if not inc[i] and pair_ok(i)]
+                if not cand:
+                    break
+                inc[rng.choice(cand)] = 1
+            # 5. every tier at once
+            for _ in range(2 * K):
+                if assign():
+                    return
+                # The set cannot host the floors inside the caps.  Drop from the
+                # group that is over its cap, or -- when nothing is over -- from
+                # the upper-only terms, which is what makes room for a
+                # lower-eligible term the floor still needs.  Dropping an
+                # arbitrary un-wanted term here is what could empty the set
+                # while the floor was the thing missing.
+                sel = [i for i in range(K) if inc[i]]
+                up_only = [i for i in sel if names[i] in self.upper_only]
+                lo_only = [i for i in sel if names[i] in self.lower_only]
+                if size() < self.max_terms:
+                    # More terms are needed, not fewer: two terms cannot fill a
+                    # two-term lower requirement and a one-term upper floor.
+                    short = (len([i for i in sel if lower_ok(i)]) < lo_need)
+                    cand = [i for i in range(K) if not inc[i] and pair_ok(i)
+                            and (lower_ok(i) if short else upper_ok(i))]
+                    cand = cand or [i for i in range(K)
+                                    if not inc[i] and pair_ok(i)]
+                    if cand:
+                        inc[rng.choice(cand)] = 1
+                        continue
+                n_up, n_lo = (sum(1 for i in sel if up[i]),
+                              sum(1 for i in sel if lo[i]))
+                both = [i for i in sel if up[i] and lo[i]]
+                if self.max_upper is not None and n_up > self.max_upper and both:
+                    spare = [i for i in both
+                             if n_up - 1 >= max(self.min_upper, 1)]
+                    if spare:
+                        up[spare[0]] = 0
+                        continue
+                if self.max_lower is not None and n_lo > self.max_lower and both:
+                    spare = [i for i in both
+                             if n_lo - 1 >= max(self.min_lower, 1)]
+                    if spare:
+                        lo[spare[0]] = 0
+                        continue
+                if self.max_upper is not None and n_up > self.max_upper:
+                    pool = up_only
+                elif self.max_lower is not None and n_lo > self.max_lower:
+                    pool = lo_only
+                elif up_only and not [i for i in sel if lower_ok(i)]:
+                    pool = up_only
+                else:
+                    pool = [i for i in sel if not wanted(i) and i not in kept]
+                if not pool:
+                    return
+                inc[rng.choice(pool)] = 0
+
+        for _ in range(4):
+            before = (tuple(inc), tuple(up), tuple(lo))
+            fix_pass()
+            lay[:K] = inc
+            lay[K:2 * K] = up
+            lay[2 * K:3 * K] = lo
+            if not self.constraint_violations(self.spec(lay)):
+                return lay
+            if (tuple(inc), tuple(up), tuple(lo)) == before:
+                break
+
+        lay[:K] = inc
+        lay[K:2 * K] = up
+        lay[2 * K:3 * K] = lo
+        left = self.constraint_violations(self.spec(lay))
+        if left:
+            raise ConstraintRepairError(self.instance_name, layout, left)
+        return lay
     def decode(self, layout):
+        """The two tier masks and their per-tier mixing, from one layout.
+
+        Returns ``(base_m, loc_m, rand_upper, rand_lower, dist_upper,
+        dist_lower, model, rho)``.  The mixing lists are K long and aligned to
+        ``self.variables``, not to the selected lists, because the caller indexes
+        them positionally per covariate.
+        """
         K = self.K
         inc = [int(layout[i]) for i in range(K)]
-        tier = [1 if (str(v) in self.upper_only or self.max_lower == 0)
-                else int(layout[K + i])
-                for i, v in enumerate(self.variables)]
-        dst = [int(layout[2 * K + i]) for i in range(K)]
         model = self.allow_models[int(layout[3 * K]) - 1]
         rho = self.allow_rho[int(layout[3 * K + 1])]
-        base_m = np.array([inc[i] and tier[i] in (1, 3) for i in range(K)], float)
-        loc_m = np.array([inc[i] and tier[i] in (2, 3) for i in range(K)], float)
-        rand = [d != 0 for d in dst]
-        names = [self.allow_dists[d - 1] if d else "normal" for d in dst]
-        return base_m, loc_m, rand, names, model, rho
+        if self.genes == "v1":
+            tier = [int(layout[K + i]) for i in range(K)]
+            dst = [int(layout[2 * K + i]) for i in range(K)]
+            up = [1 if t in (1, 3) else 0 for t in tier]
+            lo = [1 if t in (2, 3) else 0 for t in tier]
+            shared = [d != 0 for d in dst]
+            dists = [self.allow_dists[d - 1] if d else "normal" for d in dst]
+            rand_u, rand_l = list(shared), list(shared)
+            dist_u, dist_l = list(dists), list(dists)
+        else:
+            up = [int(layout[K + i]) for i in range(K)]
+            lo = [int(layout[2 * K + i]) for i in range(K)]
+            rand_u, rand_l, dist_u, dist_l = [], [], [], []
+            for u, l in zip(up, lo):
+                rand_u.append(u >= 2)
+                rand_l.append(l >= 2)
+                dist_u.append(self.allow_dists[u - 2] if u >= 2 else "normal")
+                dist_l.append(self.allow_dists[l - 2] if l >= 2 else "normal")
+        # A declared single-tier covariate cannot occupy the other tier, however
+        # the draw filled its slot; ``allow_both`` is the same rule for one run.
+        for i, v in enumerate(self.variables):
+            name = str(v)
+            if name in self.upper_only or (not self.allow_both and up[i] and lo[i]):
+                lo[i], rand_l[i], dist_l[i] = 0, False, "normal"
+            if name in self.lower_only:
+                up[i], rand_u[i], dist_u[i] = 0, False, "normal"
+        base_m = np.array([inc[i] and up[i] > 0 for i in range(K)], float)
+        loc_m = np.array([inc[i] and lo[i] > 0 for i in range(K)], float)
+        return base_m, loc_m, rand_u, rand_l, dist_u, dist_l, model, rho
 
     def spec(self, layout):
-        base_m, loc_m, rand, names, model, rho = self.decode(layout)
+        base_m, loc_m, rand_u, rand_l, dist_u, dist_l, model, rho = \
+            self.decode(layout)
         pick = lambda m: [v for v, k in zip(self.variables, m) if k]
-        pr = lambda m: [r for r, k in zip(rand, m) if k]
-        pn = lambda m: [n for n, k in zip(names, m) if k]
+        pr = lambda rs, m: [r for r, k in zip(rs, m) if k]
+        pn = lambda ds, m: [n for n, k in zip(ds, m) if k]
         return {"upper": pick(base_m), "lower": pick(loc_m),
-                "rand_upper": pr(base_m), "rand_lower": pr(loc_m),
-                "dist_upper": pn(base_m), "dist_lower": pn(loc_m),
-                "model": model, "rho": rho if sum(
-                    pr(base_m)) + sum(pr(loc_m)) > 1 else 0.0}
+                "rand_upper": pr(rand_u, base_m),
+                "rand_lower": pr(rand_l, loc_m),
+                "dist_upper": pn(dist_u, base_m),
+                "dist_lower": pn(dist_l, loc_m),
+                "model": model, "group": self.group,
+                "rho": rho if sum(pr(rand_u, base_m)) + sum(
+                    pr(rand_l, loc_m)) > 1 else 0.0}
 
+    def constraint_violations(self, spec):
+        """Every hard constraint ``spec`` breaks, as readable strings.
+
+        This is the single definition of feasibility: ``get_fitness`` rejects a
+        layout when the list is non-empty, and ``repair_layout`` uses the same
+        call to check its own work, so the repair cannot satisfy a rule the
+        evaluator reads differently.
+
+        ``spec`` is the ``{"upper": [...], "lower": [...]}`` mapping from
+        :meth:`spec`; a term counts as selected whichever tier it sits in.
+        """
+        out = []
+        upper = [str(v) for v in spec.get("upper", ())]
+        lower = [str(v) for v in spec.get("lower", ())]
+        n_upper, n_lower = len(upper), len(lower)
+        n_terms = n_upper + n_lower
+        floor = max(1, self.min_terms)
+        if self.offset_mode == "none" and FREE_LENGTH_VAR not in upper:
+            out.append(f"{FREE_LENGTH_VAR} must be in the upper tier when the "
+                       f"exposure offset is dropped")
+        if n_terms < floor:
+            out.append(f"needs at least {floor} terms, has {n_terms}")
+        if n_terms > self.max_terms:
+            out.append(f"allows at most {self.max_terms} terms, has {n_terms}")
+        if n_upper < self.min_upper:
+            out.append(f"needs at least {self.min_upper} upper-tier terms, "
+                       f"has {n_upper}")
+        if n_lower < self.min_lower:
+            out.append(f"needs at least {self.min_lower} lower-tier terms, "
+                       f"has {n_lower}")
+        if self.max_upper is not None and n_upper > self.max_upper:
+            out.append(f"allows at most {self.max_upper} upper-tier terms, "
+                       f"has {n_upper}")
+        if self.max_lower is not None and n_lower > self.max_lower:
+            out.append(f"allows at most {self.max_lower} lower-tier terms, "
+                       f"has {n_lower}")
+        if self.require_lower_any and not (set(lower) & self.require_lower_any):
+            out.append("requires one of "
+                       f"{sorted(self.require_lower_any)} in the lower tier")
+        if self.min_shape_lower:
+            have = len(set(lower) & self.shape_vars)
+            if have < self.min_shape_lower:
+                out.append(f"needs {self.min_shape_lower} shape terms in the "
+                           f"lower tier, has {have}")
+        clash = find_violation(spec, self.forbid_together)
+        if clash is not None:
+            out.append(f"forbids {clash[0]} with {clash[1]}")
+        return out
     def get_fitness(self, layout, multi=False, max_routine=2):
         key = tuple(int(v) for v in layout)
         sp = self.spec(layout)
-        n_terms = len(sp["upper"]) + len(sp["lower"])
         key = (tuple(sp["upper"]), tuple(sp["lower"]),
                tuple(sp["rand_upper"]), tuple(sp["rand_lower"]),
                tuple(d for d, r in zip(sp["dist_upper"], sp["rand_upper"]) if r),
                tuple(d for d, r in zip(sp["dist_lower"], sp["rand_lower"]) if r),
                sp["model"], sp["rho"])
+        def invalid():
+            out = {"layout": list(layout), "bic": 1e12, "n_insig": 1e12}
+            self.cache[key] = out
+            return out
+
         if key in self.cache:
-            return {"layout": list(layout), "bic": self.cache[key]}
-        n_lower = len(sp["lower"])
-        if (n_terms == 0 or n_terms > self.max_terms
-                or n_lower < self.min_lower
-                or (self.max_lower is not None and n_lower > self.max_lower)):
-            self.cache[key] = 1e12
-            return {"layout": list(layout), "bic": 1e12}
-        if find_violation(sp, self.forbid_together):
-            self.cache[key] = 1e12
-            return {"layout": list(layout), "bic": 1e12}
-        base_m, loc_m, rand, names, model, rho = self.decode(layout)
+            out = dict(self.cache[key])
+            out["layout"] = list(layout)
+            return out
+        if self.constraint_violations(sp):
+            return invalid()
+        (base_m, loc_m, rand_u, rand_l, dist_u, dist_l, model, rho) = \
+            self.decode(layout)
         K = self.K
         sol = np.concatenate([base_m, loc_m])
         # evaluate_model takes the same candidate list for both tiers; the
-        # masks decide which tier each variable is in.
-        dists_all = list(names) + list(names)
+        # masks decide which tier each variable is in.  The mixing lists are per
+        # tier now, so each half is passed its own rather than one shared copy.
+        dists_all = list(dist_u) + list(dist_l)
+        coefficients = {}
         try:
-            fit, _ = G.evaluate_model(
+            fit, info = G.evaluate_model(
                 sol, self.data, self.variables, self.variables,
-                model=model, rand_baseline_all=list(rand),
-                rand_local_all=list(rand), R=self.R,
+                model=model, rand_baseline_all=list(rand_u),
+                rand_local_all=list(rand_l), R=self.R,
                 integration=self.integration, n_hops=self.n_hops,
-                dists_all=dists_all, rho=sp["rho"])
+                dists_all=dists_all, rho=sp["rho"],
+                offset_mode=self.offset_mode, group_col=self.group)
             fit = float(fit)
+            coefficients = dict((info or {}).get("coefficients") or {})
+            n_insig = (info or {}).get("n_insig")
+            if n_insig is None:
+                n_insig = 1e12
+            else:
+                n_insig = int(n_insig)
+            if self.min_elasticity_spread > 0:
+                spread = (info or {}).get("elasticity_spread")
+                if (spread is None or not np.isfinite(spread)
+                        or spread < self.min_elasticity_spread):
+                    fit = 1e12
+            if self.max_insig is not None and n_insig > self.max_insig:
+                fit = 1e12
         except Exception:
             fit = 1e12
+            n_insig = 1e12
         if not np.isfinite(fit):
             fit = 1e12
-        self.cache[key] = fit
-        self.Last_Sol = {"layout": list(layout), "bic": fit}
-        return {"layout": list(layout), "bic": fit}
+        result = {"layout": list(layout), "bic": fit, "n_insig": n_insig}
+        if coefficients:
+            result["coefficients"] = coefficients
+        self.cache[key] = dict(result)
+        self.Last_Sol = dict(result)
+        return result
 
 
 def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
-                    **objective_kwargs):
-    """Run SparseEA-AGDS once per seed; returns a list of result dicts sorted
-    by fitness (best first)."""
+                    patience=0, free_length=False, **objective_kwargs):
+    """Run SparseEA-AGDS once per seed.
+
+    In Pareto mode the result includes the full evaluated archive reduced to the
+    ``(BIC, n_insig)`` Pareto front.  The per-seed ``fitness`` is the selected
+    point under the same rule used by the runner: lowest BIC among
+    all-significant points, else lowest n_insig then BIC.
+
+    ``free_length=True`` estimates the exposure exponent instead of imposing
+    it, and it is the only switch that does: the unit offset log(LENGTH) is
+    dropped (``offset_mode='none'``) and log(length) enters as an upper-tier
+    covariate, so a selected model's exponent is ``beta[LOGL]`` itself.  The
+    objective keeps the term in the upper tier and in every fitted model.
+    """
+    if free_length:
+        if objective_kwargs.pop("offset_mode", "none") != "none":
+            raise ValueError(
+                "free_length=True drops the unit exposure offset, so it cannot "
+                "be combined with offset_mode='log_length'")
+        objective_kwargs["offset_mode"] = "none"
+        data, variables = with_free_length(data, variables)
     out = []
     for s in seeds:
         obj = CMFAGDSObjective(data, variables, seed=s,
                                instance_name=f"run_agds_cmf_{s}",
                                **objective_kwargs)
-        agds = SparseEA_AGDS(obj, _pop_size=pop_size, _max_iter=generations)
+        agds = SparseEA_AGDS(obj, _pop_size=pop_size, _max_iter=generations,
+                             _patience=patience)
         res = agds.run()
-        layout, fit = res[0], res[1]
-        out.append({"seed": s, "fitness": float(fit), "layout": list(layout),
-                    "spec": obj.spec(layout), "n_evaluated": len(obj.cache)})
+        convergence = {}
+        if obj.is_multi:
+            layout, best_struct, pareto_memory, history = res
+            archive = getattr(agds, "pareto_archive", pareto_memory)
+            archive = [{**p, "layout": list(p["layout"])} for p in archive]
+            for point in archive:
+                point.setdefault("spec", obj.spec(point["layout"]))
+            front = pareto_front_2d(archive)
+            if not front:
+                front = [{"layout": list(layout),
+                          "bic": float(best_struct["bic"]),
+                          "n_insig": int(best_struct.get("n_insig", 1e12)),
+                          "spec": obj.spec(layout)}]
+            zero = [p for p in front if int(p["n_insig"]) == 0]
+            selected = min(zero or front,
+                           key=lambda p: (int(p["n_insig"]), float(p["bic"])))
+            if history:
+                generations_done, gen_best, inc_best = [], [], []
+                for item in history:
+                    pop = item.get("pop") or []
+                    if not pop:
+                        continue
+                    bic = min(float(p["bic"]) for p in pop)
+                    generations_done.append(int(item["gen"]) + 1)
+                    gen_best.append(bic)
+                    inc_best.append(bic)
+                convergence = {"generation": generations_done,
+                               "incumbent_bic": inc_best,
+                               "generation_best_bic": gen_best}
+            fit = float(selected["bic"])
+            spec = selected["spec"]
+            out.append({"seed": s, "fitness": fit, "layout": list(selected["layout"]),
+                        "spec": spec, "n_evaluated": len(obj.cache),
+                        "convergence": convergence,
+                        "selected_n_insig": int(selected["n_insig"]),
+                        "pareto_front": front,
+                        "pareto_size": len(front)})
+            print(f"[search] seed {s}: Pareto={len(front)} "
+                  f"selected BIC={fit:.3f} n_insig={selected['n_insig']} "
+                  f"({len(convergence.get('generation', []))} generations)")
+        else:
+            layout, fit = res[0], res[1]
+            # Single-objective AGDS returns the per-generation incumbent trace
+            # as positions 4-6.  Persist it so a completed run can show
+            # convergence, not just the final winner.
+            if isinstance(res, tuple) and len(res) >= 7:
+                _, _, _, _, iter_axis, incumbent_collection, best_collection = res
+                convergence = {
+                    "generation": [int(g) + 1 for g in iter_axis],
+                    "incumbent_bic": [float(v) for v in incumbent_collection],
+                    "generation_best_bic": [float(v) for v in best_collection],
+                }
+            out.append({"seed": s, "fitness": float(fit), "layout": list(layout),
+                        "spec": obj.spec(layout), "n_evaluated": len(obj.cache),
+                        "convergence": convergence})
+            if convergence:
+                print(f"[search] seed {s}: best={float(fit):.3f} "
+                      f"({len(convergence['generation'])} generations)")
+    if any("selected_n_insig" in r for r in out):
+        return sorted(out, key=lambda r: (r.get("selected_n_insig", 0),
+                                          r["fitness"]))
     return sorted(out, key=lambda r: r["fitness"])
 
 
@@ -490,6 +1361,30 @@ def aadt_attribution(params, selected_baseline, selected_local, rand_baseline,
     elast = p["beta0"] + sum(
         p[f"beta[{v}]"] * float(data[v].mean()) for v in selected_local)
     return pd.DataFrame(rows), float(elast)
+
+
+def aadt_elasticity(params, selected_baseline, selected_local, rand_baseline,
+                    rand_local, data, model="poisson"):
+    """Site-specific elasticity of crashes with respect to AADT.
+
+    The model has ``log mu_i = alpha_i + B_i log(AADT_i)``; ``B_i`` is the
+    lower-tier contribution and is what varies with the shape covariates.
+
+    The random flags are required, not optional: they decide whether
+    ``_param_labels`` emits a ``sigma_*`` entry, so a label list built with them
+    forced to False is one entry shorter per random term than ``params``.  Zipping
+    the two then shifts every coefficient (beta0 picks up sigma_alpha[..], each
+    beta picks up its neighbour) and the reported spread is the spread of the
+    wrong model -- for the qld winner, 815.8 where the specification implies 0.5.
+    """
+    labels = G._param_labels(selected_baseline, selected_local,
+                             rand_baseline, rand_local, model)
+    p = dict(zip(labels, np.asarray(params, dtype=float)))
+    if not selected_local:
+        return np.full(len(data), p["beta0"], dtype=float)
+    z = data[list(selected_local)].to_numpy(dtype=float)
+    beta = np.asarray([p[f"beta[{v}]"] for v in selected_local], dtype=float)
+    return p["beta0"] + z @ beta
 
 
 def boundary_lrt_pvalue(lr):
@@ -739,15 +1634,37 @@ def aadt_variation_screen(data, variables, R=20, alpha=0.05, delta=2.0,
 
 
 def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
-                     forbid_together=None, upper_only=None):
+                     forbid_together=None, upper_only=None, lower_only=None,
+                     shape_vars=None, min_shape_lower=0,
+                     offset_mode=None, start_params=None):
     """Final fit of a winning specification with inference, identification
     check, CMF catalogue and AADT attribution.
 
     Pass ``forbid_together`` to refuse a specification that co-selects a pair
     the design cannot identify separately — the search never produces one, but a
     specification recorded before the constraint existed can still be refitted
-    here, and that should fail loudly rather than fit.
+    here, and that should fail loudly rather than fit.  ``shape_vars`` and
+    ``min_shape_lower`` are the same final guard for the geometry-count rule.
+
+    ``offset_mode`` defaults to the convention the specification itself implies
+    (``offset_mode_for``): a specification with an upper-tier log-length term
+    estimates the exponent without the unit offset, and any other is fitted
+    with it.  Passing the mode explicitly overrides that, and a specification
+    that disagrees with it raises instead of fitting exposure twice.
+
+    ``start_params`` seeds the fit at a recorded parameter vector (a label ->
+    value mapping, e.g. a summary's ``searched.params``) instead of the
+    informed start, so an archived winner is re-reported through this same
+    path rather than by rebuilding a report around the engine.
     """
+    if offset_mode is None:
+        offset_mode = offset_mode_for(spec)
+    shape_lower = sorted(
+        set(map(str, spec.get("lower", []))) & set(map(str, shape_vars or ())))
+    if len(shape_lower) < int(min_shape_lower):
+        raise ValueError(
+            f"specification has {len(shape_lower)} lower-tier shape term(s) "
+            f"({shape_lower}); at least {int(min_shape_lower)} are required")
     bad = find_violation(spec, forbid_together) if forbid_together else None
     if bad:
         raise ValueError(
@@ -760,13 +1677,34 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                 f"specification puts {stray} in the lower (AADT-dependent) tier, "
                 "but they are declared upper-only: their effect is not modelled "
                 "as scaling with AADT")
+    if lower_only:
+        stray = sorted(set(map(str, spec.get("upper", []))) & set(map(str, lower_only)))
+        if stray:
+            raise ValueError(
+                f"specification puts {stray} in the upper (plain-CMF) tier, "
+                "but they are declared lower-only: they are exposure or "
+                "traffic-composition counts, whose effect is modelled as "
+                "scaling with AADT rather than as a treatment CMF")
+    # The tier and pairing rules are the engine's (``check_exposure_terms``),
+    # reached through ``fit_final_model``; only the data itself is checked here.
+    if offset_mode == "none" and FREE_LENGTH_VAR not in data.columns:
+        raise ValueError(
+            "offset_mode='none' fits the specification's log-length "
+            "covariate; add it to the data with with_free_length()")
     from .cmf_catalogue import build_cmf_catalogue
     ru, rl = spec["rand_upper"], spec["rand_lower"]
     ordered = [d for d, r in zip(spec["dist_upper"], ru) if r] + \
               [d for d, r in zip(spec["dist_lower"], rl) if r]
+    if isinstance(start_params, dict):
+        start_params = np.array(
+            [float(start_params[lbl]) for lbl in G._param_labels(
+                spec["upper"], spec["lower"], ru, rl, spec["model"])],
+            dtype=float)
     res, y, A, B, L, draws, _, off = G.fit_final_model(
         data, spec["upper"], spec["lower"], ru, rl, model=spec["model"],
-        R=R, integration=integration, dists=ordered, rho=spec["rho"])
+        R=R, integration=integration, dists=ordered, rho=spec["rho"],
+        offset_mode=offset_mode, start_params=start_params,
+        group_col=spec.get("group"))
     cov = G.observed_covariance(res, y, A, B, L, ru, rl, draws,
                                 spec["model"], off, integration)
     # A fitted sigma can come back negative because the likelihood is even in
@@ -788,6 +1726,10 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
     cat["lrt_p"] = np.nan
     attr, elast = aadt_attribution(res.params, spec["upper"], spec["lower"],
                                    ru, rl, data, spec["model"])
+    elast_site = aadt_elasticity(res.params, spec["upper"], spec["lower"],
+                                 ru, rl, data, spec["model"])
+    elast_p05, elast_p95 = np.quantile(elast_site, [0.05, 0.95])
+    elast_spread = float(elast_p95 - elast_p05)
 
     # Fit statistics on the SAME draws the refit used, so the searched model
     # and any comparison model can be reported on one scale.
@@ -819,6 +1761,10 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                            lrt=lrt_tests,
                            n_params=n_params, n_obs=int(len(y)),
                            labels=labels, mean_aadt_elasticity=elast,
+                           elasticity_spread=elast_spread,
+                           elasticity_p05=float(elast_p05),
+                           elasticity_p95=float(elast_p95),
+                           elasticity_range=float(np.ptp(elast_site)),
                            fit_parts={"y": y, "A": A, "B": B, "L": L,
                                       "draws": draws,
                                       "params": np.asarray(res.params, dtype=float),
