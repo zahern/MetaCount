@@ -1283,7 +1283,8 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
         if obj.is_multi:
             layout, best_struct, pareto_memory, history = res
             archive = getattr(agds, "pareto_archive", pareto_memory)
-            archive = [{**p, "layout": list(p["layout"])} for p in archive]
+            archive = [{**p, "layout": list(p["layout"]),
+                        "layout_encoding": obj.genes} for p in archive]
             for point in archive:
                 point.setdefault("spec", obj.spec(point["layout"]))
             front = pareto_front_2d(archive)
@@ -1291,7 +1292,8 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                 front = [{"layout": list(layout),
                           "bic": float(best_struct["bic"]),
                           "n_insig": int(best_struct.get("n_insig", 1e12)),
-                          "spec": obj.spec(layout)}]
+                          "spec": obj.spec(layout),
+                          "layout_encoding": obj.genes}]
             zero = [p for p in front if int(p["n_insig"]) == 0]
             selected = min(zero or front,
                            key=lambda p: (int(p["n_insig"]), float(p["bic"])))
@@ -1311,6 +1313,9 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
             fit = float(selected["bic"])
             spec = selected["spec"]
             out.append({"seed": s, "fitness": fit, "layout": list(selected["layout"]),
+                        # The encoding without which the layout decodes to a
+                        # different model: stored beside every saved layout.
+                        "layout_encoding": obj.genes,
                         "spec": spec, "n_evaluated": len(obj.cache),
                         "convergence": convergence,
                         "selected_n_insig": int(selected["n_insig"]),
@@ -1332,6 +1337,7 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     "generation_best_bic": [float(v) for v in best_collection],
                 }
             out.append({"seed": s, "fitness": float(fit), "layout": list(layout),
+                        "layout_encoding": obj.genes,
                         "spec": obj.spec(layout), "n_evaluated": len(obj.cache),
                         "convergence": convergence})
             if convergence:
