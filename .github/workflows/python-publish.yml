@@ -27,15 +27,27 @@ jobs:
           import urllib.request
           from pathlib import Path
 
-          # The wheel version comes from metacountregressor/_version.py
-          # (pyproject dynamic version), NOT from version.txt.  Bump both,
-          # and never reuse a version that PyPI already has.
-          version_file = Path("metacountregressor/_version.py")
-          text = version_file.read_text(encoding="utf-8-sig")
-          match = re.search(r'__version__\s*=\s*"(\d+)\.(\d+)\.(\d+)"', text)
-          if not match:
-              raise SystemExit(f"Could not parse a version from {version_file}")
-          repo_version = tuple(int(part) for part in match.groups())
+          # The wheel version comes from version.txt (root pyproject
+          # [tool.setuptools.dynamic]); the runtime __version__ comes from
+          # metacountregressor/_version.py.  Both must move together, so read
+          # both, never lower either one, and never reuse a PyPI version.
+          version_pattern = r'__version__\s*=\s*"(\d+)\.(\d+)\.(\d+)"'
+          runtime_file = Path("metacountregressor/_version.py")
+          runtime_match = re.search(
+              version_pattern,
+              runtime_file.read_text(encoding="utf-8-sig"),
+          )
+          if not runtime_match:
+              raise SystemExit(f"Could not parse a version from {runtime_file}")
+          runtime_version = tuple(int(part) for part in runtime_match.groups())
+
+          wheel_file = Path("version.txt")
+          wheel_text = wheel_file.read_text(encoding="utf-8-sig").strip()
+          if not re.fullmatch(r"\d+\.\d+\.\d+", wheel_text):
+              raise SystemExit(f"Could not parse a version from {wheel_file}")
+          wheel_version = tuple(int(part) for part in wheel_text.split("."))
+
+          repo_version = max(runtime_version, wheel_version)
 
           try:
               with urllib.request.urlopen(
@@ -51,11 +63,14 @@ jobs:
 
           base = max(repo_version, pypi_version)
           new_version = f"{base[0]}.{base[1]}.{base[2] + 1}"
-          version_file.write_text(
+          runtime_file.write_text(
               f'__version__ = "{new_version}"\n', encoding="utf-8"
           )
-          Path("version.txt").write_text(new_version + "\n", encoding="utf-8")
-          print(f"Version bumped: {'.'.join(map(str, base))} -> {new_version}")
+          wheel_file.write_text(new_version + "\n", encoding="utf-8")
+          print(
+              f"Version bumped: runtime {'.'.join(map(str, runtime_version))}, "
+              f"wheel {'.'.join(map(str, wheel_version))} -> {new_version}"
+          )
           EOF
 
       - run: |
@@ -64,10 +79,24 @@ jobs:
 
       - run: python -m build
 
+      - name: Verify built wheel version
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+
+          expected = Path("version.txt").read_text(encoding="utf-8").strip()
+          wheels = {path.name.split("-")[1] for path in Path("dist").glob("*.whl")}
+          if wheels != {expected}:
+              raise SystemExit(
+                  f"Built wheel versions {sorted(wheels)} do not match version.txt {expected}"
+              )
+          print(f"Built wheel version: {expected}")
+          EOF
+
       - uses: actions/upload-artifact@v4
         with:
           name: package
-          retention-days: 7
+          retention-days: 30
           path: |
             dist/
             version.txt
@@ -81,6 +110,7 @@ jobs:
     concurrency:
       group: pypi-publish
       cancel-in-progress: false
+      queue: max
 
     permissions:
       id-token: write
@@ -105,10 +135,20 @@ jobs:
         run: |
           python3 - <<'EOF'
           import json
+          import re
           import urllib.request
           from pathlib import Path
 
           version = Path("version.txt").read_text(encoding="utf-8").strip()
+          runtime = re.search(
+              r'__version__\s*=\s*"([^"]+)"',
+              Path("metacountregressor/_version.py").read_text(encoding="utf-8-sig"),
+          )
+          if not runtime or runtime.group(1) != version:
+              raise SystemExit(
+                  "Restored version files disagree: version.txt="
+                  f"{version}, _version.py={runtime.group(1) if runtime else 'missing'}"
+              )
           with urllib.request.urlopen(
               "https://pypi.org/pypi/metacountregressor/json", timeout=20
           ) as response:
