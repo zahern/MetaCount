@@ -37,12 +37,13 @@ branch was deleted or newly created for this audit.
    commits and reconcile them first. This establishes that master has no
    commits missing from main; it does not review other archived work.
 4. The PyPI workflow runs on every push to `main`, including the migration
-   merge, and commits a version bump directly to the triggering branch.
-   Coordinate or temporarily disable publishing before the merge to avoid an
-   unintended release. Decide on a reviewed release process compatible with
-   branch protection before re-enabling it; requiring PRs or status checks
-   without an appropriate release process will block its direct version push.
-   The root `publish-to-test-pypi.yml` is not an active Actions workflow.
+   merge. Its `build` job builds without publishing; its `publish` job waits
+   for approval from the `pypi` environment, then commits a version bump to the
+   triggering branch and uploads. Coordinate or temporarily disable publishing
+   before the merge to avoid an unintended release. Decide on a reviewed release
+   process compatible with branch protection before re-enabling it; requiring
+   PRs or status checks without an appropriate release process will block its
+   direct version push.
 5. Once migration and CI are verified, set `main` as the default branch in
    GitHub settings. Protect `main`, require pull requests and the
    `CMF tests / cmf-tests (3.12)` check (confirm its exact displayed name in
