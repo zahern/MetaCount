@@ -47,7 +47,10 @@ branch was deleted or newly created for this audit.
 5. Once migration and CI are verified, set `main` as the default branch in
    GitHub settings. Protect `main`, require pull requests and the
    `CMF tests / cmf-tests (3.12)` check (confirm its exact displayed name in
-   GitHub), and restrict direct pushes and force pushes. Confirm the rule
-   applies to the intended actors and that checks appear on a test PR.
+   GitHub), and restrict direct pushes and force pushes. The publish job pushes
+   its version bump directly, so grant the GitHub Actions app a bypass (or
+   change the bump to a pull request) before relying on the workflow; otherwise
+   branch protection will reject the push. Confirm the rule applies to the
+   intended actors and that checks appear on a test PR.
 
 No default-branch or protection settings are changed by this migration PR.
