@@ -34,16 +34,16 @@ and, where available, to a runnable notebook.
 
 | Your outcome or requirement | Search family | What the search chooses | Start here |
 | --- | --- | --- | --- |
-| Crash, injury, or other counts | `count` | Variables, fixed/random effects, ZI, latent classes, heterogeneity | [Count search](https://github.com/zahern/MetaCount#count-search) / [01 notebook](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) |
-| Crash modification factors | `cmf` | Baseline effects plus AADT interactions | [CMF search](https://github.com/zahern/MetaCount#cmf-search) / [03 notebook](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) |
-| Positive duration or time-to-event | `duration` | Variables, random parameters, latent classes | [Duration search](https://github.com/zahern/MetaCount#duration-search) / [Tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/Tutorial.ipynb) |
-| Continuous outcome such as speed or cost | `linear` | Variables, random parameters, latent classes | [Linear search](https://github.com/zahern/MetaCount#linear-search) / [04 notebook](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb) |
+| Crash, injury, or other counts | `count` | Variables, fixed/random effects, ZI, latent classes, heterogeneity | [Count search](https://github.com/zahern/MetaCount#count-search) / [01 notebook](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) |
+| Crash modification factors | `cmf` | Baseline effects plus AADT interactions | [CMF search](https://github.com/zahern/MetaCount#cmf-search) / [03 notebook](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) |
+| Positive duration or time-to-event | `duration` | Variables, random parameters, latent classes | [Duration search](https://github.com/zahern/MetaCount#duration-search) / [Tutorial.ipynb](https://github.com/zahern/MetaCount/blob/main/Tutorial.ipynb) |
+| Continuous outcome such as speed or cost | `linear` | Variables, random parameters, latent classes | [Linear search](https://github.com/zahern/MetaCount#linear-search) / [04 notebook](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb) |
 | Continuous outcome censored at a lower bound | `tobit` | Variables, random parameters, latent classes | [Tobit search](https://github.com/zahern/MetaCount#tobit-search) |
 | Survival time with right-censoring | `survival` | Variables, random parameters, heterogeneity | [Survival search](https://github.com/zahern/MetaCount#survival-search) |
 | Several correlated counts per person | `multivariate` | Variables for each activity plus copula dependence | [Multivariate search](https://github.com/zahern/MetaCount#multivariate-search) |
-| Unobserved segments or classes | `count` + LC | Membership variables and class-specific effects | [Latent-class search](https://github.com/zahern/MetaCount#latent-class-search) / [02 notebook](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) |
+| Unobserved segments or classes | `count` + LC | Membership variables and class-specific effects | [Latent-class search](https://github.com/zahern/MetaCount#latent-class-search) / [02 notebook](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) |
 | Bayesian uncertainty for a chosen structure | `bayesian` | Posterior of the selected specification | [Bayesian compilation](https://github.com/zahern/MetaCount#bayesian-compilation) |
-| Many candidates or a long HPC run | any | Parallel seeds, checkpoints, warm starts | [HPC search](https://github.com/zahern/MetaCount#hpc-search) / [05 notebook](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb) |
+| Many candidates or a long HPC run | any | Parallel seeds, checkpoints, warm starts | [HPC search](https://github.com/zahern/MetaCount#hpc-search) / [05 notebook](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb) |
 
 Not sure which family fits? Run `builder.suggest_config()` or open the copilot
 and let it propose a starting specification.
@@ -337,24 +337,24 @@ get_templates()          # copies all six notebooks to the current folder
 
 | Notebook | What it shows | Time |
 | --- | --- | --- |
-| [00_quickstart.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/00_quickstart.ipynb) | Install, load data, first search end-to-end | ~10 min |
-| [01_crash_frequency_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) | Count search with constraints, roles, and refit | ~20 min |
-| [02_latent_class_fc_validation.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) | Latent classes, class probabilities, and validation | ~20 min |
-| [03_cmf_aadt_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) | CMF search with baseline and AADT-interaction terms | ~20 min |
-| [04_linear_speed_prediction.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb) | Gaussian linear model search | ~20 min |
-| [05_batch_script_tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb) | Batch scripts, parallel seeds, PBS/SLURM, result collection | ~30 min |
+| [00_quickstart.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/00_quickstart.ipynb) | Install, load data, first search end-to-end | ~10 min |
+| [01_crash_frequency_search.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) | Count search with constraints, roles, and refit | ~20 min |
+| [02_latent_class_fc_validation.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) | Latent classes, class probabilities, and validation | ~20 min |
+| [03_cmf_aadt_search.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) | CMF search with baseline and AADT-interaction terms | ~20 min |
+| [04_linear_speed_prediction.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb) | Gaussian linear model search | ~20 min |
+| [05_batch_script_tutorial.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb) | Batch scripts, parallel seeds, PBS/SLURM, result collection | ~30 min |
 
 Extended walkthroughs:
 
 | Resource | Format | Link |
 | --- | --- | --- |
-| General tutorial (search -> fit -> interpret) | Jupyter notebook | [Tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/Tutorial.ipynb) |
-| Batch and HPC deep dive | Jupyter notebook | [Tutorial_Batch.ipynb](https://github.com/zahern/MetaCount/blob/master/Tutorial_Batch.ipynb) |
-| Batch and HPC deep dive | Markdown | [Tutorial_Batch.md](https://github.com/zahern/MetaCount/blob/master/Tutorial_Batch.md) |
-| Hierarchical CMF tutorial | Python script | [manual_hierarchical_cmf_tutorial.py](https://github.com/zahern/MetaCount/blob/master/metacountregressor/examples/manual_hierarchical_cmf_tutorial.py) |
-| Hierarchical CMF narrative guide | Markdown | [TUTORIAL_HIERARCHICAL_CMF.md](https://github.com/zahern/MetaCount/blob/master/metacountregressor/examples/TUTORIAL_HIERARCHICAL_CMF.md) |
-| CMF versus count for a non-technical audience | Notebook | [cmf_vs_count_general_audience.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/cmf_vs_count_general_audience.ipynb) |
-| CMF versus count slide deck | Markdown | [cmf_vs_count_comparison_slides.md](https://github.com/zahern/MetaCount/blob/master/metacountregressor/cmf_vs_count_comparison_slides.md) |
+| General tutorial (search -> fit -> interpret) | Jupyter notebook | [Tutorial.ipynb](https://github.com/zahern/MetaCount/blob/main/Tutorial.ipynb) |
+| Batch and HPC deep dive | Jupyter notebook | [Tutorial_Batch.ipynb](https://github.com/zahern/MetaCount/blob/main/Tutorial_Batch.ipynb) |
+| Batch and HPC deep dive | Markdown | [Tutorial_Batch.md](https://github.com/zahern/MetaCount/blob/main/Tutorial_Batch.md) |
+| Hierarchical CMF tutorial | Python script | [manual_hierarchical_cmf_tutorial.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/manual_hierarchical_cmf_tutorial.py) |
+| Hierarchical CMF narrative guide | Markdown | [TUTORIAL_HIERARCHICAL_CMF.md](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/TUTORIAL_HIERARCHICAL_CMF.md) |
+| CMF versus count for a non-technical audience | Notebook | [cmf_vs_count_general_audience.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_general_audience.ipynb) |
+| CMF versus count slide deck | Markdown | [cmf_vs_count_comparison_slides.md](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_comparison_slides.md) |
 
 ---
 
@@ -951,7 +951,7 @@ python run_experiment.py sa $SLURM_ARRAY_TASK_ID 200 99999
 ```
 
 See the
-[05_batch_script_tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb)
+[05_batch_script_tutorial.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb)
 for a reusable `run_experiment.py` template and result-collection scripts.
 
 ### GPU acceleration

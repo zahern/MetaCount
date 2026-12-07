@@ -134,7 +134,7 @@ docs = [
 Homepage = "https://github.com/zahern/MetaCount"
 "Bug Tracker" = "https://github.com/zahern/MetaCount/issues"
 "Tutorials" = "https://github.com/zahern/MetaCount#tutorials--resources"
-Documentation = "https://github.com/zahern/MetaCount/blob/master/README.md"
+Documentation = "https://github.com/zahern/MetaCount/blob/main/README.md"
 Changelog = "https://github.com/zahern/MetaCount/releases"
 
 [project.scripts]

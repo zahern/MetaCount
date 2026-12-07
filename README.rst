@@ -21,7 +21,7 @@ For an Application Setup Download the following GUI
 ===================================================
 
 `Download
-Application <https://github.com/zahern/MetaCount/tree/master/metacountregressor/application_gui/dist/meta_app>`__
+Application <https://github.com/zahern/MetaCount/tree/main/metacountregressor/application_gui/dist/meta_app>`__
 
 The application involves setting up a problem instance to run the
 models.

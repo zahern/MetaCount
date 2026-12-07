@@ -54,6 +54,7 @@ jobs:
       - name: Run CMF tests
         run: |
           python -m pytest \
+            tests/test_branch_migration.py \
             tests/test_sigma_flat_rule.py \
             tests/test_structure_diagnostics.py \
             tests/test_random_parameter_cmf.py \

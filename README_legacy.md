@@ -12,7 +12,7 @@ The tutorial provides more extensive examples on how to run the code and perform
 
 
 # For an Application Setup Download the following GUI
-[Download Application](https://github.com/zahern/MetaCount/tree/master/metacountregressor/application_gui/dist/meta_app)
+[Download Application](https://github.com/zahern/MetaCount/tree/main/metacountregressor/application_gui/dist/meta_app)
 
 The application involves setting up a problem instance to run the models.
 
