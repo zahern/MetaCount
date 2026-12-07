@@ -36,7 +36,8 @@ def _frame(n=40, seed=0):
     always = np.ones(n)                                  # carries no information
     same = curve.copy()                                  # exact duplicate
     return pd.DataFrame({"Curve": curve, "Curve50": curve50, "WIDTH": width,
-                         "Lanes": lanes, "ALWAYS": always, "DUP": same})
+                         "Lanes": lanes, "ALWAYS": always, "DUP": same,
+                         "LENGTH": rng.uniform(0.1, 1.0, n)})
 
 
 def test_nesting_is_found_and_oriented():
@@ -202,9 +203,9 @@ def test_the_objective_rejects_a_violating_layout_before_fitting(monkeypatch):
     obj = CMFAGDSObjective(df, ["Curve", "Curve50"], max_terms=4, min_lower=0,
                            R=8, forbid_together=pairs)
 
-    # Layout is inc[K] + tier[K] + dist[K] + model + rho for K=2.  Both terms
-    # in, one per tier: the violating layout.
-    layout = [1, 1,  1, 2,  0, 0,  1, 0]
+    # Layout is inc[K] + upper slots[K] + lower slots[K] + model + rho for
+    # K=2.  Both terms in, one per tier: the across-tier violating layout.
+    layout = [1, 1,  1, 0,  0, 1,  1, 0]
     spec = obj.spec(layout)
     assert set(spec["upper"] + spec["lower"]) == {"Curve", "Curve50"}
     assert find_violation(spec, pairs) is not None

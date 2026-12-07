@@ -6,11 +6,11 @@ term there is a claim that its effect grows with traffic, which is not plausible
 for fixed geometry or a roadside feature — so those terms belong in the upper
 tier, where the coefficient is a plain CMF.
 
-These tests pin the mechanism (the tier gene is fixed, and a hand-written layout
-cannot bypass it), the loud failure when a recorded specification violates the
-declaration, and the asymmetry of the data screen: it forces upper only when the
-data *prefers* upper, because on a small crash count a failed-to-detect
-interaction is not evidence of absence.
+These tests pin the mechanism (the upper slot is fixed, and a hand-written
+layout cannot bypass it), the loud failure when a recorded specification
+violates the declaration, and the asymmetry of the data screen: it forces
+upper only when the data *prefers* upper, because on a small crash count a
+failed-to-detect interaction is not evidence of absence.
 """
 
 from types import SimpleNamespace
@@ -30,22 +30,27 @@ from metacountregressor.cmf_agds_search import (
 def _frame(n=30):
     rng = np.random.default_rng(0)
     return pd.DataFrame({"GEO": (rng.random(n) < 0.5).astype(float),
-                         "TRAFFIC": rng.uniform(0.0, 1.0, n)})
+                         "TRAFFIC": rng.uniform(0.0, 1.0, n),
+                         "LENGTH": rng.uniform(0.1, 1.0, n)})
 
 
-def test_the_tier_gene_is_fixed_for_an_upper_only_term():
+def test_the_upper_slot_is_fixed_for_an_upper_only_term():
     obj = CMFAGDSObjective(_frame(), ["GEO", "TRAFFIC"], max_terms=2,
                            min_lower=0, R=4, upper_only=["GEO"])
     K = obj.K
-    assert obj._discrete_values[K] == [1]          # GEO: upper only
-    assert obj._discrete_values[K + 1] == [1, 2]   # TRAFFIC: either tier
+    free = obj._discrete_values[K + 1]
+    assert obj._discrete_values[K] == [1]          # GEO: upper slot fixed
+    assert obj._discrete_values[2 * K] == [0]      # GEO: no lower slot
+    assert free == [0, 1] + list(range(2, 2 + len(obj.allow_dists)))
+    assert obj._discrete_values[2 * K + 1] == free # TRAFFIC: either tier
 
 
 def test_a_hand_written_layout_cannot_put_an_upper_only_term_in_the_lower_tier():
     obj = CMFAGDSObjective(_frame(), ["GEO", "TRAFFIC"], max_terms=2,
                            min_lower=0, R=4, upper_only=["GEO"])
-    # inc, tier (GEO asked for 2 = lower, TRAFFIC for 2 = lower), dist, model, rho
-    layout = [1, 1,  2, 2,  0, 0,  1, 0]
+    # inc[2], upper slots[2], lower slots[2], model, rho: GEO is asked for the
+    # lower slot (2), TRAFFIC for the lower tier and none of the upper.
+    layout = [1, 1,  1, 0,  2, 1,  1, 0]
     spec = obj.spec(layout)
     assert spec["upper"] == ["GEO"]      # coerced back to upper
     assert spec["lower"] == ["TRAFFIC"]
