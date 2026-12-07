@@ -12,7 +12,7 @@ import sys
 import warnings
 from collections import Counter
 from functools import wraps
-
+import logging
 import traceback
 import latextable
 import numpy as np
@@ -28,12 +28,13 @@ from scipy.stats import boxcox, gamma, lognorm, nbinom, norm, poisson, t
 from sklearn import preprocessing
 from scipy.special import gammaln
 from sklearn.metrics import mean_absolute_error as MAE
-from sklearn.metrics import mean_squared_error as MSPE
+from sklearn.metrics import mean_squared_error as MSPEjax 
 from statsmodels.tools.numdiff import approx_fprime, approx_hess
 
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
 from texttable import Texttable
 import time
+import jax.numpy as jnp
 
 try:
     from ._device_cust import device as dev
@@ -47,6 +48,13 @@ except ImportError:
 from scipy import stats
 np.seterr(divide='ignore', invalid='ignore')
 warnings.simplefilter("ignore")
+
+warnings.warn(
+    "solution.ObjectiveFunction is a legacy interface and will be removed in a future release. "
+    "Use ExperimentBuilder and JAX evaluators instead.",
+    FutureWarning,
+    stacklevel=2,
+)
 
 # define the computation boundary limits
 min_comp_val = 1e-160
@@ -136,7 +144,7 @@ class ObjectiveFunction(object):
         self.run_numerical_hessian = kwargs.get('r_nu_hess', False)
         self.run_bootstrap = kwargs.get('run_bootstrap', False)
         self.linear_regression = kwargs.get('linear_model', False)
-        self.reg_penalty = kwargs.get('reg_penalty', 0)
+        self.reg_penalty = kwargs.get('reg_penalty', 0.00)
         self.power_up_ll = False
         self.nb_parma = 1
         self.bic = None
@@ -153,7 +161,7 @@ class ObjectiveFunction(object):
         self.verbose_safe = kwargs.get('verbose', 0)
         self.please_print = kwargs.get('please_print', 0)
         self.group_halton = None
-        self.grad_yes = kwargs.get('grad_est', False)
+        self.grad_yes = kwargs.get('grad_est', True)
         self.hess_yes = False
         self.group_halton_test = None
         self.panels = None
@@ -180,7 +188,28 @@ class ObjectiveFunction(object):
         # defalt paramaters for hs #TODO unpack into harmony search class
         self.algorithm = kwargs.get('algorithm', 'hs')  # 'sa' 'de' also avialable
         self._hms = 20
-        self._max_time = self._max_time = kwargs.get('_max_time', kwargs.get('MAX_TIME', 0.8 * 60 * 60 * 24))
+        env_max_time = None
+        if kwargs.get('_max_time') is None and kwargs.get('MAX_TIME') is None:
+            walltime_value = os.environ.get('MAX_TIME') or os.environ.get('PBS_WALLTIME') or os.environ.get('PBS_O_WALLTIME')
+            if walltime_value is not None:
+                if isinstance(walltime_value, str):
+                    parts = [p for p in walltime_value.strip().split(':') if p]
+                    try:
+                        parts = [int(p) for p in parts]
+                    except ValueError:
+                        parts = []
+                    if len(parts) == 3:
+                        env_max_time = parts[0] * 3600 + parts[1] * 60 + parts[2]
+                    elif len(parts) == 2:
+                        env_max_time = parts[0] * 60 + parts[1]
+                    elif len(parts) == 1:
+                        env_max_time = parts[0]
+                else:
+                    try:
+                        env_max_time = int(walltime_value)
+                    except Exception:
+                        env_max_time = None
+        self._max_time = kwargs.get('_max_time', kwargs.get('MAX_TIME', env_max_time if env_max_time is not None else 0.8 * 60 * 60 * 24))
         self._hmcr = kwargs.get('_hmcr', .5)
         self._par = 0.3  # dont think this gets useted
         self._mpai = 1
@@ -254,6 +283,23 @@ class ObjectiveFunction(object):
         self.pvalue_penalty = float(kwargs.get('pvalue_penalty', 0.5))
         self.pvalue_exceed = 0
         self._maximize = False  # do we maximize or minimize?
+
+        # --- Adaptive coefficient-problem pruning ---
+        # remove_zero_coeff (default True): remove fixed-effect variables whose
+        #   fitted coefficient is zero (within zero_coeff_tol) — these are
+        #   unidentifiable and must be dropped before reporting.
+        # sign_constraints: optional dict {var_name: +1|-1} to also enforce
+        #   expected sign direction.
+        # _coeff_problem_counts / _coeff_visit_counts persist across calls and
+        #   feed the UCB bandit in AdvancedSimulatedAnnealing / NSGA-2.
+        self.remove_zero_coeff = bool(kwargs.get('remove_zero_coeff', True))
+        self.zero_coeff_tol = float(kwargs.get('zero_coeff_tol', 1e-6))
+        self.sign_constraints = kwargs.get('sign_constraints', None)
+        self._coeff_problem_counts: dict = {}
+        self._coeff_visit_counts: dict = {}
+        # backward-compat aliases used by the UCB bandit
+        self._sign_violation_counts = self._coeff_problem_counts
+        self._sign_visit_counts = self._coeff_visit_counts
 
         x_data = sm.add_constant(x_data)
         standardize_the_data = 0
@@ -447,13 +493,13 @@ class ObjectiveFunction(object):
             self.pareto_printer = Pareto(self._obj_1, self._obj_2, True)
             self._pareto_population = list()
 
-        self.Ndraws = kwargs.get('Ndraws', 200)
+        self.Ndraws = kwargs.get('Ndraws', 400)
         self.draws1 = None
         self.initial_sig = 1  # pass the test of a single model
         self.pvalue_sig_value = kwargs.get('pvalue_sig_value', .1)
         self.observations = self._x_data.shape[0]
         self.minimize_scaler = 1 / self.observations  # scale the minimization function to the observations
-        self.minimize_scaler =1
+        self.minimize_scaler =1.0
         self.batch_size = None
         # open the file in the write mode
         self.grab_transforms = 0
@@ -471,8 +517,9 @@ class ObjectiveFunction(object):
 
         self._transformations = kwargs.get('_transformations', ["no", "log", "sqrt", "arcsinh", "nil"])
         # self._distribution = ['triangular', 'uniform', 'normal', 'ln_normal', 'tn_normal', 'lindley']
-
-        self._distribution = kwargs.get('_distributions', ['triangular', 'uniform', 'normal', 'tn_normal', 'ln_normal'])
+        logging.info('purt back in')
+        #'tn_normal', 'ln_normal'')
+        self._distribution = kwargs.get('_distributions', ['triangular', 'uniform', 'normal'])
 
         if self.G is not None:
             # TODO need to handle this for groups
@@ -556,6 +603,105 @@ class ObjectiveFunction(object):
 
         self.solution_analyst = None
 
+    def parse_walltime_seconds(self, walltime_value):
+        if walltime_value is None:
+            return None
+        if isinstance(walltime_value, str):
+            parts = [p for p in walltime_value.strip().split(':') if p]
+            try:
+                parts = [int(p) for p in parts]
+            except ValueError:
+                return None
+            if len(parts) == 3:
+                return parts[0] * 3600 + parts[1] * 60 + parts[2]
+            if len(parts) == 2:
+                return parts[0] * 60 + parts[1]
+            if len(parts) == 1:
+                return parts[0]
+        try:
+            return int(walltime_value)
+        except (TypeError, ValueError):
+            return None
+
+    def _get_obj1(self):
+
+        return self._obj_1
+
+    def _get_obj2(self):
+
+        return self._obj_2
+
+
+    def __init__twin(self, x_data, y_data, **kwargs):
+        # join the data
+        data = np.hstack((x_data, y_data.reshape(-1, 1)))
+        '''Based on Twinning Split data'''
+        import twinning
+        def test():
+            # Example dataset (replace with your actual data)
+            import pandas as pd
+            data = pd.DataFrame({
+                'Feature1': [1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1, 10, 20, 30, 40, 50, 60, 70, 80, 90],
+                'Feature2': [10, 20, 30, 40, 50, 10, 20, 30, 40, 50, 60, 100, 200, 300, 400, 500, 600, 700, 800, 900],
+                'Feature3': [100, 200, 300, 400, 500, 400, 300, 200, 100, 500, 600, 700, 1000, 800, 900, 1100, 1200,
+                             1300, 1400, 1500]
+            })
+            data = data.values
+            '''
+            # Initialize the Twin object
+            #inverse of the ratio 80% of the data is 5
+            smaller_twin = twinning.twin(data, 5)
+            # Create train and test datasets
+            test_data = data[smaller_twin, :]
+            train_data = np.delete(data, smaller_twin, axis=0)
+            total_samples = data.shape[0]
+            print("Train Data Shape:", train_data.shape)
+            print("Test Data Shape:", test_data.shape)
+            print(1)
+            '''
+            total_samples = data.shape[0]
+            train_ratio, test_ratio, val_ratio = 0.7, 0.2, 0.1
+            k = int(1 / min(train_ratio, test_ratio, val_ratio))
+
+            # Perform the multiplet split
+            split_ids = twinning.multiplet(data, k)  # Use strategy 2 for balanced splits
+
+            # Assign data points to train, test, and validation sets based on the ratio
+            train_cutoff = int(train_ratio * total_samples)
+            test_cutoff = train_cutoff + int(test_ratio * total_samples)
+
+            train_data = data[split_ids < train_cutoff // (total_samples // k)]
+            test_data = data[(split_ids >= train_cutoff // (total_samples // k)) &
+                             (split_ids < test_cutoff // (total_samples // k))]
+            val_data = data[split_ids >= test_cutoff // (total_samples // k)]
+            print(train_data)
+            print(test_data)
+            print(val_data)
+            # now multiplet
+
+            # Step 1: Extract unique panels
+            unique_panels = data['panel_id'].unique()
+            panel_count = len(unique_panels)
+
+            # Step 2: Use `multiplet` to split panels into train, test, and validation
+            k = 3  # Number of splits (train, test, validation)
+            panel_indices = twinning.multiplet(unique_panels.reshape(-1, 1), k)  # Strategy 2 ensures balance
+
+            # Step 3: Assign panels to train, test, and validation
+            train_panels = unique_panels[panel_indices == 0]
+            test_panels = unique_panels[panel_indices == 1]
+            val_panels = unique_panels[panel_indices == 2]
+
+            # Step 4: Filter rows in the original data based on panel assignments
+            train_data = data[data['panel_id'].isin(train_panels)]
+            test_data = data[data['panel_id'].isin(test_panels)]
+            val_data = data[data['panel_id'].isin(val_panels)]
+
+            # Output the results
+            print("Train Data Shape:", train_data.shape)
+            print("Test Data Shape:", test_data.shape)
+            print("Validation Data Shape:", val_data.shape)
+
     def __init__v(self, x_data, y_data, **kwargs):
     # Default attributes
         self.gbl_best = 1e5
@@ -574,7 +720,7 @@ class ObjectiveFunction(object):
         self.negative_binomial_value = 1
         self.verbose_safe = kwargs.get('verbose', 0)
         self.please_print = kwargs.get('please_print', 0)
-        self.grad_yes = kwargs.get('grad_est', False)
+        self.grad_yes = kwargs.get('grad_est', True)
         self.hess_yes = False
         self.rounding_point = kwargs.get('decimals_in_coeff', 4)
         self.best_obj_1 = 1e6
@@ -743,6 +889,7 @@ class ObjectiveFunction(object):
         self.algorithm = kwargs.get('algorithm', 'hs')  # 'sa' 'de' also avialable
         self._hms = 20
         self._max_time  = kwargs.get('_max_time', kwargs.get('MAX_TIME', 0.8 * 60 * 60 * 24))
+        print(f'the maximum etimation time is {self._max_time}')
         self._hmcr = kwargs.get('_hmcr', .5)
         self._par = 0.3 #dont think this gets useted
         self._mpai = 1
@@ -807,7 +954,7 @@ class ObjectiveFunction(object):
         self._maximize = False  # do we maximize or minimize?
 
         x_data = sm.add_constant(x_data)
-        standardize_the_data = 0
+        standardize_the_data = 1
         if standardize_the_data:
             print('we are standardize the data')
             x_data = self.self_standardize_positive(x_data)
@@ -1252,7 +1399,8 @@ class ObjectiveFunction(object):
         modified_fit = self.modify_initial_fit(manual_fit)  # Modify the initial fit based on manual_fit
         self.significant = 1
         #self.define_selfs_fixed_rdm_cor(modified_fit)
-        self.makeRegression(modified_fit)  # Perform regression with the modified fit
+        self.makeRegression(modified_fit)  # Perform regression with the modified fit'
+        self.summary_alternative()
 
 
     def process_fit_specifications(self, find_constant, hard_code):
@@ -1492,9 +1640,13 @@ class ObjectiveFunction(object):
         if dispersion == 1:
             if betas[-1] <0:
                 #transforming
-                return np.clip(np.exp(betas[-1]-1),None, 600)
+                logging.info('debug test betas')
+                return betas
+                return np.clip(betas[-1],0.0000001, 600)
             else: #transforming
-                return np.clip(betas[-1],None, 600)
+                logging.info('begug test')
+                return betas
+                return np.clip(betas[-1],0.0000001, 600)
 
             
 
@@ -1569,6 +1721,11 @@ class ObjectiveFunction(object):
         2 is feature selection,
         3 is random parameters
         4 is correlated random parameters
+        5 is heterogeneity in means
+        6 is zero inflation
+        7 is membership only
+        8 is membership + fixed outcome
+        9 is heterogeneity in variances
         
         extra is the stuff defined by the Meta APP
         '''
@@ -1743,8 +1900,8 @@ class ObjectiveFunction(object):
 
             names = np.array(names)  # TODO check order
             self.print_transform = self.transform_id_names + \
-                                   [''] * (len(names) - len(self.transform_id_names) - len(hetro_long) - 1) + abct + [
-                                       '']  # this was negative 1
+                                   [''] * (len(names) - len(self.transform_id_names) - len(hetro_long) - 1) + abct
+                                        # this was negative 1
             self.coeff_names = names
         else:
             self.full_model = 0
@@ -1793,7 +1950,7 @@ class ObjectiveFunction(object):
 
         if self.please_print or save_state:
 
-            if self.convergance is not None:
+            if self.convergence is not None:
                 print("-" * 80)
 
                 print('Log-Likelihood: ', self.log_lik)
@@ -1814,7 +1971,8 @@ class ObjectiveFunction(object):
                 # raise to the exponential
                 if self.coeff_[-1] < 0:
                     #transform if negative
-                    self.coeff_[-1] = np.maximum(np.exp(self.coeff_[-1]-1),600)
+                    self.coeff_[-1] = np.exp(self.coeff_[-1])
+                    #self.coeff_[-1] = 0.0000001
 
                 if self.no_extra_param:
                     self.coeff_ = np.append(self.coeff_, self.nb_parma)
@@ -1879,6 +2037,14 @@ class ObjectiveFunction(object):
 
             if self.please_print or save_state:
                 print(table.draw())
+                # ---- Print stored Elasticity Summary if available ----
+                if hasattr(self, "elasticity_summary") and self.elasticity_summary is not None:
+                    names = self.elasticity_summary.get("names", [])
+                    values = self.elasticity_summary.get("values", [])
+                    print("\n---- Mean Elasticities (Poisson/NB Log-link) ----")
+                    for name, val in zip(names, values):
+                        print(f"{name:20s}: {val: .4f}")
+                    print("-------------------------------------------------")
 
             if model is not None:
                 caption_parts = []
@@ -1929,7 +2095,7 @@ class ObjectiveFunction(object):
                 print("-" * 50)
                 print("WARNING: Convergence was not reached during estimation. "
                       "The given estimates may not be reliable")
-            if self.convergance is not None:
+            if self.convergence is not None:
                 print("-" * 85)
                 print('BIC: ', self.bic)
                 if solution is not None:
@@ -2120,8 +2286,11 @@ class ObjectiveFunction(object):
         #gamma = disp.params[0]
         #print(f'dispersion is {gamma}')
         gamma = np.min([dispersion,1000])
+        if gamma > 1:
+            gamma = np.log(gamma)
         if gamma < 0.05:
             gamma = 0.05
+        gamma = 1
         return gamma
 
     def validation(self, betas, y, X, Xr=None, dispersion=0, rdm_cor_fit=None, zi_list=None, exog_infl=None,
@@ -2657,6 +2826,79 @@ class ObjectiveFunction(object):
             else:
                 return 1
 
+    def _check_coeff_problems(self, coeff_, coeff_names, dispersion):
+        """Check fitted fixed-effect coefficients for two problems that indicate
+        identifiability failure, and return block indices for get_block_to_delete.
+
+        1. Zero (or near-zero) coefficients — always checked when
+           ``self.remove_zero_coeff`` is True (the default).  A coefficient
+           of exactly 0 means the solver could not estimate that parameter,
+           which happens with perfect multicollinearity or a redundant variable.
+
+        2. Wrong-sign coefficients — checked when ``self.sign_constraints`` is
+           provided (dict of {var_name: +1|-1}).
+
+        Both types update ``_coeff_problem_counts`` / ``_coeff_visit_counts``
+        which feed the UCB bandit in AdvancedSimulatedAnnealing / NSGA-2 so that
+        repeatedly-problematic variables are progressively less likely to be
+        activated in future perturbations.
+
+        Only the fixed-effect block (first ``Kf`` coefficients) is examined.
+        """
+        if coeff_ is None or coeff_names is None:
+            return []
+
+        Kf = len(self.none_handler(self.fixed_fit))
+        if Kf == 0:
+            return []
+
+        try:
+            coeffs = np.array([float(c) for c in coeff_[:Kf]])
+        except Exception:
+            return []
+
+        names = list(coeff_names[:Kf])
+        violation_indices = []
+
+        _SKIP_NAMES = {'const', 'constant', 'Constant', 'CONSTANT', 'offset', 'EXPOSE'}
+
+        for i, (name, val) in enumerate(zip(names, coeffs)):
+            # Skip intercept/offset terms — their value of 0 is not a problem
+            if name in _SKIP_NAMES or str(name).lower() in ('const', 'constant', 'offset'):
+                continue
+            # Always update visit count
+            self._coeff_visit_counts[name] = self._coeff_visit_counts.get(name, 0) + 1
+            problem = False
+
+            # --- Zero-coefficient check (identifiability) ---
+            if self.remove_zero_coeff and abs(val) <= self.zero_coeff_tol:
+                problem = True
+                print(f'[ZERO COEFF] {name}: coeff={val} is zero/near-zero — removing '
+                      f'(violations={self._coeff_problem_counts.get(name, 0) + 1}, '
+                      f'visits={self._coeff_visit_counts[name]})')
+
+            # --- Wrong-sign check ---
+            if not problem and self.sign_constraints:
+                expected = self.sign_constraints.get(name)
+                if expected is not None:
+                    if (expected == 1 and val < 0) or (expected == -1 and val > 0):
+                        problem = True
+                        print(f'[WRONG SIGN] {name}: coeff={val:.4f} violates expected '
+                              f'sign {expected:+d} (violations='
+                              f'{self._coeff_problem_counts.get(name, 0) + 1}, '
+                              f'visits={self._coeff_visit_counts[name]})')
+
+            if problem:
+                self._coeff_problem_counts[name] = (
+                    self._coeff_problem_counts.get(name, 0) + 1)
+                violation_indices.append(i)
+
+        return violation_indices
+
+    # Keep old name as alias so existing callers are not broken
+    def _check_sign_violations(self, coeff_, coeff_names, dispersion):
+        return self._check_coeff_problems(coeff_, coeff_names, dispersion)
+
     def get_pvalue_info_alt(self, pvalues, names, sig_value=0.05, dispersion=0, is_halton=1, delete=0,
                             return_violated_terms=0):
 
@@ -3116,6 +3358,25 @@ class ObjectiveFunction(object):
         if self.pvalues is None:
             self.reset_sln()
             return obj_1
+
+        # --- Coefficient-problem pruning (zero coefficients + sign constraints) ---
+        # Remove any fixed-effect variable whose fitted coefficient is zero/near-zero
+        # (identifiability failure) or violates a sign_constraints entry, then refit
+        # once.  Mirrors the p-value removal loop below.
+        prob_idx = self._check_coeff_problems(self.coeff_, self.coeff_names, dispersion)
+        if prob_idx:
+            try:
+                self.get_block_to_delete(prob_idx, dispersion)
+                model_nature = self.get_distinct_model_parts(vector)
+                self.define_selfs_fixed_rdm_cor(model_nature)
+                layout = vector.copy()
+                obj_1, model_mod = self.makeRegression(model_nature, layout=layout, **a)
+                self.update_gbl_best(obj_1)
+                if self.pvalues is None:
+                    self.reset_sln()
+                    return obj_1
+            except Exception as e:
+                print(f'[COEFF PRUNE] refit failed: {e}')
 
         sub_slns.append([obj_1.copy()])
 
@@ -3586,9 +3847,16 @@ class ObjectiveFunction(object):
 
         try:
             if alpha is None:
-                alpha = np.exp(params[-1])
+                if params[-1] <0:
+                    alpha = 0.0000001
+                else:
+                    alpha = params[-1]
+
             else:
-                alpha = np.exp(params[-1])
+                if params[-1] < 0:
+                    alpha = 0.0000001
+                else:
+                    alpha = params[-1]
             a1 = 1 / alpha * mu ** Q
             prob = a1 / (a1 + mu)
             exog = X
@@ -3603,6 +3871,39 @@ class ObjectiveFunction(object):
                                  dgpart)) /
                           (alpha ** 2 * (alpha + 1))).sum()
             elif Q == 0:  # nb2
+                ### delete this if it falls over
+
+                '''
+                var = mu + alpha * (mu ** 2)
+
+                # Residuals
+                residual = y - mu
+
+                # Weights (scaling factor for gradient)
+                weights = 1 / var  # 1/Var(Y)
+
+                # Gradient for beta (coefficients)
+                grad_beta_per_panel = residual[:, :, None] * weights[:, :, None] * X  # (n, p, K)
+                panel_info = None
+                if panel_info is not None:
+                    grad_beta = self._prob_product_across_panels(grad_beta_per_panel, panel_info).sum(
+                        axis=0)  # Aggregate across panels
+                else:
+                    grad_beta = grad_beta_per_panel.sum(axis=(0, 1))  # Sum across observations and panels
+
+                # Gradient for alpha (dispersion)
+                grad_alpha_per_panel = -0.5 * ((residual ** 2 - var) / var ** 2) * (mu ** 2)  # (n, p)
+                if panel_info is not None:
+                    grad_alpha = self._prob_product_across_panels(grad_alpha_per_panel, panel_info).sum()
+                else:
+                    grad_alpha = grad_alpha_per_panel.sum()
+
+                return np.append(grad_beta.ravel(), grad_alpha)
+                '''
+                ## check
+
+
+
                 dgpart = sc.digamma(y + a1) - sc.digamma(a1)
                 dparams = exog * a1[:, :, :] * (y[:, :, :] - mu[:, :, :]) / (mu[:, :, :] + a1[:, :, :])
                 # dparams2 = exog[:,0,:] * np.atleast_2d(a1[:,0] * (y[:,0] - mu[:,0]) / (mu[:,0] + a1[:,0])).transpose()
@@ -4084,63 +4385,47 @@ class ObjectiveFunction(object):
                                varnames if x not in correlation]
             return
 
-    
-
-
     def _chol_mat(self, correlationLength, br, Br_w, correlation):
-        # if correlation = True correlation pos is randpos, if list get correct pos
-        
-        #print(self.rdm_grouped_fit, 'i think this causes the errror')
-        
-        varnames = self.none_handler(self.grouped_rpm)+ self.none_handler(
-                self.rdm_fit) + self.none_handler(self.rdm_cor_fit)
+        """
+        JAX version of the Cholesky-covariance constructor
+        for random parameters, compatible with JIT.
 
-        
-            # Kchol, permutations of specified params in correlation list
-        Kchol = int((len(correlation) *
-                         (len(correlation) + 1)) / 2)
-        
+        Args:
+            correlationLength: length (# of random effects)
+            br: vector of non-correlated random param stds
+            Br_w: concatenated parameter vector (std + corr terms)
+            correlation: list of variables that are correlated
+        Returns:
+            chol_mat: lower-triangular Cholesky matrix
+        """
 
-        # creating cholesky matrix for the variance-covariance matrix
-        # all random variables not included in correlation will only
-        # have their standard deviation computed
-        chol_mat = np.zeros((correlationLength, correlationLength))
-        indices = np.tril_indices(correlationLength)
-        if dev.using_gpu:
-            Kchol = dev.to_cpu(Kchol)
-            chol_mat[indices] = Kchol  # TODO? Better
-        else:
-            chol_mat[indices] = Kchol
+        # Combine all variable names relevant to random parameters
+        varnames = (
+                self.none_handler(self.grouped_rpm)
+                + self.none_handler(self.rdm_fit)
+                + self.none_handler(self.rdm_cor_fit)
+        )
 
-        # chol  = np.abs(Br_w[-Kchol:]) this was abs, but i don't need it
+        Kchol = int((len(correlation) * (len(correlation) + 1)) / 2)
+
+        # Extract correlation (chol) and uncorrelated parts
         chol = Br_w[-Kchol:]
         br_w = Br_w[:-Kchol]
 
-        chol_mat_temp = np.zeros((len(br), len(br)))  # number of kr
+        chol_mat_temp = jnp.zeros((len(br), len(br)))
 
-        # new naminging TODO: probably broken
         rv_count = 0
         rv_count_all = 0
         corr_indices = []
         chol_count = 0
-        for ii, var in enumerate(varnames):  # TODO: BUGFIX
-            if var in self.none_handler(self.rdm_cor_fit):
-                is_correlated = True
-            else:
-                is_correlated = False
-            try:
-                rv_val = chol[chol_count] if is_correlated else br_w[rv_count]
-            except:
-                print('exception here start') 
-                print(self.rdm_cor_fit, 'rdm_cor_fit')
-                print(self.rdm_fit, 'rdm_fit')
-                print('varnames', varnames)
-                print('br', br, 'br')
-                print(Br_w, 'Br_w')
-                print(chol, 'chol')
-                print(br_w, 'br_w')
-                print('exception here end')
-            chol_mat_temp[rv_count_all, rv_count_all] = rv_val
+
+        # NOTE: small loop — fine outside jit; can be replaced with vmap if needed
+        for ii, var in enumerate(varnames):
+            is_correlated = var in self.none_handler(self.rdm_cor_fit)
+
+            rv_val = chol[chol_count] if is_correlated else br_w[rv_count]
+            chol_mat_temp = chol_mat_temp.at[rv_count_all, rv_count_all].set(rv_val)
+
             rv_count_all += 1
             if is_correlated:
                 chol_count += 1
@@ -4148,37 +4433,28 @@ class ObjectiveFunction(object):
                 rv_count += 1
 
             if var in self.rdm_cor_fit:
-                corr_indices.append(rv_count_all - 1)  # TODO: what does tis do
+                corr_indices.append(rv_count_all - 1)
 
-        # TODO i think
-        if self.rdm_cor_fit is None:  # TODO when all_corralted or nonee
+        # Determine correlation pairs
+        if self.rdm_cor_fit is None:
             corr_pairs = list(itertools.combinations(self.Kr, 2))
         else:
             corr_pairs = list(itertools.combinations(corr_indices, 2))
 
-
-        for ii, corr_pair in enumerate(corr_pairs):
-            # lower cholesky matrix
-            chol_mat_temp[tuple(reversed(corr_pair))] = chol[chol_count]
+        # Fill off-diagonal lower triangle with correlation coefficients
+        for corr_pair in corr_pairs:
+            chol_mat_temp = chol_mat_temp.at[corr_pair[::-1]].set(chol[chol_count])
             chol_count += 1
 
-        chol_mat = chol_mat_temp
+        # Compute omega = L * L^T
+        omega = chol_mat_temp @ chol_mat_temp.T
 
-        if dev.using_gpu:
-            chol_mat = dev.to_gpu(chol_mat)
+        # Compute correlation matrix and standard deviations
+        standard_devs = jnp.sqrt(jnp.abs(jnp.diag(omega)))
+        outer_prod = jnp.outer(standard_devs, standard_devs)
+        corr_mat = omega / outer_prod
 
-        omega = np.matmul(chol_mat, np.transpose(chol_mat))
-        corr_mat = np.zeros_like(chol_mat)
-        standard_devs = np.sqrt(np.diag(np.abs(omega)))
-        K = len(standard_devs)
-        for i in range(K):
-            for j in range(K):
-                corr_mat[i, j] = omega[i, j] / \
-                                 (standard_devs[i] * standard_devs[j])
-
-        stdevs = standard_devs
-
-        return chol_mat
+        return chol_mat_temp, corr_mat, standard_devs
 
     def _transform_hetro_betas(self, betas_hetro, betas_hetro_sd, draws_hetro, list_sizes):
         a = 0
@@ -4483,17 +4759,7 @@ class ObjectiveFunction(object):
                 # if b_gam < 0.03:
                 penalty += min(1, np.abs(b_gam), 0)
 
-                #b_gam = 0.001
-                #
-            
-            #if b_gam >= 10:
-               # penalty+= b_gam
-                
-           # if b_gam == 0:
-                #b_gam = min_comp_val
-            #b_gam = 0.03
 
-           # b_gam = abs(b_gam)
             
 
 
@@ -4514,7 +4780,7 @@ class ObjectiveFunction(object):
 
     def eXB_calc(self, params_main, Xd, offset, dispersion, linear = False):
 
-        
+
         if dispersion:
             sigma = dispersion
             eta=  np.dot(Xd, params_main)[:, :, None] + np.array(offset[:, :, :])
@@ -5003,7 +5269,7 @@ class ObjectiveFunction(object):
             der, grad_n = self.poisson_lognormal_glm_score(betas, y, Xd, sig)
             return der, grad_n
 
-        return np.nan_to_num(der, nan=200, posinf=200, neginf=-200)
+        return np.nan_to_num(der, nan = np.exp(500))
 
     def prob_obs_draws(self, eVi, y, disp, dispersion=0.0, disp2=0):
 
@@ -5057,7 +5323,7 @@ class ObjectiveFunction(object):
 
     def _penalty_betas(self, betas, dispersion, penalty, penalty_ap=100.0):
         penalty_val = 0.1
-        penalty_val_max = 130
+        penalty_val_max = 10
 
         # print('change_later')
         if dispersion != 0:
@@ -5070,7 +5336,7 @@ class ObjectiveFunction(object):
         #    penalty += np.nan_to_num(1/np.max((0.01, abs(i))), nan=10000)
         for i in a:
             if abs(i) > penalty_val_max:
-                penalty += abs(i)
+                penalty += abs(i)/10
 
         #if abs(i) < penalty_val:
         #    penalty += 5
@@ -5339,6 +5605,8 @@ class ObjectiveFunction(object):
 
                 if not np.isreal(loglik):
                     loglik = - 1e5
+                elif np.isnan(loglik):
+                    loglik = -1e5
 
                 output = (-loglik + penalty,)
                 if return_gradient:
@@ -5612,7 +5880,7 @@ class ObjectiveFunction(object):
             else:
                 self.lam = eVd
             '''
-            if return_EV is True:
+            if return_EV:
                 return eVd.mean(axis=2)
                 #    return eVd.mean(axis=(1, 2))
 
@@ -5651,7 +5919,7 @@ class ObjectiveFunction(object):
             lik = np.clip(lik, min_comp_val, max_comp_val)
             # lik = np.nan_to_num(lik, )
             loglik = np.log(lik)
-            llf_main = loglik
+            #llf_main = loglik
 
 
             loglik = loglik.sum()
@@ -5961,7 +6229,7 @@ class ObjectiveFunction(object):
                 return self._bfgs(loglik_fn, x, args=args, tol=tol, **options)
 
             except:
-                return minimize(loglik_fn, x, args=args, jac=args[6], method='BFGS', tol=tol, options=options)
+                return minimize(loglik_fn, x, args=args, jac=args[6], method='SLSQP', tol=tol, options=options)
 
 
         elif method == 'dogleg' or method == 'trust-exact':
@@ -5988,11 +6256,12 @@ class ObjectiveFunction(object):
             else:
                 return result
         elif method == 'BFGS_2':
-            return minimize(loglik_fn, x, args=args, jac=args[6], method='BFGS')
+            return minimize(loglik_fn, x, args=args, jac=args[6], method='SLSQP')
         elif method == "L-BFGS-B":
 
-            return minimize(loglik_fn, x, args=args, jac=args[6], hess=args[7], method='L-BFGS-B', bounds=bounds,
+            return minimize(loglik_fn, x, args=args, jac=args[6], method='SLSQP', bounds=bounds,
                             tol=tol, options=options)
+
         else:
             raise ValueError(f"Unknown optimization method: {method}")
 
@@ -6198,12 +6467,18 @@ class ObjectiveFunction(object):
                 hessian[i, j] = (f_ij_plus - 2 * f_original + f_ij_minus) / (epsilon ** 2)
         return hessian
 
+    def _clean(self, x):
+        if x is None:
+            return None
+        arr = np.asarray(x, dtype=float)
+        # Replace NaN with 0, and infinities with 0
+        return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
     def _post_fit_ll_aic_bic(self, optim_res, verbose=1, robust=False, simple_fit=True, is_dispersion=0):
         # sample_size = len(self._x_data) - len(optim_res['x']) -1
         sample_size = len(self._x_data)
         convergence = optim_res['success']
-        coeff_ = optim_res['x']
+        coeff_ = self._clean(optim_res['x'])
         penalty = 0
         stderr_opg = None
         if self.run_bootstrap:
@@ -6222,7 +6497,7 @@ class ObjectiveFunction(object):
         else:
             covariance = np.diag(np.ones(len(optim_res.x)))
         covariance = self.handle_covariance(covariance)
-        self
+
         covariance = np.clip(covariance, 0, self.N)
         stderr = np.sqrt(np.diag(covariance))
         if stderr_opg is not None:
@@ -6235,7 +6510,7 @@ class ObjectiveFunction(object):
         
 
         if np.isnan(stderr).any():
-            raise ValueError("Error: Matrix contains NaN values")
+            stderr = np.clip(stderr, 1000)
         zvalues = coeff_ / stderr
         zvalues = np.nan_to_num(zvalues, nan=50)
         zvalues = [z if z < 50 else 50 for z in zvalues]
@@ -6440,9 +6715,9 @@ class ObjectiveFunction(object):
                 if initial_beta is not None and not np.isnan(initial_beta['fun']):
                     self._no_random_paramaters = 1
                     if initial_beta['success'] != 0:
-                        self.convergance = 0
+                        self.convergence = 0
                     else:
-                        self.convergance = 1
+                        self.convergence = 1
                 print('TODO NEED TO RETURN THE THINGS I CARE ABOUT')
             else:
                 
@@ -6829,6 +7104,7 @@ class ObjectiveFunction(object):
     def _set_bounds(self, initial_params, dispersion):
         """Set bounds for optimization based on the dispersion type."""
         return None
+        '''
         if dispersion == 0:
             return [(-30, 30) for _ in initial_params]
         elif dispersion == 1:
@@ -6843,6 +7119,7 @@ class ObjectiveFunction(object):
             return [(-5, 5) for _ in initial_params[:-1]] + [(0.1, 0.99)]
         else:
             return None
+            '''
     def _build_test_matrix(self, mod):
         """
         Build the test matrix `XX_test` by combining `X_test`, `Xr_test`, and `XH_test`.
@@ -6947,7 +7224,7 @@ class ObjectiveFunction(object):
                 #print('failed taking random fit')
                 initial_params = np.random.uniform(-0.01, 0.3, size=num_coefficients)
         except:
-            #print('pre fit failed, continue')
+            print('pre fit failed, continue')
             initial_params = np.random.uniform(-0.01, 0.01, size=num_coefficients)
 
 
@@ -6972,7 +7249,7 @@ class ObjectiveFunction(object):
 
         return initial_params
     
-    def fitRegression(self, mod, dispersion=0, maxiter=20, batch_size=None, num_hess=False, **kwargs):
+    def fitRegression(self, mod, dispersion=0, maxiter=2000, batch_size=None, num_hess=False, **kwargs):
         """
         Fits a Poisson regression, NB regression (dispersion=1), or GP regression (dispersion=2).
 
@@ -7042,7 +7319,7 @@ class ObjectiveFunction(object):
             paramNum = len(betas_est['x'])
 
             # Naming for printing (optional, for formatting or debugging purposes)
-            self.convergance = not is_delete
+            self.convergence = not is_delete
             self.naming_for_printing(betas_est['x'], 0, dispersion, model_nature=mod)
 
             # Add metrics to solution object
@@ -7058,6 +7335,8 @@ class ObjectiveFunction(object):
                 num_parm=paramNum,
                 GOF=other_measures
             )
+
+
 
 
             return (
@@ -7248,7 +7527,7 @@ class ObjectiveFunction(object):
 
 
 
-                # intial_beta = minimize(self._loglik_gradient, bb, args =(XX, y, None, None, None, None, calc_gradient, hess_est, dispersion, 0, False, 0, None, sub_zi, exog_infl, None, None, mod), method = 'nelder-mead', options={'gtol': 1e-7*len(XX)})
+                #intial_beta = minimize(self._loglik_gradient, bb, args =(XX, y, None, None, None, None, calc_gradient, hess_est, dispersion, 0, False, 0, None, sub_zi, exog_infl, None, None, mod), method = 'nelder-mead', options={'gtol': 1e-7*len(XX)})
                 hess_est = False if method2 in ['L-BFGS-B', 'BFGS_2', 'Nelder-Mead-BFGS'] else True
                 
                 if self.no_extra_param:
@@ -7285,9 +7564,9 @@ class ObjectiveFunction(object):
                 if initial_beta is not None and not np.isnan(initial_beta['fun']):
                     self._no_random_paramaters = 1
                     if initial_beta['success'] != 0:
-                        self.convergance = 0
+                        self.convergence = 0
                     else:
-                        self.convergance = 1
+                        self.convergence = 1
                     log_ll_fixed = -initial_beta['fun']
 
                     # old
@@ -7349,7 +7628,7 @@ class ObjectiveFunction(object):
                         # return obj_1, log_ll_fixed, initial_beta.x, stderr_fixed, pvalue_alt_fixed, zvalues_fixed, is_halton, is_delete_init
                 elif initial_beta is None:
 
-                    self.convergance = None
+                    self.convergence = None
                     print('why does it do this, this should not happen')
                     return sol, None, initial_beta['x'], None, None, None, 0, 1
                 else:
@@ -7565,16 +7844,16 @@ class ObjectiveFunction(object):
                     if bb_hess is not None:
                         betas_est['hess_inv'] = bb_hess
                 if betas_est['hess_inv'] is None:
-                    self.convergance = 1
+                    self.convergence = 1
                     print('no hessian, bic fixed is ', bic_fixed)
                     is_halton = 0
 
                     return sol, log_ll_fixed, initial_beta[
                         'x'], stderr_fixed, pvalue_alt_fixed, zvalues_fixed, is_halton, is_delete_init
                 if betas_est['success'] != 0:
-                    self.convergance = 0
+                    self.convergence = 0
                 else:
-                    self.convergance = 1
+                    self.convergence = 1
 
                 log_ll, aic, bic, stderr, zvalues, pvalue_alt, other_measures = self._post_fit_ll_aic_bic(
                     betas_est, simple_fit=False, is_dispersion=dispersion)
@@ -7832,6 +8111,8 @@ class ObjectiveFunction(object):
 
     def self_standardize_positive(self, X):
         scaler = MinMaxScaler()
+        self.feature_min_ = {}
+        self.feature_max_ = {}
         if type(X) == list:
             return X
 
@@ -7844,6 +8125,10 @@ class ObjectiveFunction(object):
             #df_tf_scaled = df_tf_scaled - df_tf_scaled.min()
             # Reshape back to original 3D shape if necessary
             df_tf = df_tf_scaled.reshape(original_shape)
+            # Save per‑column min, max for later back‑transformation
+
+            self.feature_min_['array'] = scaler.data_min_
+            self.feature_max_['array'] = scaler.data_max_
             return df_tf
         else:
             # Initialize the MinMaxScaler
@@ -7858,6 +8143,10 @@ class ObjectiveFunction(object):
 
             # Convert the result back to a DataFrame
             #scaled_df = pd.DataFrame(scaled_data, columns=X.columns)
+            # Save per‑column min, max for later back‑transformation
+            for i, col in enumerate(float_columns):
+                self.feature_min_[col] = scaler.data_min_[i]
+                self.feature_max_[col] = scaler.data_max_[i]
 
 
             return X
@@ -8021,7 +8310,7 @@ class ObjectiveFunction(object):
         else:
             Xr_test = None
         model_nature['Xr_test'] = Xr_test
-        if (Xr.ndim <= 1) or (Xr.shape[0] <= 11) or np.isin(Xr, [np.inf, -np.inf, None, np.nan]).any():
+        if (Xr.ndim <= 1) or (Xr.shape[0] <= 15) or np.isin(Xr, [np.inf, -np.inf, None, np.nan]).any():
             print('Not Possible')
             raise Exception
         if Xr.size == 0:
