@@ -67,6 +67,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: package
+          retention-days: 7
           path: |
             dist/
             version.txt
@@ -76,6 +77,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: pypi
+
+    concurrency:
+      group: pypi-publish
+      cancel-in-progress: false
 
     permissions:
       id-token: write
@@ -89,7 +94,33 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: package
-          path: .
+          path: artifact
+
+      - name: Restore the built version files
+        run: |
+          cp artifact/version.txt version.txt
+          cp artifact/metacountregressor/_version.py metacountregressor/_version.py
+
+      - name: Check the artifact version is still unpublished
+        run: |
+          python3 - <<'EOF'
+          import json
+          import urllib.request
+          from pathlib import Path
+
+          version = Path("version.txt").read_text(encoding="utf-8").strip()
+          with urllib.request.urlopen(
+              "https://pypi.org/pypi/metacountregressor/json", timeout=20
+          ) as response:
+              current = json.load(response)["info"]["version"]
+          print(f"artifact version: {version}; PyPI version: {current}")
+          as_tuple = lambda value: tuple(int(part) for part in value.split("."))
+          if as_tuple(version) <= as_tuple(current):
+              raise SystemExit(
+                  f"Artifact version {version} is not newer than PyPI {current}; "
+                  "aborting before the version bump."
+              )
+          EOF
 
       - name: Commit version bump
         run: |
@@ -101,5 +132,6 @@ jobs:
 
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          packages-dir: artifact/dist
           password: ${{ secrets.PYPI_API_TOKEN }}
           attestations: false
