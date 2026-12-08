@@ -38,7 +38,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*Empty bitcode.*")
 
-# ── path so script runs from repo root or metacountregressor/ directly ──────
+# ── path so the script can import the package from a checkout ───────────────
 _here = os.path.dirname(os.path.abspath(__file__))
 _root = os.path.dirname(os.path.dirname(_here))
 for _p in [_here, _root]:
@@ -635,7 +635,7 @@ def main():
 
     # ── Import ──────────────────────────────────────────────────────
     print("  Importing MetaCount...", end=" ", flush=True)
-    import main_hpc_lc_patch as _   # patches main_hpc in-place
+    from metacountregressor import main_hpc_lc_patch as _   # patches main_hpc in-place
     from metacountregressor.experiment_package import ExperimentBuilder
     print("OK\n")
 

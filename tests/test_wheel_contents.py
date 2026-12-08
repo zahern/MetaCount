@@ -8,6 +8,7 @@ and the runtime CSV/template resources remain.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -123,3 +124,54 @@ def test_wheel_keeps_runtime_and_compatibility_resources(wheel_path: Path) -> No
         f"only {len(nested_modules)} nested compatibility modules remain "
         f"(expected at least {MIN_NESTED_MODULES})"
     )
+
+
+@pytest.fixture(scope="module")
+def installed_wheel(wheel_path, tmp_path_factory):
+    """Install the trimmed wheel without dependencies into a temp target."""
+    target = tmp_path_factory.mktemp("wheel-install")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-deps",
+            "--quiet",
+            "--target",
+            str(target),
+            str(wheel_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-20:])
+        pytest.fail(f"wheel install failed:\n{tail}")
+    return target
+
+
+def test_trimmed_wheel_imports_outside_the_repo(installed_wheel, tmp_path):
+    code = (
+        "import metacountregressor\n"
+        "import metacountregressor.cmf_package\n"
+        "import metacountregressor.cmf_hierarchy\n"
+        "import metacountregressor.copilot\n"
+        "import metacountregressor.main_hpc\n"
+        "import metacountregressor.experiment_package\n"
+        "import metacountregressor.metacountregressor.cmf_package\n"
+        "print(metacountregressor.__file__)\n"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(installed_wheel)
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert str(installed_wheel) in proc.stdout
