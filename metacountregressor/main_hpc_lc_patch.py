@@ -442,8 +442,7 @@ def build_jax_data(
     # Group IDs - compute per-individual (N) not per-observation (N*P)
     if group_id_col is not None and len(grouped_cols) > 0:
         # Get unique individuals from balanced panel
-        df_balanced = df.sort_values(id_col).groupby(id_col).first().reset_index()
-        group_codes = df_balanced[group_id_col].astype("category").cat.codes.values
+        _, group_codes = _hpc._panel_group_codes(df, id_col, group_id_col)
         G = len(np.unique(group_codes))
     else:
         group_codes = None
@@ -1193,7 +1192,9 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
     ll       = ll * mask
     ll_panel = jnp.sum(ll, axis=1)
 
-    if R > 1:
+    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
+        ll_ind = _hpc._joint_group_loglik(ll_panel, data)
+    elif R > 1:
         ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
     else:
         ll_ind = ll_panel.squeeze(-1)
@@ -2337,4 +2338,3 @@ __all__ = [
     "unpack_lc_params",
     "compute_lc_posteriors",
 ]
-
