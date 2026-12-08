@@ -17,7 +17,7 @@ Membership logit (class 2 vs 1):  g0=0.0  gz1=+1.5  gz2=-1.0
 Class shares driven by membership: roughly 55 / 45 in expectation.
 
 Run from the repository root:
-    python tests/package_scripts/test_latent_class_synthetic.py
+    python tests/package_scripts/latent_class_synthetic.py
 """
 
 import numpy as np

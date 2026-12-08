@@ -10,7 +10,7 @@ a range of draw counts (R), and compares:
     - Convergence stability (LL variance across seeds)
 
 Run from the repository root:
-    python tests/package_scripts/test_halton_vs_sobol.py [--N 400] [--T 4] [--R_min 50] [--R_max 500] [--n_seeds 5]
+    python tests/package_scripts/halton_vs_sobol.py [--N 400] [--T 4] [--R_min 50] [--R_max 500] [--n_seeds 5]
 """
 
 from __future__ import annotations

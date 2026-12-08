@@ -1,5 +1,5 @@
 """
-test_bandit_sa.py
+bandit_sa.py
 =================
 Benchmarks BanditGuidedSA against vanilla Simulated Annealing on a
 synthetic panel count dataset with a KNOWN data-generating process.
@@ -17,9 +17,9 @@ Both algorithms search over:
 
 Usage
 -----
-    .venv/Scripts/python tests/package_scripts/test_bandit_sa.py
-    .venv/Scripts/python tests/package_scripts/test_bandit_sa.py --iters 300 --R 50
-    .venv/Scripts/python tests/package_scripts/test_bandit_sa.py --no-sa    # skip SA
+    .venv/Scripts/python tests/package_scripts/bandit_sa.py
+    .venv/Scripts/python tests/package_scripts/bandit_sa.py --iters 300 --R 50
+    .venv/Scripts/python tests/package_scripts/bandit_sa.py --no-sa    # skip SA
 """
 
 from __future__ import annotations

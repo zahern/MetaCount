@@ -14,7 +14,7 @@ Class 2  ("high crash-rate" sites):
 Membership: log-odds(C2/C1) = 0.0 + 1.2*z1 - 0.9*z2
 
 Run from the repository root:
-    python tests/package_scripts/test_tobit_synthetic.py
+    python tests/package_scripts/tobit_synthetic.py
 """
 
 from __future__ import annotations

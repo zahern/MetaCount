@@ -2,8 +2,8 @@
 Fit a latent-class count model using DE warm-start and print full results.
 
 Usage:
-    python tests/package_scripts/test_latent_class_de_warmup_fit.py
-    python tests/package_scripts/test_latent_class_de_warmup_fit.py --R 120 --de-maxiter 20 --de-popsize 10
+    python tests/package_scripts/latent_class_de_warmup_fit.py
+    python tests/package_scripts/latent_class_de_warmup_fit.py --R 120 --de-maxiter 20 --de-popsize 10
 """
 
 from __future__ import annotations
