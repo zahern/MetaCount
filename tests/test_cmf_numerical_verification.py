@@ -8,8 +8,9 @@ import pytest
 from scipy.integrate import quad
 from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
-from scipy.stats import nbinom, norm, poisson
+from scipy.stats import nbinom, norm
 
+import metacountregressor.experiment_package  # noqa: F401 - apply manual-builder patch
 from metacountregressor import main_hpc as hpc
 from metacountregressor.GA_CMF_AADT_JAX import (
     _fixed_ll,
@@ -129,20 +130,22 @@ def _group_case():
                           "y": [0, 4, 1, 5], "treatment": [1.0] * 4})
     draws = np.array([[[-1.0, 1.0]], [[-0.5, 0.5]]])
     data, spec = hpc.build_model_from_manual_spec(
-        frame, {"group_id_col": "group", "grouped_terms": ["treatment:normal"]},
+        frame, {"group_id_col": "group", "grouped_terms": ["treatment:normal"],
+                "dispersion": 1},
         id_col="site", y_col="y", draws_g=draws, standardize=False, R=2)
     index = hpc.build_base_index(spec)
     params = np.zeros(index["total_params"])
     params[index["fixed"][0]] = np.log(2.0)
     params[index["group_mean"][0]] = -0.2
     params[index["group_sd"][0]] = np.log(0.8)
+    params[index["dispersion"]] = np.log(0.6)
     return frame, data, spec, jnp.array(params)
 
 
 def _group_references(frame):
     group_draws = np.array([[-1.0, 1.0], [-0.5, 0.5]])
     eta = np.log(2.0) - 0.2 + 0.8 * group_draws[frame["group"].to_numpy()]
-    ll = poisson.logpmf(frame["y"].to_numpy()[:, None], np.exp(eta))
+    ll = _nb_logpmf(frame["y"].to_numpy()[:, None], eta, 0.6)
     separate = -(logsumexp(ll, axis=1) - np.log(2)).sum()
     joint = -sum(logsumexp(ll[frame["group"].to_numpy() == group].sum(axis=0))
                  - np.log(2) for group in (0, 1))
