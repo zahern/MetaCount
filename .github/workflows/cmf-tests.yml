@@ -54,11 +54,10 @@ jobs:
 
       # The whole tests directory, not a hand-maintained file list. Collection
       # is configured in pyproject.toml ([tool.pytest.ini_options]:
-      # testpaths = ["tests"], python_files = ["test_*.py"]), so a new
-      # test_*.py is picked up here without editing this workflow; a file
-      # named *_test.py is not collected. The list this replaced had already
-      # gone stale: the two CMF test files added in #10 were missing from it
-      # and never ran.
+      # testpaths = ["tests"], python_files = ["test_*.py", "*_test.py",
+      # "test.py"]), so a new test file is picked up here without editing this
+      # workflow. The list this replaced had already gone stale: the two CMF
+      # test files added in #10 were missing from it and never ran.
       - name: Run tests
         run: |
           python -m pytest tests -q --durations=10

@@ -206,6 +206,6 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-python_files = ["test_*.py"]
+python_files = ["test_*.py", "*_test.py", "test.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
