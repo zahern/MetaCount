@@ -24,13 +24,28 @@ FORBIDDEN_PREFIXES = (
     "metacountregressor/tests/",
     "metacountregressor/legacy_old_do_not_use/",
     "metacountregressor/Re_ CMF/",
+    "metacountregressor/build/",
 )
 ROOT_TEST_MODULE = re.compile(r"^metacountregressor/test_[^/]+\.py$")
 REQUIRED_MEMBERS = (
     "metacountregressor/__init__.py",
     "metacountregressor/metacountregressor/__init__.py",
     "metacountregressor/metacountregressor/cmf_package.py",
+    "metacountregressor/metacountregressor/main_hpc.py",
+    "metacountregressor/metacountregressor/experiment_package.py",
+    "metacountregressor/metacountregressor/_version.py",
+    "metacountregressor/metacountregressor/data/Ex-16-3.csv",
+    "metacountregressor/data/rural_int.csv",
 )
+REQUIRED_TEMPLATES = (
+    "metacountregressor/metacountregressor/templates/00_quickstart.ipynb",
+    "metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb",
+    "metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb",
+    "metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb",
+    "metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb",
+    "metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb",
+)
+MIN_NESTED_MODULES = 19
 # The trimmed wheel has ~160 members; the generated GUI tree alone adds ~1,800.
 MAX_MEMBERS = 500
 
@@ -42,7 +57,6 @@ def wheel_path(tmp_path_factory):
     cwd = tmp_path_factory.mktemp("wheel-cwd")
     build_dir = REPO / "build"
     egg_info = REPO / "metacountregressor.egg-info"
-    had_build = build_dir.exists()
     had_egg = egg_info.exists()
     # A stale build/lib can leak removed modules into the wheel.
     shutil.rmtree(build_dir, ignore_errors=True)
@@ -55,8 +69,7 @@ def wheel_path(tmp_path_factory):
             timeout=600,
         )
     finally:
-        if not had_build:
-            shutil.rmtree(build_dir, ignore_errors=True)
+        shutil.rmtree(build_dir, ignore_errors=True)
         if not had_egg:
             shutil.rmtree(egg_info, ignore_errors=True)
     if proc.returncode != 0:
@@ -93,12 +106,20 @@ def test_wheel_keeps_runtime_and_compatibility_resources(wheel_path: Path) -> No
     members = _members(wheel_path)
     missing = [name for name in REQUIRED_MEMBERS if name not in members]
     assert not missing, f"the wheel is missing runtime modules: {missing}"
-    assert any(
+    missing_templates = [name for name in REQUIRED_TEMPLATES if name not in members]
+    assert not missing_templates, f"the wheel lost nested templates: {missing_templates}"
+    assert sum(
         name.startswith("metacountregressor/data/") and name.endswith(".csv")
         for name in members
-    ), "the wheel lost its packaged CSV data"
-    assert any(
-        name.startswith("metacountregressor/metacountregressor/templates/")
-        and name.endswith(".ipynb")
+    ) >= 1, "the wheel lost its packaged CSV data"
+    nested_modules = [
+        name
         for name in members
-    ), "the wheel lost its nested templates"
+        if name.startswith("metacountregressor/metacountregressor/")
+        and name.count("/") == 2
+        and name.endswith(".py")
+    ]
+    assert len(nested_modules) >= MIN_NESTED_MODULES, (
+        f"only {len(nested_modules)} nested compatibility modules remain "
+        f"(expected at least {MIN_NESTED_MODULES})"
+    )
