@@ -39,7 +39,9 @@ branch was deleted or newly created for this audit.
 4. The PyPI workflow runs on every push to `main`, including the migration
    merge. Its `build` job builds without publishing; its `publish` job waits
    for approval from the `pypi` environment, then commits a version bump to the
-   triggering branch and uploads. Coordinate or temporarily disable publishing
+   triggering branch and uploads. If `main` advances while a run waits for
+   approval, that run stops before the bump; re-run the latest workflow instead.
+   Coordinate or temporarily disable publishing
    before the merge to avoid an unintended release. Decide on a reviewed release
    process compatible with branch protection before re-enabling it; requiring
    PRs or status checks without an appropriate release process will block its
@@ -48,9 +50,12 @@ branch was deleted or newly created for this audit.
    GitHub settings. Protect `main`, require pull requests and the
    `CMF tests / cmf-tests (3.12)` check (confirm its exact displayed name in
    GitHub), and restrict direct pushes and force pushes. The publish job pushes
-   its version bump directly, so grant the GitHub Actions app a bypass (or
-   change the bump to a pull request) before relying on the workflow; otherwise
-   branch protection will reject the push. Confirm the rule applies to the
+   its version bump directly with the default `GITHUB_TOKEN`, which cannot
+   bypass protection. Before enabling these rules, either configure a ruleset
+   with a bypass for a dedicated GitHub App token (the job must mint and use
+   that token instead of `GITHUB_TOKEN`), or change the bump to a pull request
+   (without `[skip ci]` so the required check runs);
+   otherwise the push will be rejected. Confirm the rule applies to the
    intended actors and that checks appear on a test PR.
 
 No default-branch or protection settings are changed by this migration PR.
