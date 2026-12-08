@@ -32,11 +32,18 @@ def test_workflows_target_main():
     publish_path = ROOT / ".github/workflows/python-publish.yml"
     publish_text = publish_path.read_text()
     publish = yaml.load(publish_text, Loader=yaml.BaseLoader)
+    publish_jobs = publish["jobs"]
+
     # Publishing is manual so normal pushes can run the CMF workflow without
     # relying on [skip ci].  The build/verify jobs still exercise the artifact
     # handoff before the pypi approval gate.
     assert set(publish["on"]) == {"workflow_dispatch"}
-    assert "verify-artifact" in publish["jobs"]
+    assert "verify-artifact" in publish_jobs
+    assert "verify-artifact" in str(publish_jobs["publish"]["needs"])
+    assert publish_jobs["publish"]["environment"] == "pypi"
+    assert "actions/download-artifact@v8" in str(
+        publish_jobs["verify-artifact"]["steps"]
+    )
     assert "[skip ci]" not in publish_text
 
     checks = yaml.load(
@@ -44,8 +51,11 @@ def test_workflows_target_main():
         Loader=yaml.BaseLoader,
     )
     for event in ("push", "pull_request"):
-        config = checks["on"][event]
-        if config:
-            assert "branches-ignore" not in config
-            assert "branches" not in config or "main" in config["branches"]
+        config = checks["on"][event] or {}
+        # A path or branch filter could silently stop CMF from running on a
+        # normal push, so require the broad default trigger.
+        assert "branches-ignore" not in config
+        assert "branches" not in config or "main" in config["branches"]
+        assert "paths" not in config
+        assert "paths-ignore" not in config
     assert "tests/test_branch_migration.py" in str(checks["jobs"]["cmf-tests"]["steps"])

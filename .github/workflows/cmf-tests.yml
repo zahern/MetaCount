@@ -1,5 +1,8 @@
 name: CMF tests
 
+# Normal pushes run this workflow. Do not add a skip marker to a commit that
+# needs these checks; publishing is manual, so a push has no release side
+# effect.
 on:
   push:
   pull_request:

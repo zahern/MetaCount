@@ -38,12 +38,13 @@ branch was deleted or newly created for this audit.
    commits missing from main; it does not review other archived work.
 4. The PyPI workflow is manual-dispatch only (`workflow_dispatch`). Its
    `build` job builds and uploads the artifact; `verify-artifact` downloads
-   and checks the wheel and version files; the `publish` job then waits for
-   approval from the `pypi` environment. Reject the deployment for a
+   and checks the wheel, sdist and version files; the `publish` job then waits
+   for approval from the `pypi` environment. Reject the deployment for a
    build-only handoff test. If `main` advances while a run waits for approval,
    that run stops before the bump; re-run the latest workflow instead.
    Because publishing is manual, a normal push or the migration merge cannot
-   release; dispatch only after review. Decide on a reviewed release process
+   release; dispatch only after review. Do not add a skip marker to a normal
+   push that must run CMF. Decide on a reviewed release process
    compatible with branch protection before enabling it; requiring PRs or
    status checks without an appropriate release process will block the
    publish job's direct version push.
@@ -53,9 +54,9 @@ branch was deleted or newly created for this audit.
    GitHub), and restrict direct pushes and force pushes. The publish job pushes
    its version bump directly with the default `GITHUB_TOKEN` (the bump no
    longer uses `[skip ci]`, so CMF runs on it), which cannot bypass protection.
-   Before enabling these rules, either configure a ruleset
-   with a bypass for a dedicated GitHub App token (the job must mint and use
-   that token instead of `GITHUB_TOKEN`), or change the bump to a pull request
+   Before enabling these rules, either configure a ruleset with a bypass for a
+   dedicated GitHub App token (the job must mint and use that token instead of
+   `GITHUB_TOKEN`), or change the bump to a pull request
    (the required check now runs on it); otherwise the push will be rejected.
    Confirm the rule applies to the
    intended actors and that checks appear on a test PR.

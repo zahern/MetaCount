@@ -135,16 +135,26 @@ jobs:
                   "Downloaded version files disagree: version.txt="
                   f"{version}, _version.py={runtime.group(1) if runtime else 'missing'}"
               )
+          dist = Path("artifact/dist")
           wheels = {
               path.name.split("-")[1]
-              for path in Path("artifact/dist").glob("*.whl")
+              for path in dist.glob("*.whl")
           }
           if wheels != {version}:
               raise SystemExit(
                   f"Downloaded wheel versions {sorted(wheels)} do not match "
                   f"version.txt {version}"
               )
-          print(f"Artifact handoff verified: {version} ({sorted(wheels)})")
+          expected_sdist = f"metacountregressor-{version}.tar.gz"
+          sdists = {path.name for path in dist.glob("*.tar.gz")}
+          if expected_sdist not in sdists:
+              raise SystemExit(
+                  f"Expected sdist {expected_sdist}; found {sorted(sdists)}"
+              )
+          print(
+              f"Artifact handoff verified: {version} "
+              f"({sorted(wheels)}, {expected_sdist})"
+          )
           EOF
 
   publish:
