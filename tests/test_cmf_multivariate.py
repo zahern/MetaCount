@@ -16,9 +16,12 @@ def _data(n=400, seed=0):
     x = rng.normal(size=n)
     ln_a = np.log(aadt)
     u = rng.normal(size=n)                       # shared site effect -> correlation
+    # Intercepts are set so each severity has counts at these sample sizes:
+    # with b = -9 the expected count is ~0.002, so a 200-row draw is all
+    # zeros and the copula likelihood is not identified.
     m = {k: np.exp(b + 0.30 * ln_a + c * x + 0.45 * u)
-         for k, b, c in (("total", -9.0, 0.40), ("fi", -11.0, 0.30),
-                         ("ksi", -13.0, 0.20))}
+         for k, b, c in (("total", -2.5, 0.40), ("fi", -3.4, 0.30),
+                         ("ksi", -4.4, 0.20))}
     return pd.DataFrame({"AADT": aadt, "X": x,
                          **{k: rng.poisson(v) for k, v in m.items()}})
 
