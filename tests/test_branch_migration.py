@@ -89,9 +89,11 @@ def test_workflows_target_main():
         assert "paths" not in config
         assert "paths-ignore" not in config
     steps = checks["jobs"]["cmf-tests"]["steps"]
-    run = next(step["run"] for step in steps if step.get("name") == "Run tests")
-    # The step must run the whole tests directory, not name files one by one:
+    runs = [step.get("run", "") for step in steps]
+    # The job must run the whole tests directory, not name files one by one:
     # a hand-maintained list goes stale, and the two CMF test files added in
     # #10 were missing from the old one and never ran.
-    assert "python -m pytest tests" in run
-    assert "tests/test_" not in run
+    assert any("python -m pytest tests" in run for run in runs), (
+        "cmf-tests must run the tests directory")
+    assert not any("tests/test_" in run for run in runs), (
+        "cmf-tests must not name test files individually")
