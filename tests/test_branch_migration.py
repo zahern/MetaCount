@@ -54,11 +54,21 @@ def test_workflows_target_main():
         "github.ref == 'refs/heads/main'"
     )
     assert publish_jobs["publish"]["environment"] == "pypi"
-    assert "if" not in publish_jobs["build"]
-    assert "if" not in publish_jobs["verify-artifact"]
+
+    build = publish_jobs["build"]
+    verify = publish_jobs["verify-artifact"]
+    release = publish_jobs["publish"]
+    assert build["permissions"] == {"contents": "read"}
+    assert verify["permissions"] == {"contents": "read"}
+    assert release["permissions"] == {"contents": "write"}
+    for job in (build, verify):
+        assert "if" not in job
+        assert "environment" not in job
+        assert "continue-on-error" not in job
+    assert "continue-on-error" not in release
     assert any(
         step.get("uses") == "actions/download-artifact@v8"
-        for step in publish_jobs["verify-artifact"]["steps"]
+        for step in verify["steps"]
     )
 
     checks = yaml.load(
@@ -71,7 +81,11 @@ def test_workflows_target_main():
         # A path or branch filter could silently stop CMF from running on a
         # normal push, so require the broad default trigger.
         assert "branches-ignore" not in config
-        assert "branches" not in config or "main" in config["branches"]
+        if "branches" in config:
+            branches = config["branches"]
+            if not isinstance(branches, list):
+                branches = [branches]
+            assert branches == ["main"]
         assert "paths" not in config
         assert "paths-ignore" not in config
     assert "tests/test_branch_migration.py" in str(checks["jobs"]["cmf-tests"]["steps"])

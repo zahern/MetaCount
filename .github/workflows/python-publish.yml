@@ -171,7 +171,6 @@ jobs:
       queue: max
 
     permissions:
-      id-token: write
       contents: write
 
     steps:
@@ -236,7 +235,7 @@ jobs:
           git commit -m "chore: bump version"
           git push
 
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: artifact/dist
           password: ${{ secrets.PYPI_API_TOKEN }}
