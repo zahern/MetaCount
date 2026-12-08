@@ -209,7 +209,6 @@ def sdist_path(tmp_path_factory):
                 "-m",
                 "build",
                 "--sdist",
-                "--no-isolation",
                 "--outdir",
                 str(out),
             ],
