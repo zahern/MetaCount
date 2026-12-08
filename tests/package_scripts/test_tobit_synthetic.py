@@ -13,8 +13,8 @@ Class 2  ("high crash-rate" sites):
     intercept =  2.0, x1 = -0.3, x2 = +0.7, x3 = +0.1,  sigma = 1.5
 Membership: log-odds(C2/C1) = 0.0 + 1.2*z1 - 0.9*z2
 
-Run from the metacountregressor/ directory:
-    python test_tobit_synthetic.py
+Run from the repository root:
+    python tests/package_scripts/test_tobit_synthetic.py
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ import sys, os, warnings
 import numpy as np
 import pandas as pd
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
 warnings.filterwarnings("ignore")
 
 # ─────────────────────────────────────────────────────────────────────────────

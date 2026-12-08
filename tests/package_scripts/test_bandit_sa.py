@@ -17,9 +17,9 @@ Both algorithms search over:
 
 Usage
 -----
-    .venv/Scripts/python metacountregressor/test_bandit_sa.py
-    .venv/Scripts/python metacountregressor/test_bandit_sa.py --iters 300 --R 50
-    .venv/Scripts/python metacountregressor/test_bandit_sa.py --no-sa    # skip SA
+    .venv/Scripts/python tests/package_scripts/test_bandit_sa.py
+    .venv/Scripts/python tests/package_scripts/test_bandit_sa.py --iters 300 --R 50
+    .venv/Scripts/python tests/package_scripts/test_bandit_sa.py --no-sa    # skip SA
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ warnings.filterwarnings("ignore", message=".*Empty bitcode.*")
 
 # ── path so script runs from repo root or metacountregressor/ directly ──────
 _here = os.path.dirname(os.path.abspath(__file__))
-_root = os.path.dirname(_here)
+_root = os.path.dirname(os.path.dirname(_here))
 for _p in [_here, _root]:
     if _p not in sys.path:
         sys.path.insert(0, _p)

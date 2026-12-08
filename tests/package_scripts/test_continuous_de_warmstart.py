@@ -7,8 +7,15 @@ Runs side-by-side fits with and without continuous DE warm-start for:
 3) Random-parameter count model
 
 Usage:
-    python test_continuous_de_warmstart.py
+    python tests/package_scripts/test_continuous_de_warmstart.py
 """
+
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 import numpy as np
 import pandas as pd

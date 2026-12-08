@@ -16,8 +16,8 @@ Membership logit (class 2 vs 1):  g0=0.0  gz1=+1.5  gz2=-1.0
   -> z2 high  => more likely class 1
 Class shares driven by membership: roughly 55 / 45 in expectation.
 
-Run from the metacountregressor/ directory:
-    python test_latent_class_synthetic.py
+Run from the repository root:
+    python tests/package_scripts/test_latent_class_synthetic.py
 """
 
 import numpy as np
@@ -25,8 +25,8 @@ import pandas as pd
 import sys
 import os
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TRUE PARAMETERS
