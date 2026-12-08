@@ -149,9 +149,9 @@ jobs:
               )
           expected_sdist = f"metacountregressor-{version}.tar.gz"
           sdists = {path.name for path in dist.glob("*.tar.gz")}
-          if expected_sdist not in sdists:
+          if sdists != {expected_sdist}:
               raise SystemExit(
-                  f"Expected sdist {expected_sdist}; found {sorted(sdists)}"
+                  f"Expected only {expected_sdist}; found {sorted(sdists)}"
               )
           print(
               f"Artifact handoff verified: {version} "

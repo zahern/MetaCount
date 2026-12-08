@@ -28,30 +28,44 @@ def test_release_links_use_main():
     ).read_text(encoding="utf-8")
 
 
+def _as_list(value):
+    return value if isinstance(value, list) else [value]
+
+
 def test_workflows_target_main():
-    publish_path = ROOT / ".github/workflows/python-publish.yml"
-    publish_text = publish_path.read_text()
-    publish = yaml.load(publish_text, Loader=yaml.BaseLoader)
+    publish = yaml.load(
+        (ROOT / ".github/workflows/python-publish.yml").read_text(),
+        Loader=yaml.BaseLoader,
+    )
     publish_jobs = publish["jobs"]
 
     # Normal pushes build and verify only; publishing stays manual and gated
-    # by the pypi environment.
+    # by the pypi environment. Compare exact values so an `||` condition, a
+    # path filter, or a job-level guard cannot silently change that behavior.
     assert set(publish["on"]) == {"push", "workflow_dispatch"}
-    assert publish["on"]["push"]["branches"] == ["main"]
-    assert "verify-artifact" in publish_jobs
-    assert "verify-artifact" in str(publish_jobs["publish"]["needs"])
-    assert "workflow_dispatch" in publish_jobs["publish"]["if"]
-    assert "refs/heads/main" in publish_jobs["publish"]["if"]
-    assert publish_jobs["publish"]["environment"] == "pypi"
-    assert "actions/download-artifact@v8" in str(
-        publish_jobs["verify-artifact"]["steps"]
+    assert publish["on"]["push"] == {"branches": ["main"]}
+    assert _as_list(publish_jobs["verify-artifact"]["needs"]) == ["build"]
+    assert set(publish_jobs["publish"]["needs"]) == {
+        "build",
+        "verify-artifact",
+    }
+    assert publish_jobs["publish"]["if"] == (
+        "github.event_name == 'workflow_dispatch' && "
+        "github.ref == 'refs/heads/main'"
     )
-    assert "[skip ci]" not in publish_text
+    assert publish_jobs["publish"]["environment"] == "pypi"
+    assert "if" not in publish_jobs["build"]
+    assert "if" not in publish_jobs["verify-artifact"]
+    assert any(
+        step.get("uses") == "actions/download-artifact@v8"
+        for step in publish_jobs["verify-artifact"]["steps"]
+    )
 
     checks = yaml.load(
         (ROOT / ".github/workflows/cmf-tests.yml").read_text(),
         Loader=yaml.BaseLoader,
     )
+    assert checks["permissions"] == {"contents": "read"}
     for event in ("push", "pull_request"):
         config = checks["on"][event] or {}
         # A path or branch filter could silently stop CMF from running on a

@@ -12,6 +12,9 @@ concurrency:
   group: cmf-tests-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   cmf-tests:
     runs-on: ubuntu-latest

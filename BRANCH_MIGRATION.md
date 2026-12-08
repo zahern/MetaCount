@@ -36,8 +36,9 @@ branch was deleted or newly created for this audit.
    succeeds, after re-fetching both refs. If master moved, review its new
    commits and reconcile them first. This establishes that master has no
    commits missing from main; it does not review other archived work.
-4. The PyPI workflow builds and verifies on every push to `main`; the
-   `publish` job is conditional on a manual `workflow_dispatch` from `main`.
+4. The PyPI workflow builds and verifies on pushes to `main`; pushes made
+   with `GITHUB_TOKEN` do not start a new run. The `publish` job is conditional
+   on a manual `workflow_dispatch` from `main`.
    Its `build` job builds and uploads the artifact; `verify-artifact`
    downloads and checks the wheel, sdist and version files; on a manual run
    the `publish` job then waits for approval from the `pypi` environment.
