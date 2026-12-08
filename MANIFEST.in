@@ -12,7 +12,6 @@ prune metacountregressor/build
 prune metacountregressor/application_gui
 prune metacountregressor/tests
 prune metacountregressor/legacy_old_do_not_use
-prune metacountregressor/Re_ CMF
 prune metacountregressor.egg-info
 global-exclude __pycache__
 global-exclude *.py[cod]
