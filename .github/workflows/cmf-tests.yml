@@ -16,11 +16,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Single interpreter on purpose.  The suite is verified on 3.12 with
-        # jax 0.11; jax/jaxlib 0.11 require >= 3.12, so pinning the oldest
-        # interpreter pyproject allows (3.10) would silently test a much older
-        # jax that nothing here has been run against.  Add versions only when
-        # they have actually been exercised.
+        # Single interpreter on purpose. The suite is verified on 3.12 with
+        # the current JAX 0.12 line; jax/jaxlib 0.12 require >= 3.12, so pinning
+        # the oldest interpreter pyproject allows (3.10) would silently test a
+        # much older jax that nothing here has been run against. Add versions
+        # only when they have actually been exercised.
         python-version: ["3.12"]
 
     env:
@@ -29,9 +29,9 @@ jobs:
       PYTHONIOENCODING: utf-8
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip

@@ -1,8 +1,9 @@
 name: Build and Publish to PyPI
 
+# Publishing is deliberate: normal pushes run only the CMF workflow. The build
+# job uploads an artifact; verify-artifact downloads and checks it; the publish
+# job waits for the pypi environment approval before uploading.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -13,9 +14,9 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
 
@@ -93,17 +94,61 @@ jobs:
           print(f"Built wheel version: {expected}")
           EOF
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package
           retention-days: 30
+          if-no-files-found: error
           path: |
             dist/
             version.txt
             metacountregressor/_version.py
 
-  publish:
+  verify-artifact:
     needs: build
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: artifact
+
+      - name: Verify artifact handoff
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          version = Path("artifact/version.txt").read_text(encoding="utf-8").strip()
+          runtime = re.search(
+              r'__version__\s*=\s*"([^"]+)"',
+              Path("artifact/metacountregressor/_version.py").read_text(
+                  encoding="utf-8-sig"
+              ),
+          )
+          if not runtime or runtime.group(1) != version:
+              raise SystemExit(
+                  "Downloaded version files disagree: version.txt="
+                  f"{version}, _version.py={runtime.group(1) if runtime else 'missing'}"
+              )
+          wheels = {
+              path.name.split("-")[1]
+              for path in Path("artifact/dist").glob("*.whl")
+          }
+          if wheels != {version}:
+              raise SystemExit(
+                  f"Downloaded wheel versions {sorted(wheels)} do not match "
+                  f"version.txt {version}"
+              )
+          print(f"Artifact handoff verified: {version} ({sorted(wheels)})")
+          EOF
+
+  publish:
+    needs: [build, verify-artifact]
     runs-on: ubuntu-latest
     environment: pypi
 
@@ -117,11 +162,11 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: package
           path: artifact
@@ -175,7 +220,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add version.txt metacountregressor/_version.py
-          git commit -m "chore: bump version [skip ci]"
+          git commit -m "chore: bump version"
           git push
 
       - uses: pypa/gh-action-pypi-publish@release/v1

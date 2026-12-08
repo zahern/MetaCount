@@ -29,11 +29,16 @@ def test_release_links_use_main():
 
 
 def test_workflows_target_main():
-    publish = yaml.load(
-        (ROOT / ".github/workflows/python-publish.yml").read_text(),
-        Loader=yaml.BaseLoader,
-    )
-    assert publish["on"]["push"]["branches"] == ["main"]
+    publish_path = ROOT / ".github/workflows/python-publish.yml"
+    publish_text = publish_path.read_text()
+    publish = yaml.load(publish_text, Loader=yaml.BaseLoader)
+    # Publishing is manual so normal pushes can run the CMF workflow without
+    # relying on [skip ci].  The build/verify jobs still exercise the artifact
+    # handoff before the pypi approval gate.
+    assert set(publish["on"]) == {"workflow_dispatch"}
+    assert "verify-artifact" in publish["jobs"]
+    assert "[skip ci]" not in publish_text
+
     checks = yaml.load(
         (ROOT / ".github/workflows/cmf-tests.yml").read_text(),
         Loader=yaml.BaseLoader,

@@ -36,26 +36,28 @@ branch was deleted or newly created for this audit.
    succeeds, after re-fetching both refs. If master moved, review its new
    commits and reconcile them first. This establishes that master has no
    commits missing from main; it does not review other archived work.
-4. The PyPI workflow runs on every push to `main`, including the migration
-   merge. Its `build` job builds without publishing; its `publish` job waits
-   for approval from the `pypi` environment, then commits a version bump to the
-   triggering branch and uploads. If `main` advances while a run waits for
-   approval, that run stops before the bump; re-run the latest workflow instead.
-   Coordinate or temporarily disable publishing
-   before the merge to avoid an unintended release. Decide on a reviewed release
-   process compatible with branch protection before re-enabling it; requiring
-   PRs or status checks without an appropriate release process will block its
-   direct version push.
+4. The PyPI workflow is manual-dispatch only (`workflow_dispatch`). Its
+   `build` job builds and uploads the artifact; `verify-artifact` downloads
+   and checks the wheel and version files; the `publish` job then waits for
+   approval from the `pypi` environment. Reject the deployment for a
+   build-only handoff test. If `main` advances while a run waits for approval,
+   that run stops before the bump; re-run the latest workflow instead.
+   Because publishing is manual, a normal push or the migration merge cannot
+   release; dispatch only after review. Decide on a reviewed release process
+   compatible with branch protection before enabling it; requiring PRs or
+   status checks without an appropriate release process will block the
+   publish job's direct version push.
 5. Once migration and CI are verified, set `main` as the default branch in
    GitHub settings. Protect `main`, require pull requests and the
    `CMF tests / cmf-tests (3.12)` check (confirm its exact displayed name in
    GitHub), and restrict direct pushes and force pushes. The publish job pushes
-   its version bump directly with the default `GITHUB_TOKEN`, which cannot
-   bypass protection. Before enabling these rules, either configure a ruleset
+   its version bump directly with the default `GITHUB_TOKEN` (the bump no
+   longer uses `[skip ci]`, so CMF runs on it), which cannot bypass protection.
+   Before enabling these rules, either configure a ruleset
    with a bypass for a dedicated GitHub App token (the job must mint and use
    that token instead of `GITHUB_TOKEN`), or change the bump to a pull request
-   (without `[skip ci]` so the required check runs);
-   otherwise the push will be rejected. Confirm the rule applies to the
+   (the required check now runs on it); otherwise the push will be rejected.
+   Confirm the rule applies to the
    intended actors and that checks appear on a test PR.
 
 No default-branch or protection settings are changed by this migration PR.
