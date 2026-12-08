@@ -34,12 +34,14 @@ def test_workflows_target_main():
     publish = yaml.load(publish_text, Loader=yaml.BaseLoader)
     publish_jobs = publish["jobs"]
 
-    # Publishing is manual so normal pushes can run the CMF workflow without
-    # relying on [skip ci].  The build/verify jobs still exercise the artifact
-    # handoff before the pypi approval gate.
-    assert set(publish["on"]) == {"workflow_dispatch"}
+    # Normal pushes build and verify only; publishing stays manual and gated
+    # by the pypi environment.
+    assert set(publish["on"]) == {"push", "workflow_dispatch"}
+    assert publish["on"]["push"]["branches"] == ["main"]
     assert "verify-artifact" in publish_jobs
     assert "verify-artifact" in str(publish_jobs["publish"]["needs"])
+    assert "workflow_dispatch" in publish_jobs["publish"]["if"]
+    assert "refs/heads/main" in publish_jobs["publish"]["if"]
     assert publish_jobs["publish"]["environment"] == "pypi"
     assert "actions/download-artifact@v8" in str(
         publish_jobs["verify-artifact"]["steps"]

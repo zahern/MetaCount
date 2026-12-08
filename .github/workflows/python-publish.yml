@@ -1,9 +1,11 @@
 name: Build and Publish to PyPI
 
-# Publishing is deliberate: normal pushes run only the CMF workflow. The build
-# job uploads an artifact; verify-artifact downloads and checks it; the publish
-# job waits for the pypi environment approval before uploading.
+# Normal pushes build and verify only. Publishing is a separate manual action:
+# the publish job is skipped on push and waits for the pypi environment
+# approval when the workflow is dispatched manually.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -159,6 +161,7 @@ jobs:
 
   publish:
     needs: [build, verify-artifact]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: pypi
 
