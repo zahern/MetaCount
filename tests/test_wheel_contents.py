@@ -1,0 +1,104 @@
+"""Wheel-content contract for the packaged runtime.
+
+The wheel is the artifact users install, so this builds one from the working
+tree and asserts that generated GUI output, package-local tests, legacy code
+and the research scripts stay out of it, while the nested compatibility shims
+and the runtime CSV/template resources remain.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+
+FORBIDDEN_PREFIXES = (
+    "metacountregressor/application_gui/",
+    "metacountregressor/tests/",
+    "metacountregressor/legacy_old_do_not_use/",
+    "metacountregressor/Re_ CMF/",
+)
+ROOT_TEST_MODULE = re.compile(r"^metacountregressor/test_[^/]+\.py$")
+REQUIRED_MEMBERS = (
+    "metacountregressor/__init__.py",
+    "metacountregressor/metacountregressor/__init__.py",
+    "metacountregressor/metacountregressor/cmf_package.py",
+)
+# The trimmed wheel has ~160 members; the generated GUI tree alone adds ~1,800.
+MAX_MEMBERS = 500
+
+
+@pytest.fixture(scope="module")
+def wheel_path(tmp_path_factory):
+    """Build the wheel once, from the working tree, without dependencies."""
+    out = tmp_path_factory.mktemp("wheel-out")
+    cwd = tmp_path_factory.mktemp("wheel-cwd")
+    build_dir = REPO / "build"
+    egg_info = REPO / "metacountregressor.egg-info"
+    had_build = build_dir.exists()
+    had_egg = egg_info.exists()
+    # A stale build/lib can leak removed modules into the wheel.
+    shutil.rmtree(build_dir, ignore_errors=True)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "wheel", str(REPO), "--no-deps", "-w", str(out)],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    finally:
+        if not had_build:
+            shutil.rmtree(build_dir, ignore_errors=True)
+        if not had_egg:
+            shutil.rmtree(egg_info, ignore_errors=True)
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-30:])
+        pytest.fail(f"`pip wheel` failed (exit {proc.returncode}):\n{tail}")
+    wheels = sorted(out.glob("*.whl"))
+    assert len(wheels) == 1, f"expected one wheel, built {wheels}"
+    return wheels[0]
+
+
+def _members(wheel_path: Path) -> list[str]:
+    with zipfile.ZipFile(wheel_path) as archive:
+        return archive.namelist()
+
+
+def test_wheel_excludes_generated_and_test_trees(wheel_path: Path) -> None:
+    members = _members(wheel_path)
+    violations = [
+        name
+        for name in members
+        if name.startswith(FORBIDDEN_PREFIXES) or ROOT_TEST_MODULE.match(name)
+    ]
+    assert not violations, (
+        "the wheel still ships generated, test or legacy content:\n"
+        + "\n".join(violations[:20])
+    )
+    assert len(members) < MAX_MEMBERS, (
+        f"the wheel has {len(members)} members (cap {MAX_MEMBERS}); "
+        "an excluded tree is being packaged again"
+    )
+
+
+def test_wheel_keeps_runtime_and_compatibility_resources(wheel_path: Path) -> None:
+    members = _members(wheel_path)
+    missing = [name for name in REQUIRED_MEMBERS if name not in members]
+    assert not missing, f"the wheel is missing runtime modules: {missing}"
+    assert any(
+        name.startswith("metacountregressor/data/") and name.endswith(".csv")
+        for name in members
+    ), "the wheel lost its packaged CSV data"
+    assert any(
+        name.startswith("metacountregressor/metacountregressor/templates/")
+        and name.endswith(".ipynb")
+        for name in members
+    ), "the wheel lost its nested templates"

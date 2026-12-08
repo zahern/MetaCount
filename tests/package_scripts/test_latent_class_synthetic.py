@@ -268,7 +268,7 @@ def run_test(verbose: bool = True):
               f"(mean y={df[df['true_class']==c]['y'].mean():.2f})")
 
     # ── fit ────────────────────────────────────────────────────────────
-    from experiment_package import ExperimentBuilder
+    from metacountregressor.experiment_package import ExperimentBuilder
 
     builder = ExperimentBuilder(df=df, id_col="id", y_col="y")
 
@@ -287,7 +287,7 @@ def run_test(verbose: bool = True):
     )
 
     # ── recovery table ─────────────────────────────────────────────────
-    from main_hpc_lc_patch import build_param_index
+    from metacountregressor.main_hpc_lc_patch import build_param_index
     from dataclasses import replace
 
     spec      = fit["spec"]

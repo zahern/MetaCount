@@ -14,9 +14,9 @@ import numpy as np
 import pandas as pd
 import jax.numpy as jnp
 
-from experiment_package import ExperimentBuilder
-from cmf_package import CMFExperimentBuilder
-from main_hpc_lc_patch import mixed_model_loglik
+from metacountregressor.experiment_package import ExperimentBuilder
+from metacountregressor.cmf_package import CMFExperimentBuilder
+from metacountregressor.main_hpc_lc_patch import mixed_model_loglik
 
 
 def _loglik_from_fit(fit_result: dict) -> float:

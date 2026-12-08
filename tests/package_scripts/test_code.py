@@ -1,5 +1,5 @@
-from solution import ObjectiveFunction
-from metaheuristics import (harmony_search,differential_evolution,simulated_annealing)         
+from metacountregressor.solution import ObjectiveFunction
+from metacountregressor.metaheuristics import (harmony_search,differential_evolution,simulated_annealing)         
 #from . import helperprocess
 import pandas as pd
 

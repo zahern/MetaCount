@@ -178,8 +178,14 @@ include = [
 # modules and bloats the distribution).  The nested
 # `metacountregressor/metacountregressor/` tree is NOT excluded: those files
 # are deliberate compatibility shims plus required data/templates.
+# Generated GUI output, package-local tests, legacy implementations and the
+# research scripts are not runtime dependencies; they stay out of the wheel.
 exclude = [
     "metacountregressor.build*",
+    "metacountregressor.application_gui*",
+    "metacountregressor.tests*",
+    "metacountregressor.legacy_old_do_not_use*",
+    "metacountregressor.Re_ CMF*",
 ]
 
 # `include-package-data = true` copies any file living under a package

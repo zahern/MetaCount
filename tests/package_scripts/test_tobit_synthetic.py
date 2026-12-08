@@ -96,7 +96,7 @@ def generate_tobit_panel(N: int = 700, T: int = 3, seed: int = 0) -> pd.DataFram
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _show_recovery(fit, label: str, C: int):
-    from main_hpc_lc_patch import build_base_index
+    from metacountregressor.main_hpc_lc_patch import build_base_index
     from dataclasses import replace
 
     spec      = fit["spec"]
@@ -189,7 +189,7 @@ def run_test():
           f"zeros={100*(df['y']==0).mean():.1f}%  "
           f"max={df['y'].max():.2f}")
 
-    from experiment_package import ExperimentBuilder
+    from metacountregressor.experiment_package import ExperimentBuilder
     builder = ExperimentBuilder(df=df, id_col="id", y_col="y")
 
     results = {}
