@@ -1,15 +1,19 @@
 import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-sys.path.insert(0, r"C:\Users\ahernz\source\MetaCount")
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+HERE = Path(__file__).resolve().parent
 
 from metacountregressor.GA_CMF_AADT_JAX import _fixed_ll_exp, _mixed_ll_exp, _param_labels_exp
 from scipy.optimize import minimize
 
-DATA = r"C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF\Ex-16-3.csv"
+DATA = HERE / "Ex-16-3.csv"
 baseline_vars = ["WIDTH_PER_LANE","CURVES","TANGENT","INTECHAG","MXGRDIFF","SHOULDER_WIDTH"]
 local_vars = ["SLOPE_FLAT"]
 model = "nb"
@@ -150,20 +154,20 @@ print("="*76)
 print("\n[1] FIXED-EFFECTS exp form:")
 names, pz, ll, H, ev = run_fit([False]*len(baseline_vars), [False]*len(local_vars))
 rows = report(names, pz, ll, H, ev, [False]*len(baseline_vars), [False]*len(local_vars))
-out = r"C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF\washington_nb_exp_fixed_fit.csv"
+out = HERE / "washington_nb_exp_fixed_fit.csv"
 pd.DataFrame(rows, columns=["Parameter","Estimate","Std.Err","z","p-value"]).to_csv(out, index=False)
 print("saved:", out)
 
 print("\n[2] HIERARCHICAL exp form (random effect on B exponent SLOPE_FLAT):")
 names, pz, ll, H, ev = run_fit([False]*len(baseline_vars), [True]*len(local_vars))
 rows = report(names, pz, ll, H, ev, [False]*len(baseline_vars), [True]*len(local_vars))
-out = r"C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF\washington_nb_exp_randB_fit.csv"
+out = HERE / "washington_nb_exp_randB_fit.csv"
 pd.DataFrame(rows, columns=["Parameter","Estimate","Std.Err","z","p-value"]).to_csv(out, index=False)
 print("saved:", out)
 
 print("\n[3] HIERARCHICAL exp form (random on all A + B):")
 names, pz, ll, H, ev = run_fit([True]*len(baseline_vars), [True]*len(local_vars))
 rows = report(names, pz, ll, H, ev, [True]*len(baseline_vars), [True]*len(local_vars))
-out = r"C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF\washington_nb_exp_randAB_fit.csv"
+out = HERE / "washington_nb_exp_randAB_fit.csv"
 pd.DataFrame(rows, columns=["Parameter","Estimate","Std.Err","z","p-value"]).to_csv(out, index=False)
 print("saved:", out)

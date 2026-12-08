@@ -63,7 +63,7 @@ Where:
 ## Generated Files
 
 ```
-C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF\
+research/Re_ CMF/
 
 New Python Files:
   [OK] cmf_parameter_validation.py (11 KB)     - Main analysis script
@@ -219,7 +219,7 @@ The visualization shows two panels:
 
 ### Run the Analysis
 ```bash
-cd "C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF"
+cd research/Re_ CMF
 python cmf_parameter_validation.py
 ```
 

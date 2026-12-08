@@ -1,14 +1,18 @@
 import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import jax
 import jax.numpy as jnp
-sys.path.insert(0, r"C:\Users\ahernz\source\MetaCount")
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+HERE = Path(__file__).resolve().parent
 
 from metacountregressor.GA_CMF_AADT_JAX import _fixed_ll, _param_labels
 from scipy.optimize import minimize
 
-DATA = r"C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF\Ex-16-3.csv"
+DATA = HERE / "Ex-16-3.csv"
 baseline_vars = ["WIDTH_PER_LANE", "CURVES", "TANGENT", "INTECHAG", "MXGRDIFF", "SHOULDER_WIDTH"]
 local_vars = ["SLOPE_FLAT"]
 rand_baseline = tuple([False] * len(baseline_vars))
@@ -115,6 +119,6 @@ for n_, v, s in zip(names, raw_vec, se_raw):
 print(f"\nNB theta = exp(log_theta) = {np.exp(lt):.3f}")
 print(f"AIC = {2*len(names) - 2*ll:.2f}   BIC = {len(names)*np.log(N) - 2*ll:.2f}")
 
-out = r"C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF\washington_nb_prespecified_fit.csv"
+out = HERE / "washington_nb_prespecified_fit.csv"
 pd.DataFrame(rows, columns=["Parameter","Estimate","Std.Err","z","p-value"]).to_csv(out, index=False)
 print("saved:", out)
