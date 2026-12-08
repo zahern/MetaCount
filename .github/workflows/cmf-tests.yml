@@ -64,6 +64,8 @@ jobs:
             tests/test_sigma_flat_rule.py \
             tests/test_structure_diagnostics.py \
             tests/test_random_parameter_cmf.py \
+            tests/test_cmf_hierarchy.py \
+            tests/test_cmf_group_joint.py \
             tests/test_conditional_cmf.py \
             tests/test_cmf_combine.py \
             tests/test_cmf_family_sensitivity.py \

@@ -37,7 +37,7 @@ def _case():
     params[index["fixed"][0]] = 0.4
     params[index["group_mean"][0]] = -0.3
     params[index["group_sd"][0]] = np.log(0.6)
-    params[index["alpha"]] = np.log(0.5)
+    params[index["dispersion"]] = np.log(0.5)
     return frame, data, spec, jnp.asarray(params), index
 
 
@@ -45,7 +45,7 @@ def _reference(frame, params, index):
     intercept = params[index["fixed"][0]]
     level = params[index["group_mean"][0]]
     sd = np.exp(params[index["group_sd"][0]])
-    alpha = np.exp(params[index["alpha"]])
+    alpha = np.exp(params[index["dispersion"]])
     total = 0.0
     for _, group in frame.groupby("group"):
         def integrand(z):
