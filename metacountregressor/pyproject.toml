@@ -37,9 +37,9 @@ dev = ["pytest>=8.0"]
 # CLR near-unit-root / AR(1) MLEs).  The JAX estimators do not need it.
 numba = ["numba>=0.58"]
 
-# Single source of truth for the version: _version.py (__version__).
-# Bump the number there only; the build metadata and runtime
-# metacountregressor.__version__ both read from it, so they can no longer desync.
+# This standalone config takes its version from _version.py (__version__).
+# The root pyproject builds from ../version.txt, so the release workflow
+# keeps both files in sync.
 [tool.setuptools.dynamic]
 version = { attr = "_version.__version__" }
 
