@@ -372,6 +372,106 @@ def test_term_map_translates_the_cmf_name_to_the_engine_column():
 
 
 # --------------------------------------------------------------------------
+# Grouped random terms: the conditional unit is the group
+# --------------------------------------------------------------------------
+
+def _grouped_model_spec(helper=None):
+    return {
+        "fixed_terms": ["X1"],
+        "rdm_terms": [],
+        "rdm_cor_terms": [],
+        "grouped_terms": ["X2:normal"],
+        "group_id_col": "G",
+        "hetro_in_means": [helper] if helper else [],
+        "hetro_in_variances": [],
+        "zi_terms": [],
+        "dispersion": 1,
+        "latent_classes": 1,
+    }
+
+
+def test_grouped_random_term_reports_population_cmf_and_between_group_sd():
+    """A grouped effect has no site CMF; the conditional unit is the group."""
+    from metacountregressor import main_hpc as hpc
+    from metacountregressor.cmf_hierarchy import group_conditional_cmf
+
+    df = _toy_df().assign(G=lambda d: d["ID"] % 3)
+    data, spec = hpc.build_model_from_manual_spec(
+        df, _grouped_model_spec(), id_col="ID", y_col="Y", R=8)
+    idx = hpc.build_base_index(spec, model="nb")
+    p = np.zeros(idx["total_params"])
+    p[idx["group_mean"][0]] = 0.35
+    p[idx["group_sd"][0]] = np.log(0.2)
+
+    cond = conditional_cmf_from_fit(p, spec, idx, "X2", "upper", changes=2.0)
+    assert cond.coef == pytest.approx(0.35)
+    assert cond.sigma == pytest.approx(0.2)       # tau, not a site SD
+    # the CMF at the group population mean, and the between-group band
+    assert cond.cmf(None) == pytest.approx(np.exp(0.7))
+    np.testing.assert_allclose(cond.spread(None),
+                               np.exp(2.0 * (0.35 + np.array([-0.2, 0.2]))))
+
+    # The conditional CMF of one group is exp of its shrunk level, not the CMF
+    # at the population mean: it uses the fit's tau and population mean.
+    levels = pd.DataFrame({"group": ["precise", "thin"], "n": [80, 2],
+                           "level": [0.55, 0.95], "se": [0.10, 0.80]})
+    cmfs = group_conditional_cmf(levels, tau=cond.sigma,
+                                 population_level=cond.coef)
+    weight = cond.sigma ** 2 / (cond.sigma ** 2 + levels["se"] ** 2)
+    expected = np.exp(weight * levels["level"] + (1.0 - weight) * cond.coef)
+    np.testing.assert_allclose(cmfs.to_numpy(), expected)
+    assert group_conditional_cmf(levels, tau=cond.sigma,
+                                 population_level=cond.coef,
+                                 group="thin") == pytest.approx(cmfs["thin"])
+    assert (cmfs.to_numpy() < np.exp(levels["level"].to_numpy())).all()
+    assert (cmfs.to_numpy() > np.exp(cond.coef)).all()
+    # tau -> 0 nests at the CMF at the population mean coefficient
+    np.testing.assert_allclose(
+        group_conditional_cmf(levels, tau=0.0, population_level=cond.coef),
+        np.exp(cond.coef))
+
+
+@pytest.mark.parametrize("helper_key,helper_col", [
+    ("hetro_in_means", "Z1"),
+    ("hetro_in_variances", "W1"),
+])
+def test_grouped_term_with_helper_loadings_is_refused(helper_key, helper_col):
+    """The helper shifts do not round trip through params for a group.
+
+    main_hpc_lc_patch.build_jax_data has no Xh_group, so the engine ignores a
+    grouped mean shift, and the grouped log-SD is shifted by per-group data
+    (Xh_var_group), not by fitted parameters.  A CMF built from params alone
+    would then disagree with the fit, so the mapping is refused.
+    """
+    from metacountregressor import main_hpc as hpc
+
+    df = _toy_df().assign(G=lambda d: d["ID"] % 3)
+    spec_dict = _grouped_model_spec()
+    spec_dict[helper_key] = [helper_col]
+    data, spec = hpc.build_model_from_manual_spec(
+        df, spec_dict, id_col="ID", y_col="Y", R=8)
+    idx = hpc.build_base_index(spec, model="nb")
+    with pytest.raises(ValueError, match="helper loadings"):
+        conditional_cmf_from_fit(np.zeros(idx["total_params"]), spec, idx,
+                                 "X2", "upper")
+
+
+def test_grouped_non_normal_term_is_refused():
+    from dataclasses import replace
+
+    from metacountregressor import main_hpc as hpc
+
+    df = _toy_df().assign(G=lambda d: d["ID"] % 3)
+    data, spec = hpc.build_model_from_manual_spec(
+        df, _grouped_model_spec(), id_col="ID", y_col="Y", R=8)
+    idx = hpc.build_base_index(spec, model="nb")
+    spec_lognormal = replace(spec, grouped_dists=("lognormal",))
+    with pytest.raises(ValueError, match="mixing distribution"):
+        conditional_cmf_from_fit(np.zeros(idx["total_params"]),
+                                 spec_lognormal, idx, "X2", "upper")
+
+
+# --------------------------------------------------------------------------
 # The catalogue carries the function, not just a number
 # --------------------------------------------------------------------------
 

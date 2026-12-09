@@ -578,7 +578,13 @@ def partial_pooling_table(
     standard error.  ``tau`` is the between-group SD from the partial-pooling
     fit.  The weight is ``tau^2 / (tau^2 + se^2)``: an imprecise group
     estimate moves almost all the way to the population value, a precise one
-    keeps most of its own.
+    keeps most of its own.  ``cmf_shrunk`` is the conditional CMF of a group:
+    ``exp`` of the posterior mean of that group's level given its own data and
+    ``tau``.  ``cmf_population`` is the CMF at the population mean coefficient,
+    ``exp(population_level)``; the mean CMF over groups is
+    ``exp(population_level + tau**2 / 2)``.  A group-level random effect is
+    shared by every site in the group, so the group CMF, not a site CMF, is the
+    conditional answer.
     """
     needed = {group_col, "n", "level", "se"}
     missing = needed - set(group_levels.columns)
@@ -600,6 +606,36 @@ def partial_pooling_table(
     out["cmf_shrunk"] = np.exp(out["shrunk_level"].astype(float))
     out["cmf_population"] = float(np.exp(population_level))
     return out
+
+
+def group_conditional_cmf(
+    group_levels: pd.DataFrame,
+    *,
+    tau: float,
+    population_level: float,
+    group=None,
+    group_col: str = "group",
+):
+    """Conditional CMF of one group, or of every group.
+
+    A grouped random coefficient is shared by every site in its group, so its
+    conditional CMF is a property of the group.  It is ``exp`` of the
+    empirical-Bayes posterior mean of the group's level, given the group's own
+    fixed estimate, its standard error and the between-group SD ``tau``.  The
+    CMF at the population mean coefficient is ``exp(population_level)``; the
+    mean CMF over groups is ``exp(population_level + tau**2 / 2)``.
+
+    With ``group=None`` the result is a Series indexed by ``group_col``; with a
+    group value it is that group's CMF.
+    """
+    table = partial_pooling_table(
+        group_levels, tau=tau, population_level=population_level,
+        group_col=group_col,
+    )
+    cmfs = table.set_index(group_col)["cmf_shrunk"]
+    if group is None:
+        return cmfs
+    return float(cmfs.loc[group])
 
 
 def fit_group_levels(
