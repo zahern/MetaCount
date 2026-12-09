@@ -807,6 +807,73 @@ def cholesky_sd_se(params, index, cov, K, k):
     return sd, float(np.sqrt(max(g @ sub @ g, 0.0)))
 
 
+def _mixing_dist(dists, k):
+    """Mixing distribution of term ``k``, default normal."""
+    dists = list(dists or ())
+    return (dists[k] if k < len(dists) else "normal") or "normal"
+
+
+def _require_no_grouped_helpers(term, spec):
+    """Refuse a grouped term whose helper shifts are not in ``params``.
+
+    ``main_hpc_lc_patch.build_jax_data`` has no ``Xh_group``, so the engine
+    ignores a grouped mean shift, and the grouped log-SD is shifted by
+    per-group data (``Xh_var_group``), not by fitted parameters.  A CMF built
+    from ``params`` alone would then disagree with the fit.
+    """
+    if spec.hetro_names or spec.hetro_var_names:
+        raise ValueError(
+            f"{term!r} is a grouped term and the fit has helper loadings. "
+            "The grouped mean shift is not wired into the patched builder "
+            "(main_hpc_lc_patch.build_jax_data has no Xh_group), so the "
+            "engine ignores those parameters, and the grouped log-SD is "
+            "shifted by per-group data (Xh_var_group) that is not in "
+            "params, so the CMF cannot reproduce the engine's sigma.  Drop "
+            "the helper loadings from the grouped term before translating.")
+
+
+def _scale_se(sigma, cov, pos):
+    """Delta-method SE of an SD from its log-scale covariance entry."""
+    if cov is None:
+        return None
+    return float(sigma * np.sqrt(max(float(np.asarray(cov)[pos, pos]), 0.0)))
+
+
+def _require_normal_shift(term, dist, kind):
+    """Refuse a non-normal draw whose SD is not a shift on the coefficient."""
+    if dist != "normal":
+        raise ValueError(
+            f"{term!r} has a {dist!r} {kind} mixing distribution: the engine "
+            "maps that draw as exp(mean + shift * u) rather than "
+            "mean + shift * u, so its SD is not a shift the CMF basis can use. "
+            "Translate it under normal mixing, or report the CMF at the median "
+            "draw instead.")
+
+
+def _helper_loadings(params, spec, index, random_pos):
+    """Mean and log-SD helper loadings of a site random term.
+
+    Site terms read the per-random-coefficient ``hetro`` / ``hetro_var``
+    blocks (width ``K_random_total``).  Grouped terms are refused upstream
+    when either block is present, because their helper shifts do not round
+    trip through ``params``.
+    """
+    delta, delta_idx = {}, []
+    Ktot = spec.K_random_total
+    if len(spec.hetro_names) and "hetro" in index:
+        hs = index["hetro"][0]
+        for zi, nm in enumerate(spec.hetro_names):
+            j = hs + zi * Ktot + random_pos   # helper-major, as build_eta reshapes
+            delta[str(nm)] = float(params[j])
+            delta_idx.append(j)
+    omega = {}
+    if len(spec.hetro_var_names) and "hetro_var" in index:
+        vs = index["hetro_var"][0]
+        for zi, nm in enumerate(spec.hetro_var_names):
+            omega[str(nm)] = float(params[vs + zi * Ktot + random_pos])
+    return delta, delta_idx, omega
+
+
 def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
                              dist="normal", z=1.96, cov=None, term_map=None,
                              label=None):
@@ -832,6 +899,23 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     non-normal correlated draw as ``exp(mean + L u)`` rather than ``mean + L u``,
     so its SD cannot be read as a shift on the coefficient.
 
+    A **grouped** random term is shared by every site in a group, so it has no
+    site-level conditional CMF.  ``coef`` is the group population-mean
+    coefficient (``group_mean``) and ``sigma`` is the between-group SD ``tau``
+    (``group_sd``); the spread is the range across groups, not across sites.
+    The conditional CMF of one group is ``exp`` of the posterior mean of its
+    level, which ``cmf_hierarchy.group_conditional_cmf`` returns (the
+    empirical-Bayes shrunk level from ``partial_pooling_table``).  The mean CMF
+    over groups is ``exp(coef + sigma**2 / 2)``, not the CMF at the mean.
+
+    A grouped term that carries helper loadings is refused.  The grouped mean
+    shift is not wired into the patched builder
+    (``main_hpc_lc_patch.build_jax_data`` has no ``Xh_group``), so the engine
+    ignores those parameters, and the grouped log-SD is shifted by per-group
+    data (``Xh_var_group``) that is not in ``params``, so ``sigma(w)`` cannot
+    be read from the fit.  Grouped terms are also normal-mixing only, for the
+    same reason as the correlated ones.
+
     Helpers enter ``build_eta`` averaged over the panel (``jnp.mean(..., axis=1)``),
     so ``w`` is the panel mean of the helper.  With one row per site — as in the
     CMF deliverable — that is just the site's value.
@@ -840,23 +924,18 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     engine = (term_map or {}).get(term, term)
     ind_names = list(spec.random_ind_names)
     cor_names = list(spec.random_cor_names)
-    if engine not in ind_names + cor_names:
+    group_names = list(getattr(spec, "grouped_names", ()) or ())
+    if engine not in ind_names + cor_names + group_names:
         raise ValueError(
             f"{term!r} (engine column {engine!r}) is not a random term of this fit "
-            f"(random: {ind_names + cor_names}). A fixed coefficient has no "
-            "heterogeneity to condition on.")
-    Ktot = spec.K_random_total
+            f"(random: {ind_names + cor_names + group_names}). A fixed coefficient "
+            "has no heterogeneity to condition on.")
     sd_floor, dist, se_sigma = 0.0, "normal", None
+    grouped = engine in group_names
     if engine in cor_names:
         k = cor_names.index(engine)
-        dists = list(getattr(spec, "random_cor_dists", ()) or ())
-        dist = (dists[k] if k < len(dists) else "normal") or "normal"
-        if dist != "normal":
-            raise ValueError(
-                f"{term!r} has a {dist!r} correlated mixing distribution: the engine "
-                "maps that draw as exp(mean + L u) rather than mean + L u, so its "
-                "marginal SD is not a shift the CMF basis can use. Translate it "
-                "under normal mixing, or report the CMF at the median draw instead.")
+        dist = _mixing_dist(getattr(spec, "random_cor_dists", ()), k)
+        _require_normal_shift(term, dist, "correlated")
         K_cor = len(cor_names)
         cs, ce = index["chol"]
         L = np.zeros((K_cor, K_cor))
@@ -870,28 +949,29 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
         rng_pos = k                             # engine order: correlated first
         if cov is not None:
             se_sigma = cholesky_sd_se(params, index, cov, K_cor, k)[1]
-    else:
+    elif engine in ind_names:
         r_ind = ind_names.index(engine)
         rng_pos = len(cor_names) + r_ind
         coef_idx = index["ind_mean"][0] + r_ind
         ls_idx = index["ind_sd"][0] + r_ind
         logsig = float(params[ls_idx])
         sigma = float(np.exp(logsig))
-        if cov is not None:
-            se_sigma = float(sigma * np.sqrt(
-                max(float(np.asarray(cov)[ls_idx, ls_idx]), 0.0)))
-    delta, delta_idx = {}, []
-    if len(spec.hetro_names) and "hetro" in index:
-        hs = index["hetro"][0]
-        for zi, nm in enumerate(spec.hetro_names):
-            j = hs + zi * Ktot + rng_pos      # helper-major, as build_eta reshapes
-            delta[str(nm)] = float(params[j])
-            delta_idx.append(j)
-    omega = {}
-    if len(spec.hetro_var_names) and "hetro_var" in index:
-        vs = index["hetro_var"][0]
-        for zi, nm in enumerate(spec.hetro_var_names):
-            omega[str(nm)] = float(params[vs + zi * Ktot + rng_pos])
+        se_sigma = _scale_se(sigma, cov, ls_idx)
+    else:
+        k = group_names.index(engine)
+        _require_no_grouped_helpers(term, spec)
+        dist = _mixing_dist(getattr(spec, "grouped_dists", ()), k)
+        _require_normal_shift(term, dist, "grouped")
+        coef_idx = index["group_mean"][0] + k
+        ls_idx = index["group_sd"][0] + k
+        logsig = float(params[ls_idx])
+        sigma = float(np.exp(logsig))
+        se_sigma = _scale_se(sigma, cov, ls_idx)
+    if grouped:
+        delta, delta_idx, omega = {}, [], {}
+    else:
+        delta, delta_idx, omega = _helper_loadings(
+            params, spec, index, rng_pos)
     return HelperConditionalCMF(
         term=term, tier=tier, coef=float(params[coef_idx]), delta=delta,
         sigma=sigma, logsig=logsig, omega=omega, changes=changes, dist=dist,
