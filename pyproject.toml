@@ -118,6 +118,7 @@ full = [
 ]
 dev = [
     "pytest>=7.0,<9.0",
+    "build>=1.2",
     "pytest-cov>=4.0,<5.0",
     "black>=23.0,<25.0",
     "ruff>=0.4,<1.0",
@@ -178,8 +179,15 @@ include = [
 # modules and bloats the distribution).  The nested
 # `metacountregressor/metacountregressor/` tree is NOT excluded: those files
 # are deliberate compatibility shims plus required data/templates.
+# Generated GUI output, legacy implementations and the research scripts are
+# not runtime dependencies; they stay out of the wheel.  Tests live at the
+# repository root (`tests/`), outside the package; the `metacountregressor.tests*`
+# entry is kept as defence in depth if a package-local test tree returns.
 exclude = [
     "metacountregressor.build*",
+    "metacountregressor.application_gui*",
+    "metacountregressor.tests*",
+    "metacountregressor.legacy_old_do_not_use*",
 ]
 
 # `include-package-data = true` copies any file living under a package

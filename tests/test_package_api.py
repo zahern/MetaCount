@@ -23,5 +23,5 @@ def test_public_package_imports():
     assert cmf_submodule.CMFExperimentBuilder is package.CMFExperimentBuilder
     assert family_submodule.LinearSearchProblem is package.LinearSearchProblem
     # Version must match the single source of truth in version.txt
-    version_file = Path(__file__).resolve().parents[2] / "version.txt"
+    version_file = Path(__file__).resolve().parents[1] / "version.txt"
     assert package.__version__ == version_file.read_text().strip()

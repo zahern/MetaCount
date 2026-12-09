@@ -9,8 +9,8 @@ a range of draw counts (R), and compares:
     - Wall time per fit
     - Convergence stability (LL variance across seeds)
 
-Run from the metacountregressor/ directory:
-    python test_halton_vs_sobol.py [--N 400] [--T 4] [--R_min 50] [--R_max 500] [--n_seeds 5]
+Run from the repository root:
+    python tests/package_scripts/halton_vs_sobol.py [--N 400] [--T 4] [--R_min 50] [--R_max 500] [--n_seeds 5]
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from functools import partial
 from jaxopt import LBFGS
 from scipy import stats as scipy_stats
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
 
 from metacountregressor import main_hpc_lc_patch  # noqa
 from metacountregressor.main_hpc import (

@@ -13,8 +13,8 @@ Class 2  ("high crash-rate" sites):
     intercept =  2.0, x1 = -0.3, x2 = +0.7, x3 = +0.1,  sigma = 1.5
 Membership: log-odds(C2/C1) = 0.0 + 1.2*z1 - 0.9*z2
 
-Run from the metacountregressor/ directory:
-    python test_tobit_synthetic.py
+Run from the repository root:
+    python tests/package_scripts/tobit_synthetic.py
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ import sys, os, warnings
 import numpy as np
 import pandas as pd
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
 warnings.filterwarnings("ignore")
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -96,7 +96,7 @@ def generate_tobit_panel(N: int = 700, T: int = 3, seed: int = 0) -> pd.DataFram
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _show_recovery(fit, label: str, C: int):
-    from main_hpc_lc_patch import build_base_index
+    from metacountregressor.main_hpc_lc_patch import build_base_index
     from dataclasses import replace
 
     spec      = fit["spec"]
@@ -189,7 +189,7 @@ def run_test():
           f"zeros={100*(df['y']==0).mean():.1f}%  "
           f"max={df['y'].max():.2f}")
 
-    from experiment_package import ExperimentBuilder
+    from metacountregressor.experiment_package import ExperimentBuilder
     builder = ExperimentBuilder(df=df, id_col="id", y_col="y")
 
     results = {}

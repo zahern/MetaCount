@@ -2,8 +2,8 @@
 Fit a latent-class count model using DE warm-start and print full results.
 
 Usage:
-    python test_latent_class_de_warmup_fit.py
-    python test_latent_class_de_warmup_fit.py --R 120 --de-maxiter 20 --de-popsize 10
+    python tests/package_scripts/latent_class_de_warmup_fit.py
+    python tests/package_scripts/latent_class_de_warmup_fit.py --R 120 --de-maxiter 20 --de-popsize 10
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import pandas as pd
 from scipy.stats import chi2_contingency
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

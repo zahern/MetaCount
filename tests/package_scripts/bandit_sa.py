@@ -1,5 +1,5 @@
 """
-test_bandit_sa.py
+bandit_sa.py
 =================
 Benchmarks BanditGuidedSA against vanilla Simulated Annealing on a
 synthetic panel count dataset with a KNOWN data-generating process.
@@ -17,9 +17,9 @@ Both algorithms search over:
 
 Usage
 -----
-    .venv/Scripts/python metacountregressor/test_bandit_sa.py
-    .venv/Scripts/python metacountregressor/test_bandit_sa.py --iters 300 --R 50
-    .venv/Scripts/python metacountregressor/test_bandit_sa.py --no-sa    # skip SA
+    .venv/Scripts/python tests/package_scripts/bandit_sa.py
+    .venv/Scripts/python tests/package_scripts/bandit_sa.py --iters 300 --R 50
+    .venv/Scripts/python tests/package_scripts/bandit_sa.py --no-sa    # skip SA
 """
 
 from __future__ import annotations
@@ -38,9 +38,9 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*Empty bitcode.*")
 
-# ── path so script runs from repo root or metacountregressor/ directly ──────
+# ── path so the script can import the package from a checkout ───────────────
 _here = os.path.dirname(os.path.abspath(__file__))
-_root = os.path.dirname(_here)
+_root = os.path.dirname(os.path.dirname(_here))
 for _p in [_here, _root]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -201,7 +201,7 @@ def print_full_model(
 
     try:
         from adaptive_search import _fast_tstats
-        from main_hpc_lc_patch import mixed_model_loglik
+        from metacountregressor.main_hpc_lc_patch import mixed_model_loglik
     except ImportError:
         from metacountregressor.adaptive_search import _fast_tstats
         from metacountregressor.main_hpc_lc_patch import mixed_model_loglik
@@ -635,8 +635,8 @@ def main():
 
     # ── Import ──────────────────────────────────────────────────────
     print("  Importing MetaCount...", end=" ", flush=True)
-    import main_hpc_lc_patch as _   # patches main_hpc in-place
-    from experiment_package import ExperimentBuilder
+    from metacountregressor import main_hpc_lc_patch as _   # patches main_hpc in-place
+    from metacountregressor.experiment_package import ExperimentBuilder
     print("OK\n")
 
     builder = ExperimentBuilder(df, id_col="ID", y_col="CRASHES")

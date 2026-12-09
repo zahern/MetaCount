@@ -47,7 +47,7 @@ Currently, the Python script generates the Washington plot. The Queensland and M
 ### Run the Script
 
 ```bash
-cd "C:\Users\ahernz\source\MetaCount\metacountregressor\Re_ CMF"
+cd research/Re_ CMF
 python recreate_plots.py
 ```
 
@@ -193,7 +193,7 @@ Install with:
 ```bash
 pip install metacountregressor
 # or from source
-cd C:\Users\ahernz\source\MetaCount
+cd /path/to/MetaCount
 pip install -e .
 ```
 
