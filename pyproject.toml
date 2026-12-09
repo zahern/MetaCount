@@ -181,11 +181,12 @@ include = [
 # are deliberate compatibility shims plus required data/templates.
 # Generated GUI output, legacy implementations and the research scripts are
 # not runtime dependencies; they stay out of the wheel.  Tests live at the
-# repository root (`tests/`), outside the package, so setuptools never sees
-# them.
+# repository root (`tests/`), outside the package; the `metacountregressor.tests*`
+# entry is kept as defence in depth if a package-local test tree returns.
 exclude = [
     "metacountregressor.build*",
     "metacountregressor.application_gui*",
+    "metacountregressor.tests*",
     "metacountregressor.legacy_old_do_not_use*",
 ]
 

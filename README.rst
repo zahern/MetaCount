@@ -35,7 +35,7 @@ Steps
 1. Clone Project
 2. Navigate to "metacountregressor/application_gui/dist/meta_app"
 3. Run meta_app.exe
-4. Navigate to metacountregressor/app_main.py
+4. Navigate to metacountregressor/legacy_old_do_not_use/app_main.py
 5. Run app_main.py
 
 Setup For Python Package Approach

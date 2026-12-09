@@ -215,17 +215,21 @@ class ModelSpec:
     Kr_cor:              int
     Kg:                  int
     Kh:                  int
-    Kv:                  int
-    Kzi:                 int
-    model:               str
-    zero_inflated:       bool
-    fixed_names:         tuple
-    zi_names:            tuple
-    random_ind_names:    tuple
-    random_cor_names:    tuple
-    grouped_names:       tuple
-    hetro_names:         tuple
-    hetro_var_names:     tuple
+    # Defaults mirror main_hpc.ModelSpec exactly.  This class replaces the
+    # base class, so any caller that omits the optional core fields must keep
+    # working regardless of import/collection order (for example
+    # `ModelSpec(Kf=1, Kr_ind=0, Kr_cor=0, Kg=0, Kh=0, model="nb")`).
+    Kv:                  int = 0
+    Kzi:                 int = 0
+    model:               str = "poisson"
+    zero_inflated:       bool = False
+    fixed_names:         tuple = ()
+    zi_names:            tuple = ()
+    random_ind_names:    tuple = ()
+    random_cor_names:    tuple = ()
+    grouped_names:       tuple = ()
+    hetro_names:         tuple = ()
+    hetro_var_names:     tuple = ()
     Kgse:                int   = 0
     gse_names:           tuple = ()
     random_ind_dists:    tuple = ()
@@ -259,6 +263,7 @@ class ModelSpec:
     # (see _variance_penalty).  Set variance_reg = 0.0 to disable.
     variance_reg:   float = 10.0
     variance_floor: float = 1e-3
+    variance_cap:   float = 50.0
 
     @property
     def K_random_total(self):
