@@ -235,7 +235,15 @@ class ModelSpec:
     random_ind_dists:    tuple = ()
     random_cor_dists:    tuple = ()
     grouped_dists:       tuple = ()
-    latent_classes:      int   = 1
+    # ——— VARIANCE REGULARISATION ————
+    # Log-barrier keeping random-SD / dispersion scale params away from zero
+    # (see _variance_penalty).  Set variance_reg = 0.0 to disable.
+    variance_reg:   float = 10.0
+    variance_floor: float = 1e-3
+    variance_cap:   float = 50.0
+    # Keep the base class's fields first and in order so a positional
+    # construction that is valid for main_hpc.ModelSpec is also valid here.
+    latent_classes: int = 1
     # ——— MEMBERSHIP ————
     membership_names:    tuple = ()   # pooled set of all membership variables (union over classes)
     K_membership:        int   = 0    # len(membership_names) — total unique membership vars
@@ -258,12 +266,6 @@ class ModelSpec:
     # whole premise is that (k, d) are data-adaptive rather than preset.
     parte_shrinkage_in_loop: bool = True
     parte_variant:        str  = "k3d3"  # "k1d1" | "k2d2" | "k3d3"
-    # ——— VARIANCE REGULARISATION ————
-    # Log-barrier keeping random-SD / dispersion scale params away from zero
-    # (see _variance_penalty).  Set variance_reg = 0.0 to disable.
-    variance_reg:   float = 10.0
-    variance_floor: float = 1e-3
-    variance_cap:   float = 50.0
 
     @property
     def K_random_total(self):
