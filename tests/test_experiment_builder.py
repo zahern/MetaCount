@@ -3,9 +3,9 @@ import pandas as pd
 import pytest
 from pathlib import Path
 
-from cmf_package import CMFExperimentBuilder
-from experiment_package import ExperimentBuilder
-from family_search import (
+from metacountregressor.cmf_package import CMFExperimentBuilder
+from metacountregressor.experiment_package import ExperimentBuilder
+from metacountregressor.family_search import (
     CMFFamilySearchProblem,
     CMFMetaheuristicObjective,
     DurationSearchProblem,
@@ -14,13 +14,13 @@ from family_search import (
 )
 import json
 
-from output_config import (
+from metacountregressor.output_config import (
     SearchOutputConfig,
     checkpoint_path,
     save_search_checkpoint,
     save_search_result,
 )
-from sample_data import (
+from metacountregressor.sample_data import (
     load_example16_3_raw_data,
     load_example_crash_data,
     load_example_platform_gap_duration_data,
@@ -548,7 +548,7 @@ def test_master_draws_default_to_float32_and_grouped_cache_reused():
 
 
 def test_decode_distribution_accepts_float_codes():
-    from main_hpc import decode_distribution
+    from metacountregressor.main_hpc import decode_distribution
 
     assert decode_distribution(1.0, ["normal", "lognormal"]) == "lognormal"
     assert decode_distribution(np.float64(3.0), ["a", "b", "c"]) == "a"
