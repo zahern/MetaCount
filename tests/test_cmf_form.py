@@ -73,30 +73,34 @@ def test_cmf_form_rejects_unknown_value():
         CMFAGDSObjective(_data(), ["X"], R=10, cmf_form="hierarchical")
 
 
-def _layout(K, inc, tier, dst=None, model=1, rho=0):
-    dst = [0] * K if dst is None else dst
-    return list(inc) + list(tier) + list(dst) + [model, rho]
+def _layout(K, inc, upper, lower=None, model=1, rho=0):
+    lower = [0] * K if lower is None else lower
+    return list(inc) + list(upper) + list(lower) + [model, rho]
 
 
-def test_tier_three_puts_a_covariate_in_both_tiers():
+def test_a_covariate_can_sit_in_both_tiers():
     """A CMF with a level and an AADT gradient: exp(a*x + c*x*logAADT)."""
     obj = CMFAGDSObjective(_data(), ["X", "W"], R=10, offset_mode="point")
-    spec = obj.spec(_layout(2, [1, 1], [3, 1]))
+    spec = obj.spec(_layout(2, [1, 1], [1, 1], [1, 0]))
     assert spec["upper"] == ["X", "W"], spec
     assert spec["lower"] == ["X"], spec
 
 
-def test_allow_both_false_keeps_two_tiers():
+def test_allow_both_false_keeps_a_term_in_one_tier():
     obj = CMFAGDSObjective(_data(), ["X"], R=10, offset_mode="point",
                            allow_both=False)
-    assert 3 not in obj._discrete_values[1]
+    spec = obj.spec(_layout(1, [1], [1], [1]))
+    assert spec["upper"] == ["X"], spec
+    assert spec["lower"] == [], spec
 
 
-def test_constant_form_never_uses_tier_three():
+def test_constant_form_keeps_the_lower_tier_empty():
     obj = CMFAGDSObjective(_data(), ["X"], R=10, offset_mode="point",
                            cmf_form="constant")
     assert obj.allow_both is False
-    assert 3 not in obj._discrete_values[1]
+    spec = obj.spec(_layout(1, [1], [1], [1]))
+    assert spec["upper"] == ["X"], spec
+    assert spec["lower"] == [], spec
 
 
 def test_both_tier_spec_refits():

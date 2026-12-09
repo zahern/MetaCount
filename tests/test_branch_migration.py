@@ -88,4 +88,12 @@ def test_workflows_target_main():
             assert branches == ["main"]
         assert "paths" not in config
         assert "paths-ignore" not in config
-    assert "tests/test_branch_migration.py" in str(checks["jobs"]["cmf-tests"]["steps"])
+    steps = checks["jobs"]["cmf-tests"]["steps"]
+    runs = [step.get("run", "") for step in steps]
+    # The job must run the whole tests directory, not name files one by one:
+    # a hand-maintained list goes stale, and the two CMF test files added in
+    # #10 were missing from the old one and never ran.
+    assert any("python -m pytest tests" in run for run in runs), (
+        "cmf-tests must run the tests directory")
+    assert not any("tests/test_" in run for run in runs), (
+        "cmf-tests must not name test files individually")

@@ -67,6 +67,30 @@ def test_fixed_fit_recovers_a_constant_cmf():
     assert fit["bic"] > 0
 
 
+def test_fixed_fit_dispersion_matches_independent_nb2_likelihood():
+    from scipy.optimize import minimize_scalar
+
+    df = _counts(n=900, seed=17, level=0.5)
+    fit = hierarchy.fit_fixed_cmf(
+        df, y_col="total", aadt_col="aadt", candidate_col="multi",
+        controls=("context",), offset_col="offset", varying=False)
+    eta = (fit["params"]["Intercept"]
+           + fit["params"]["ln_aadt_c"] * np.log(df["aadt"] / fit["ref"])
+           + fit["level"] * df["multi"]
+           + fit["params"]["context"] * df["context"] + df["offset"])
+    mu = np.exp(eta)
+    y = df["total"].to_numpy()
+    result = minimize_scalar(
+        lambda log_alpha: -stats.nbinom.logpmf(
+            y, np.exp(-log_alpha),
+            1 / (1 + np.exp(log_alpha) * mu)).sum(),
+        bounds=(-4, 2), method="bounded")
+    assert result.success
+    assert fit["alpha"] == pytest.approx(np.exp(result.x), abs=1e-4)
+    assert fit["loglik"] == pytest.approx(-result.fun, abs=1e-5)
+    assert fit["n_params"] == len(fit["params"]) + 1
+
+
 def test_fixed_fit_recovers_the_aadt_gradient():
     df = _counts(gradient=0.25)
     fit = hierarchy.fit_fixed_cmf(

@@ -958,6 +958,14 @@ def ensure_3d(x):
     return x
 
 
+def _joint_group_loglik(ll_panel, data):
+    """Integrate the product of panel likelihoods sharing each group draw."""
+    n_groups = data["draws_g"].shape[0]
+    ll_group = jax.ops.segment_sum(
+        ll_panel, data["group_ids"], num_segments=n_groups)
+    return jsp.special.logsumexp(ll_group, axis=-1) - jnp.log(ll_panel.shape[-1])
+
+
 def transform_draws(draws, mean, scale, dist_codes):
     """
     draws: (N,K,R) standard normal or uniform
@@ -1169,7 +1177,9 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi = False):
     ll_panel = jnp.sum(ll, axis=1)
 
     # ✅ Log-sum-exp simulation averaging
-    if R > 1:
+    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
+        ll_ind = _joint_group_loglik(ll_panel, data)
+    elif R > 1:
         ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
     else:
         ll_ind = ll_panel.squeeze(-1)
@@ -1431,6 +1441,16 @@ def build_model_from_manual_spec(
     return data, spec
 
 
+def _panel_group_codes(df, id_col, group_id_col):
+    ordered = df.sort_values(id_col, kind="mergesort")
+    if ordered[group_id_col].isna().any():
+        raise ValueError("group IDs must not be missing")
+    groups = ordered.groupby(id_col, sort=False, dropna=False)[group_id_col]
+    if (groups.nunique(dropna=False) != 1).any():
+        raise ValueError("group ID must be constant within each panel")
+    return ordered, pd.Categorical(groups.first()).codes
+
+
 def balance_panel_dataframe(df, id_col, y_col, feature_cols):
 
     # O(N) single-pass build: the old per-id boolean scan
@@ -1598,8 +1618,7 @@ def build_jax_data(
     # -----------------------------
     if group_id_col is not None and len(grouped_cols) > 0:
 
-        df_sorted = df.sort_values(id_col)
-        group_codes = df_sorted[group_id_col].astype("category").cat.codes.values
+        df_sorted, group_codes = _panel_group_codes(df, id_col, group_id_col)
         unique_groups = np.unique(group_codes)
         G = len(unique_groups)
 
@@ -1644,7 +1663,8 @@ def build_jax_data(
         # group_ids, so the rows cannot drift out of alignment if
         # balance_panel_dataframe drops an id.
         _tmp = df_sorted[list(hetro_cols)].copy()
-        _tmp["__group_code__"] = group_codes
+        _tmp["__group_code__"] = pd.Categorical(
+            df_sorted[group_id_col]).codes
         _Xh_group = (_tmp.groupby("__group_code__", observed=True)
                      [list(hetro_cols)].mean()
                      .reindex(range(G)).fillna(0.0).to_numpy(dtype=float))
@@ -8776,9 +8796,6 @@ if __name__ == "__main__":
 '''
     
    
-
-
-
 
 
 

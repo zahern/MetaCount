@@ -219,7 +219,7 @@ def fit_fixed_cmf(
         "loglik": float(result.llf),
         "bic": float(result.bic),
         "n_params": int(len(params) + 1),
-        "alpha": float(params.get("alpha", np.nan)),
+        "alpha": float(result.params[len(names)]),
         "varying": bool(varying),
         "group_fixed": bool(group_fixed),
     }
