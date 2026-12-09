@@ -2434,6 +2434,10 @@ class ExperimentBuilder:
         }
 
         df_fit = self.df if df is None else df
+        # build_model_from_manual_spec reads the group column from the spec,
+        # not the builder; copy it in unless the spec sets one.
+        if self.group_id_col is not None and "group_id_col" not in manual_spec:
+            manual_spec = {**manual_spec, "group_id_col": self.group_id_col}
         data, spec = build_model_from_manual_spec(
             df=df_fit,
             manual_spec=manual_spec,

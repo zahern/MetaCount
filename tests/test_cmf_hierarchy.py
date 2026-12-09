@@ -276,3 +276,84 @@ def test_two_level_hypothesis_receives_the_cross_design():
     assert any(builder.df is not None
                and "multi__x__group_urban" in builder.df.columns
                for builder in _FakeBuilder.instances)
+
+
+def _grouped_counts(groups=12, per_group=8, seed=5, group_sd=0.5):
+    """Synthetic two-level data with a real group-level treatment spread."""
+    rng = np.random.default_rng(seed)
+    n = groups * per_group
+    group = np.repeat(np.arange(groups), per_group)
+    aadt = np.exp(rng.normal(np.log(15_000.0), 0.5, n))
+    multi = rng.integers(0, 2, n).astype(float)
+    gamma = rng.normal(0.2, group_sd, groups)
+    eta = -6.0 + 0.8 * np.log(aadt) + gamma[group] * multi
+    alpha = 0.5
+    mu = np.exp(eta)
+    y = rng.negative_binomial(1.0 / alpha, 1.0 / (1.0 + alpha * mu))
+    return pd.DataFrame({
+        "site": np.arange(n), "group": group, "total": y.astype(float),
+        "aadt": aadt, "multi": multi, "offset": 0.0,
+    })
+
+
+def test_h3_ladder_passes_every_group_and_estimates_group_sd(monkeypatch):
+    """The H3 rung must send the real group IDs to the likelihood.
+
+    Before the fix the manual fit read ``group_id_col`` only from the spec, so
+    the ladder's H3 fit saw one group and the group SD sat on the variance
+    floor.  This test captures the real fit and checks both the group IDs and
+    a non-zero estimated SD.
+    """
+    from metacountregressor.cmf_package import CMFExperimentBuilder  # noqa: PLC0415
+
+    df = _grouped_counts()
+    builder = CMFExperimentBuilder(
+        df=df, y_col="total", aadt_col="aadt",
+        baseline_vars=["multi"], local_vars=[],
+    )
+    ladder = hierarchy.hypothesis_ladder(
+        "multi", controls=(), group_col="group", site_col="site")
+    captured = {}
+    original = CMFExperimentBuilder.fit_manual_cmf_model
+
+    def capture(self, *args, **kwargs):
+        fit = original(self, *args, **kwargs)
+        captured["fit"] = fit
+        return fit
+
+    monkeypatch.setattr(CMFExperimentBuilder, "fit_manual_cmf_model", capture)
+    records = hierarchy.fit_hypotheses(
+        builder, df, ladder[3:4], y_col="total", aadt_col="aadt",
+        id_col="site", offset_col="offset", R=32, dispersion=1,
+    )
+    record = records[0]
+    assert record["status"] == "ok", record.get("error")
+    fit = captured["fit"]
+    ids = np.unique(np.asarray(fit["data"]["group_ids"]))
+    assert ids.size == df["group"].nunique()
+    sd = record["sigma"]["group_sd(multi)"]
+    min_group_sd = 0.2
+    max_group_sd = 0.8
+    assert min_group_sd < sd < max_group_sd
+
+
+def test_manual_fit_keeps_an_explicit_group_column(monkeypatch):
+    """An explicit spec value must win over the builder's group column."""
+    import metacountregressor.experiment_package as ep  # noqa: PLC0415
+
+    captured = {}
+
+    def stop_at_build(**kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("stop before the fit")
+
+    monkeypatch.setattr(ep, "build_model_from_manual_spec", stop_at_build)
+    df = _grouped_counts()
+    builder = ep.ExperimentBuilder(
+        df=df, id_col="site", y_col="total", offset_col="offset",
+        group_id_col="group")
+    with pytest.raises(RuntimeError, match="stop before the fit"):
+        builder.fit_manual_model(
+            manual_spec={"group_id_col": "other", "fixed_terms": ["multi"]},
+            model="nb", R=8)
+    assert captured["manual_spec"]["group_id_col"] == "other"
