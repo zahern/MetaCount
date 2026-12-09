@@ -650,8 +650,9 @@ models,” *Accident Analysis & Prevention* 70 (2014), 131–139,
 was identified from bibliographic metadata, but its full text and equations
 were not accessible in this environment. Thus every equation-level mapping
 to that paper remains **unverified**; no paper numerical results were
-reproduced. [PR #8](https://github.com/zahern/MetaCount/pull/8) is an
-independent, configuration-only proposal, not an implemented estimator.
+reproduced. [PR #8](https://github.com/zahern/MetaCount/pull/8) added the
+experimental `HierarchicalCMFSpec` schema; no fitter accepts it, so it is not
+an implemented estimator.
 
 The following describes the current code, not verified paper equations:
 
@@ -711,6 +712,60 @@ step is 1e-5 with 2e-6 absolute/relative gradient tolerance. See the tests
 for all assertions. These checks do not establish end-to-end H2–H4
 parameter recovery, arbitrary distribution integration, or paper
 equivalence.
+
+### Hierarchical CMF configuration (schema only, experimental)
+
+This is the planned estimator's configuration. The current H0–H4 ladder uses
+`HierarchySpec`; there is no adapter between the two. The API is experimental:
+no fitter accepts it, and it does not change the ladder or numerical
+estimation.
+
+```python
+from dataclasses import asdict
+from metacountregressor import HierarchicalCMFSpec
+
+spec = HierarchicalCMFSpec(
+    treatment_col="treatment", aadt_col="aadt",
+    exposure_basis="segment_two_way", reference_aadt=10000,
+    group_col="county", site_col="site", offset_col="log_years",
+    baseline_covariates=("lanes",), treatment_covariates=("urban",),
+    aadt_interaction=True, group_random_intercept=True,
+    group_random_treatment=True, correlated_group_effects=True,
+    group_random_aadt_slope=True,
+)
+config = asdict(spec)
+```
+
+The exposure basis must be one of `AADT_BASES`; the reference AADT must be
+finite and positive. `baseline_aadt` is `"estimated"` (a baseline coefficient
+on `log(AADT/reference_aadt)`), `"offset"` (the same term with coefficient
+fixed at one), or `"none"`. This is independent of `aadt_interaction`, which
+adds treatment times `log(AADT/reference_aadt)`. `offset_col`, if supplied,
+is a **separate, already log-scaled** offset, such as log observation years;
+do not include AADT in that offset. AADT and the other reserved columns cannot
+also be ordinary covariates. Covariates may occur in both lists: baseline terms
+affect the untreated mean, treatment terms modify the treatment contrast.
+Input column names must be distinct across reserved roles, and each covariate
+list must contain distinct nonempty names without surrounding spaces.
+
+Group effects require `group_col`, site treatment effects require `site_col`,
+correlated group effects require both group intercept and treatment effects,
+and a random group AADT treatment slope requires an AADT interaction.
+The immutable spec can be serialized with `dataclasses.asdict`.
+`LEGACY_CMF_CAPABILITIES` describes structural overlap with H0–H4, not
+automatic translation or fit equivalence. In particular H4 has a site random
+intercept and general cross-level products absent from this schema; it is not
+a group-random treatment model. H0/H1 use fixed NB2 fits and a data-derived
+reference by default, while H2–H4 use the legacy MSL engine and its
+standardisation.
+
+The planned **conditional CMF** is the treated-to-untreated mean ratio at the
+same AADT and covariates, conditional on specified group/site effects. A
+**marginal CMF** is the ratio of means after integrating over the relevant
+random-effect distribution (and, if desired, standardizing over a specified
+covariate population); it is not generally the mean of conditional CMFs or
+the CMF with random effects set to zero. Neither estimand is computed by this
+schema.
 
 ### Duration search
 
