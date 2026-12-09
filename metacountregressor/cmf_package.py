@@ -670,6 +670,7 @@ class CMFExperimentBuilder:
         R: int = 200,
         lower_level_param_bounds: tuple[float, float] = (-1.0, 1.0),
     ) -> dict[str, Any]:
+        """Fit a manual CMF spec; grouped terms use ``group_id_col``."""
         try:
             from .experiment_package import ExperimentBuilder
         except ImportError:
