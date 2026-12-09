@@ -660,7 +660,7 @@ The following describes the current code, not verified paper equations:
 | H0 | Fixed NB2: baseline log(AADT/reference), treatment level and optional log offset | Unverified |
 | H1 | H0 plus treatment × log(AADT/reference); CMF is exp(level + gradient × log(AADT/reference)) | Unverified |
 | H2 | Manual MSL with a site random treatment coefficient | Extension; paper equivalence unverified |
-| H3 | Manual MSL with a group random treatment coefficient; post-hoc shrinkage table | Extension; joint pooling defect below, paper equivalence unverified |
+| H3 | Manual MSL with a group random treatment coefficient; joint group likelihood and post-hoc shrinkage table | Extension; joint pooling fixed in #10, group column pending in #12, paper equivalence unverified |
 | H4 | Fixed treatment, group context and cross-level product, with a site random intercept; not H3 plus a group random treatment | Extension; paper equivalence unverified |
 
 `tests/test_cmf_numerical_verification.py` checks fixed NB2 recovery and
@@ -677,36 +677,33 @@ unweighted mean of conditional CMFs. The AADT-basis guard is explicit,
 not automatically enforced by `fit_fixed_cmf`; its offset is already
 log-scaled and must not also contain the fitted AADT term.
 
-Confirmed issues, deliberately left for separate fixes:
+Issues found by this verification, now fixed:
 
 * **H3 joint pooling:** with four distinct sites in two groups and the
-  supplied two-point draws, `test_group_draws_shared_but_site_likelihoods_integrated_separately`
-  shows equal group draws within each group but the manual engine integrates
-  each site's likelihood before summing sites. This differs from integrating
-  the product of site likelihoods within each group. The strict xfail
-  `test_group_likelihood_should_integrate_jointly` is the minimal expected
-  joint-likelihood reproduction; `partial_pooling_table` is a post-hoc
-  approximation, not the joint likelihood or a verified group posterior.
-  A separate fix should sum conditional log-likelihoods across all sites in
-  a group before integrating, with appropriate handling of site effects.
-  The GA `_mixed_ll` likewise integrates per observation even when group
-  draws are shared. Repeating draws alone does not establish joint pooling.
+  supplied two-point draws, `test_group_draws_shared_and_site_likelihoods_integrated_jointly`
+  shows equal group draws within each group. The manual engine now sums the
+  conditional log-likelihoods of the sites in each group before it integrates,
+  so each group has one joint likelihood. `partial_pooling_table` remains a
+  post-hoc approximation, not the joint likelihood or a verified group
+  posterior. The fix landed in #10; `test_group_likelihood_integrates_jointly`
+  compares the result with the direct joint reference.
 * **Fixed NB2 dispersion reporting:** `test_fixed_fit_reports_nb2_dispersion`
-  is a strict xfail: `fit_fixed_cmf` fits NB2 but omits the final dispersion
-  parameter when building its returned `params`, so `alpha` is `NaN`.
-  A separate fix should extract and report the fitted dispersion explicitly
-  without altering the likelihood or coefficient indexing.
+  checks that `fit_fixed_cmf` reports the fitted dispersion. It used to return
+  `NaN`; the fix landed in #10.
+Related fix outside this verification: PR #12 makes the H3 ladder pass its
+group column into the manual fit, so the fit data holds more than one group.
+Before the fix every row became group 0.
 
-Verification run, Linux x86_64/glibc 2.39, Python 3.12.3, NumPy 2.5.5,
+Verification run, Windows 11 (10.0.26100), Python 3.12.10, NumPy 2.5.5,
 SciPy 1.18.1, pandas 3.1.2, statsmodels 0.15.0, JAX/jaxlib 0.12.1,
 pytest 8.4.2 (temporary environment installed with `pip install -e '.[dev]'`):
 
 ```bash
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 /tmp/metacount-verify/bin/python -m pytest -q tests/test_cmf_numerical_verification.py tests/test_cmf_hierarchy.py tests/test_cmf_exposure.py tests/test_aghq_nb.py tests/test_random_parameter_cmf.py tests/test_conditional_cmf.py
+JAX_PLATFORMS=cpu python -m pytest -q tests/test_cmf_numerical_verification.py tests/test_cmf_hierarchy.py tests/test_cmf_exposure.py tests/test_aghq_nb.py tests/test_random_parameter_cmf.py tests/test_conditional_cmf.py
 ```
 
-Result: **71 passed, 2 expected failures, 0 unexpected failures** (two
-dependency/legacy deprecation warnings). Synthetic seed: `20261208` for the
+Result: **74 passed, 0 failed, 0 expected failures** (one deprecation
+warning and one legacy-interface warning). Synthetic seed: `20261208` for the
 new recovery tests; the integration and group examples are deterministic.
 Recovery tolerances are 0.07–0.09 absolute; likelihood tolerances are
 1e-5 for the fitted fixed likelihood and 1e-8 for quadrature; finite-difference

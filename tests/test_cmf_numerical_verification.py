@@ -61,7 +61,6 @@ def test_fixed_nb2_recovery_and_independent_likelihood(gradient):
         assert cmf_at(fit["level"], fit["gradient"], 10000 * ratio, 10000) == pytest.approx(treated)
 
 
-@pytest.mark.xfail(strict=True, reason="fixed fit omits alpha from returned parameters")
 def test_fixed_fit_reports_nb2_dispersion():
     rng = np.random.default_rng(20261208)
     n = 500
@@ -152,14 +151,14 @@ def _group_references(frame):
     return separate, joint
 
 
-def test_group_draws_shared_but_site_likelihoods_integrated_separately():
+def test_group_draws_shared_and_site_likelihoods_integrated_jointly():
     frame, data, spec, params = _group_case()
     eta = np.asarray(hpc.build_eta(params, data, spec))[:, 0, :]
     np.testing.assert_allclose(eta[0], eta[1])
     np.testing.assert_allclose(eta[2], eta[3])
     assert not np.allclose(eta[0], eta[2])
     separate, joint = _group_references(frame)
-    assert float(hpc.mixed_model_loglik(params, data, spec)) == pytest.approx(separate)
+    assert float(hpc.mixed_model_loglik(params, data, spec)) == pytest.approx(joint)
     assert abs(separate - joint) > 0.1
     table = partial_pooling_table(
         pd.DataFrame({"group": [0, 1], "n": [2, 2], "level": [-0.5, 0.4],
@@ -169,8 +168,7 @@ def test_group_draws_shared_but_site_likelihoods_integrated_separately():
                                + (1 - table["weight"]) * -0.2)
 
 
-@pytest.mark.xfail(strict=True, reason="H3 integrates by site, not jointly by group")
-def test_group_likelihood_should_integrate_jointly():
+def test_group_likelihood_integrates_jointly():
     frame, data, spec, params = _group_case()
     _, joint = _group_references(frame)
     assert float(hpc.mixed_model_loglik(params, data, spec)) == pytest.approx(joint)
