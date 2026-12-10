@@ -2006,6 +2006,40 @@ class SparseEA_AGDS(object):
     # ------------------------------------------------------------------ #
     #  dec x mask representation helpers                                 #
     # ------------------------------------------------------------------ #
+    def _repair(self, layout):
+        """Let the objective push a layout inside its hard constraints.
+
+        Objectives that carry a budget (term caps, tier floors, forbidden
+        pairs) expose ``repair_layout``; the genetic operators do not know
+        them, so without this most offspring are rejected unevaluated.
+        Objectives without the hook are unchanged.
+
+        A repair that cannot be completed is reported, not swallowed: the
+        constraint set is then either unsatisfiable for these candidates or is
+        missing a rule, and either way the run is producing nothing.  The hook
+        raises its own ``ConstraintRepairError`` naming the rules it could not
+        meet; a hook that returns something other than a layout of the same
+        length is reported here.
+
+        Restored here from 1.0.222: the 1.0.226 release dropped this hook from
+        ``SparseEA_AGDS`` while ``run_agds_search`` kept driving the search
+        through it, so offspring were evaluated unrepaired.
+        """
+        repair = getattr(self._obj_fun, "repair_layout", None)
+        if repair is None:
+            return layout
+        fixed = repair(layout)
+        if fixed is None:
+            raise RuntimeError(
+                f"{type(self._obj_fun).__name__}.repair_layout returned None "
+                f"for a layout of {len(layout)} genes; it must return a layout")
+        fixed = list(fixed)
+        if len(fixed) != len(layout):
+            raise RuntimeError(
+                f"{type(self._obj_fun).__name__}.repair_layout changed the "
+                f"layout length ({len(layout)} -> {len(fixed)})")
+        return fixed
+
     def _maskable(self, i):
         """A position is a sparsity gene (can be switched off) when 0 is one of
         its discrete choices - e.g. feature-selection positions.  Positions
@@ -2180,7 +2214,8 @@ class SparseEA_AGDS(object):
             while j == i and n > 1:
                 j = random.randrange(n)
             child_layout = self._make_offspring(structs[i], structs[j], ps_i, S_d)
-            children.append(self._evaluate(child_layout))
+            children.append(
+                self._evaluate(self._repair(child_layout)))
         return children
 
     # ------------------------------------------------------------------ #
