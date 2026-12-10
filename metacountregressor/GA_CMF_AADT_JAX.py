@@ -343,8 +343,40 @@ def get_cached_draws(n, R, n_rand, use_halton=True, seed=42,
     return _DRAW_CACHE[key][:, :, :n_rand]
 
 
+_GROUP_DRAW_CACHE = {}
+
+
+def get_group_draws(n_groups, R, n_rand, seed=42, dtype=None, max_cache=3):
+    """Draws for a pooling factor: i.i.d. across groups, one per group.
+
+    ``get_cached_draws`` fills the unit axis with a single stratified (Halton)
+    sequence.  That is right for per-row integration, where only each row's
+    marginal has to be standard normal, but wrong for a random effect: within
+    one replication the group values of a Halton block are nearly evenly spaced,
+    so their population sd is 0.10 rather than 1 and every group gets close to
+    the same draw.  A between-group variance cannot be represented that way at
+    any sigma -- the fitted likelihood rises monotonically in sigma while the
+    pooled and unpooled fits stay indistinguishable -- so a planted group sd is
+    never recovered.  Here the groups are i.i.d. standard normal, so their
+    sample sd is ~1 by construction and sigma is the between-group sd the model
+    claims.
+    """
+    if n_rand == 0:
+        return None
+    dim = max(_DRAW_MASTER_DIM, n_rand)
+    key = (int(n_groups), R, seed, dim, str(dtype))
+    if key not in _GROUP_DRAW_CACHE:
+        if len(_GROUP_DRAW_CACHE) >= max_cache:
+            _GROUP_DRAW_CACHE.pop(next(iter(_GROUP_DRAW_CACHE)))
+        rng = np.random.default_rng(seed)
+        m = rng.standard_normal((R, int(n_groups), dim))
+        _GROUP_DRAW_CACHE[key] = m.astype(dtype) if dtype is not None else m
+    return _GROUP_DRAW_CACHE[key][:, :, :n_rand]
+
+
 def clear_draw_cache():
     _DRAW_CACHE.clear()
+    _GROUP_DRAW_CACHE.clear()
 
 
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1430,15 +1462,22 @@ def evaluate_model(solution,
         draws, log_w = _ghq_draws(N, n_rand, ghq_points)
     else:
         # One draw per group when a pooling factor is declared, then the rows
-        # of each group share it; without one, a draw per row.
+        # of each group share it; without one, a draw per row.  A group draw is
+        # a random effect, so it is drawn i.i.d. across groups: a stratified
+        # Halton block would put nearly the same number in every group.
         gidx, n_groups = group_rows(data, group_col)
-        draws, log_w = get_cached_draws(
-            N if gidx is None else n_groups, R, n_rand, use_halton), None
-        draws = shape_draws(draws, _draw_dist_names(
-            dists_all, baseline_mask, local_mask,
-            rand_baseline_all, rand_local_all), rho)
-        if gidx is not None:
-            draws = draws[:, jnp.asarray(gidx), :]
+        draws = (get_cached_draws(N, R, n_rand, use_halton) if gidx is None
+                 else get_group_draws(n_groups, R, n_rand))
+        log_w = None
+        # A fixed specification has nothing to draw (either helper returns
+        # None), and a pooling group then has nothing to expand over its rows.
+        # Guarding here is what lets a grouped, fixed-effect search fit run.
+        if draws is not None:
+            draws = shape_draws(draws, _draw_dist_names(
+                dists_all, baseline_mask, local_mask,
+                rand_baseline_all, rand_local_all), rho)
+            if gidx is not None:
+                draws = draws[:, jnp.asarray(gidx), :]
 
     n_params = count_params(rand_baseline, rand_local, model)
     p0       = np.zeros(n_params)
@@ -1970,12 +2009,19 @@ def fit_final_model(data,
         # by the rows of a group, so sigma is a between-group standard
         # deviation and the group estimates are shrunk toward the mean.
         gidx, n_groups = group_rows(data, group_col)
-        draws, log_w = get_cached_draws(
-            N if gidx is None else n_groups, R, n_rand, use_halton,
-            seed=seed), None
-        draws = shape_draws(draws, dists, rho)
-        if gidx is not None:
-            draws = draws[:, jnp.asarray(gidx), :]
+        # i.i.d. across groups for a pooling factor (see get_group_draws); the
+        # stratified block is for per-row integration only.
+        draws = (get_cached_draws(N, R, n_rand, use_halton, seed=seed)
+                 if gidx is None else
+                 get_group_draws(n_groups, R, n_rand, seed=seed))
+        log_w = None
+        # A fixed specification has nothing to draw: get_cached_draws returns
+        # None, and a pooling group then has nothing to expand over its rows.
+        # Guarding here is what lets a grouped, fixed-effect fit run at all.
+        if draws is not None:
+            draws = shape_draws(draws, dists, rho)
+            if gidx is not None:
+                draws = draws[:, jnp.asarray(gidx), :]
 
     n_params = count_params(rand_baseline, rand_local, model)
     _labels  = _param_labels(selected_baseline, selected_local,
