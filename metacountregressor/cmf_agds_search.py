@@ -966,7 +966,7 @@ class CMFAGDSObjective:
             for _ in range(4 * K):
                 over_up, over_lo = n_up() - up_cap, n_lo() - lo_cap
                 if over_up <= 0 and over_lo <= 0:
-                    return True
+                    break
                 both = [i for i in sel if up[i] and lo[i]]
                 if over_up > 0:
                     spare = [i for i in both
@@ -996,7 +996,25 @@ class CMFAGDSObjective:
                         lo[movers[0]], up[movers[0]] = up[movers[0]], 0
                         continue
                 return False
-            return True
+            # 4. The total coefficient budget.  A member in both tiers spends
+            #    two coefficients, so meeting the upper floor by doubling a term
+            #    can put the layout one over the cap -- which is what a constant
+            #    CMF does when its only term is promoted.  Demote a dual member
+            #    rather than drop the covariate: the term stays and the budget
+            #    is met.
+            for _ in range(4 * K):
+                if n_up() + n_lo() <= self.max_terms:
+                    return True
+                both = [i for i in sel if up[i] and lo[i] and i not in kept]
+                keep_lo = [i for i in both if n_lo() - 1 >= self.min_lower]
+                keep_up = [i for i in both if n_up() - 1 >= self.min_upper]
+                if keep_lo:
+                    lo[keep_lo[0]] = 0
+                elif keep_up:
+                    up[keep_up[0]] = 0
+                else:
+                    return False
+            return n_up() + n_lo() <= self.max_terms
 
         def fix_pass():
             # 1. tiers the gene domains already fix.  The surviving slot keeps
