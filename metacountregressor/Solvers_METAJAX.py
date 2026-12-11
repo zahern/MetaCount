@@ -118,6 +118,51 @@ def _repair_mutex(roles, vars_list, mutex_groups, rng=None):
     return roles
 
 
+def _count_heredity_violations(roles, vars_list, requires):
+    """Return the number of active children with a missing parent term."""
+    if not requires:
+        return 0
+    index = {var: i for i, var in enumerate(vars_list)}
+    violations = 0
+    for child, parents in requires.items():
+        child_index = index.get(child)
+        if child_index is None or int(roles[child_index]) == 0:
+            continue
+        if any(
+            parent not in index or int(roles[index[parent]]) == 0
+            for parent in parents
+        ):
+            violations += 1
+    return violations
+
+
+def _repair_heredity(roles, vars_list, requires):
+    """Drop an active child when any of its parents is inactive.
+
+    Repeats until stable so a child that is itself a parent is repaired
+    transitively.  Dropping the child is the conservative direction: the
+    search can still add parents later and re-test the interaction.
+    """
+    if not requires:
+        return roles
+    index = {var: i for i, var in enumerate(vars_list)}
+    for _ in range(len(requires) + 1):
+        changed = False
+        for child, parents in requires.items():
+            child_index = index.get(child)
+            if child_index is None or int(roles[child_index]) == 0:
+                continue
+            if any(
+                parent not in index or int(roles[index[parent]]) == 0
+                for parent in parents
+            ):
+                roles[child_index] = 0
+                changed = True
+        if not changed:
+            break
+    return roles
+
+
 class AdvancedSimulatedAnnealing:
 
     def __init__(self,
@@ -266,6 +311,12 @@ class AdvancedSimulatedAnnealing:
                 if _count_mutex_violations(roles, self.evaluator.vars, mutex) > 0:
                     return False
 
+            requires = getattr(self.evaluator, "strong_heredity", None)
+            if requires and _count_heredity_violations(
+                roles, self.evaluator.vars, requires
+            ) > 0:
+                return False
+
             return True
 
 
@@ -306,6 +357,10 @@ class AdvancedSimulatedAnnealing:
             mutex = getattr(self.evaluator, "mutual_exclusion", None)
             if mutex:
                 roles = _repair_mutex(roles, self.evaluator.vars, mutex, rng=np.random)
+
+            requires = getattr(self.evaluator, "strong_heredity", None)
+            if requires:
+                roles = _repair_heredity(roles, self.evaluator.vars, requires)
 
             solution[:D] = roles
             
@@ -986,8 +1041,8 @@ class AdvancedSimulatedAnnealing:
         last_best = None
         if self.init_solution is not None:
             # Warm start (e.g. best structure from a previous cached run):
-            # evaluate it; fall back to random init if it is infeasible.
-            current = self.init_solution.copy()
+            # repair it first so an orphan interaction cannot be kept.
+            current = self.repair(np.asarray(self.init_solution, dtype=int).copy())
             current_score = self.evaluator.fitness(current)
             if not np.isfinite(current_score).all() or float(
                 np.max(np.asarray(current_score, dtype=float))
@@ -1912,6 +1967,12 @@ class NSGA2Engine:
         if mutex:
             violation += _count_mutex_violations(roles, self.evaluator.vars, mutex)
 
+        requires = getattr(self.evaluator, "strong_heredity", None)
+        if requires:
+            violation += _count_heredity_violations(
+                roles, self.evaluator.vars, requires
+            )
+
         return violation
     
     
@@ -1935,6 +1996,10 @@ class NSGA2Engine:
         mutex = getattr(self.evaluator, "mutual_exclusion", None)
         if mutex:
             roles = _repair_mutex(roles, self.evaluator.vars, mutex, rng=np.random)
+
+        requires = getattr(self.evaluator, "strong_heredity", None)
+        if requires:
+            roles = _repair_heredity(roles, self.evaluator.vars, requires)
 
         solution[:D] = roles
         return solution

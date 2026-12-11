@@ -36,6 +36,12 @@ Typical use
     df2, new_cols = expand_forms(df, ["log_flow_z", "curvature_z"],
                                  include_hinge=True, include_interactions=True)
     variables = base_variables + new_cols          # offer them to the search
+
+Temporal design forms
+---------------------
+Non-spline event-phase, time-of-day, harmonic, interaction and lag columns are
+built by :mod:`metacountregressor.temporal_forms` and re-exported here.  They
+use the same column-based contract, so the existing search can choose them.
 """
 from __future__ import annotations
 
@@ -43,6 +49,19 @@ import re
 
 import numpy as np
 import pandas as pd
+
+try:
+    from .temporal_forms import (
+        TemporalDesign,
+        TemporalFormsConfig,
+        build_temporal_forms,
+    )
+except ImportError:  # flat import fallback
+    from temporal_forms import (
+        TemporalDesign,
+        TemporalFormsConfig,
+        build_temporal_forms,
+    )
 
 __all__ = [
     "TRANSFORMS",
@@ -52,6 +71,9 @@ __all__ = [
     "poisson_bic_screen",
     "discover_best_form",
     "DEFAULT_FORMS",
+    "TemporalFormsConfig",
+    "TemporalDesign",
+    "build_temporal_forms",
 ]
 
 _EPS = 1e-9

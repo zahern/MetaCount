@@ -394,7 +394,7 @@ from scipy.optimize import (
     differential_evolution as scipy_differential_evolution,
     minimize as scipy_minimize,
 )
-from typing import Optional, Dict, List, Union, Any
+from typing import Optional, Dict, List, Union, Any, Sequence
 from pathlib import Path
 
 try:
@@ -705,6 +705,31 @@ class _AGDSEvaluatorObjective:
         return {"layout": list(key), self._obj_1: score}
 
 
+def _normalize_strong_heredity(strong_heredity, variables):
+    """Validate and normalise a child -> parents map for a search."""
+    if not strong_heredity:
+        return {}
+    known = set(variables)
+    normalised: dict[str, tuple[str, ...]] = {}
+    for child, parents in strong_heredity.items():
+        child = str(child)
+        if isinstance(parents, str):
+            parents = (parents,)
+        parents = tuple(str(parent) for parent in parents)
+        if not parents:
+            raise ValueError(f"strong heredity child {child!r} has no parents")
+        if child in parents:
+            raise ValueError(f"strong heredity child {child!r} is its own parent")
+        unknown = [name for name in (child, *parents) if name not in known]
+        if unknown:
+            raise ValueError(
+                "strong heredity names are not in the search variables: "
+                + ", ".join(unknown)
+            )
+        normalised[child] = parents
+    return normalised
+
+
 class StructureEvaluatorLC(StructureEvaluator):
     """
     Extends StructureEvaluator with:
@@ -714,10 +739,13 @@ class StructureEvaluatorLC(StructureEvaluator):
     """
 
     def __init__(self, *args, max_latent_classes: int = 3, mutual_exclusion=None,
-                 event_col: Optional[str] = None, **kwargs):
+                 strong_heredity=None, event_col: Optional[str] = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.max_latent_classes = max(1, int(max_latent_classes))
         self.mutual_exclusion = mutual_exclusion or []
+        self.strong_heredity = _normalize_strong_heredity(
+            strong_heredity, self.vars
+        )
         # Survival/hazard: column holding the 0/1 right-censoring flag.
         # None for every other family, in which case data["event"] is all
         # ones and the count/duration likelihoods ignore it.
@@ -855,6 +883,22 @@ class StructureEvaluatorLC(StructureEvaluator):
                                 f"{list(group)} is active"
                             )
                             return None  # more than one active → invalid
+
+        if self.strong_heredity:
+            var_index = {var: i for i, var in enumerate(self.vars)}
+            for child, parents in self.strong_heredity.items():
+                if int(roles[var_index[child]]) == 0:
+                    continue
+                missing = [
+                    parent for parent in parents
+                    if int(roles[var_index[parent]]) == 0
+                ]
+                if missing:
+                    self.last_rejection_reason = (
+                        f"strong heredity violated: {child!r} needs "
+                        f"{', '.join(missing)}"
+                    )
+                    return None
 
         for i, var in enumerate(self.vars):
             role = int(roles[i])
@@ -3808,6 +3852,7 @@ class ExperimentBuilder:
         membership_override: Optional[Dict[str, list]] = None,
         exclude:             Optional[List[str]]       = None,
         mutual_exclusion:    Optional[List[List[str]]] = None,
+        strong_heredity:     Optional[Dict[str, Sequence[str]]] = None,
         mode:                str                       = "single",
         max_latent_classes:  int                       = 1,
         R:                   int                       = 200,
@@ -3835,6 +3880,12 @@ class ExperimentBuilder:
             or membership-only.
         exclude
             Columns to always exclude from the search.
+        mutual_exclusion
+            Groups of variables where at most one may be active.
+        strong_heredity
+            {child: [parent, ...]}: an active child needs every parent
+            active.  The search can drop the child, but never keeps an
+            orphan interaction.
         mode
             "single" (BIC) or "multi" (BIC + test RMSE).
         max_latent_classes
@@ -3890,6 +3941,12 @@ class ExperimentBuilder:
             _c_mutex = _ckw.get("mutual_exclusion", [])
             if _c_mutex:
                 mutual_exclusion = (_c_mutex + (mutual_exclusion or [])) if mutual_exclusion else _c_mutex
+            _c_requires = _ckw.get("strong_heredity", {})
+            if _c_requires:
+                strong_heredity = {
+                    **_c_requires,
+                    **(strong_heredity or {}),
+                }
             # Distribution overrides from constraints (merged, explicit wins)
             if "dist_override" in _ckw:
                 family_kwargs.setdefault("dist_override", {})
@@ -3910,6 +3967,7 @@ class ExperimentBuilder:
                 fixed_override=fixed_override,
                 membership_override=membership_override,
                 engine=engine,
+                strong_heredity=strong_heredity,
             )
             if model_family == "cmf":
                 # CMFExperimentBuilder.build_jax_count_evaluator() accepts
@@ -3968,6 +4026,10 @@ class ExperimentBuilder:
         allowed_dists = populate_allowed_distributions(variables, None)
 
         if engine == "numba":
+            if strong_heredity:
+                raise ValueError(
+                    "strong heredity is enforced by the JAX search; use engine='jax'"
+                )
             from .numba_count import NumbaFixedCountEvaluator
             self._evaluator = NumbaFixedCountEvaluator(
                 df                  = self.df,
@@ -3991,6 +4053,10 @@ class ExperimentBuilder:
             return self._evaluator
 
         if engine == "numba-rp":
+            if strong_heredity:
+                raise ValueError(
+                    "strong heredity is enforced by the JAX search; use engine='jax'"
+                )
             try:
                 from .numba_rp import NumbaRandomCountEvaluator
             except ImportError:
@@ -4025,6 +4091,7 @@ class ExperimentBuilder:
             allowed_roles         = allowed_roles,
             allowed_distributions = allowed_dists,
             mutual_exclusion      = mutual_exclusion,
+            strong_heredity       = strong_heredity,
             group_id_col          = self.group_id_col,
             mode                  = mode,
             R                     = R,
@@ -4061,6 +4128,7 @@ class ExperimentBuilder:
         model_family = (model_family or self.default_model_family).lower()
         engine = (engine or self.default_engine).lower()
         explicit_variables = variables
+        strong_heredity = kwargs.pop("strong_heredity", None)
 
         if engine not in {"jax", "numba", "numba-rp"}:
             raise ValueError("engine must be 'jax', 'numba' or 'numba-rp' for count models")
@@ -4075,6 +4143,7 @@ class ExperimentBuilder:
                 exclude=exclude,
                 model_family="count",
                 engine=engine,
+                strong_heredity=strong_heredity,
                 **kwargs,
             )
 
@@ -4114,6 +4183,7 @@ class ExperimentBuilder:
                     forced_model="gaussian",
                     event_col=self.event_col,
                     mutual_exclusion=mutual_exclusion,
+                    strong_heredity=strong_heredity,
                 )
                 self._raise_on_unused_kwargs(kwargs, "linear search")
                 return LinearSearchProblem(
@@ -4164,6 +4234,7 @@ class ExperimentBuilder:
                     max_latent_classes=max_latent_classes,
                     forced_model="lognormal",
                     mutual_exclusion=mutual_exclusion,
+                    strong_heredity=strong_heredity,
                 )
                 self._raise_on_unused_kwargs(kwargs, "duration search")
                 return DurationSearchProblem(
@@ -4217,6 +4288,7 @@ class ExperimentBuilder:
                 max_latent_classes=max_latent_classes,
                 forced_model="tobit",
                 mutual_exclusion=mutual_exclusion,
+                strong_heredity=strong_heredity,
             )
             self._raise_on_unused_kwargs(kwargs, "tobit search")
             # Re-use LinearSearchProblem as the search wrapper (same SA driver)
@@ -4313,6 +4385,7 @@ class ExperimentBuilder:
                 forced_model=surv_family,
                 event_col=self.event_col,
                 mutual_exclusion=mutual_exclusion,
+                strong_heredity=strong_heredity,
             )
             self._raise_on_unused_kwargs(kwargs, "survival search")
             # LinearSearchProblem is the generic "builder + evaluator" SA
@@ -4332,6 +4405,10 @@ class ExperimentBuilder:
             )
 
         if model_family == "cmf":
+            if strong_heredity:
+                raise ValueError(
+                    "strong heredity is not supported by the CMF search"
+                )
             try:
                 from .cmf_package import CMFExperimentBuilder
             except ImportError:
@@ -4353,6 +4430,16 @@ class ExperimentBuilder:
                 local_vars=local_vars,
             )
             cmf_constraints = kwargs.pop("constraints", None)
+            if cmf_constraints is not None:
+                cmf_kwargs = (
+                    cmf_constraints.to_evaluator_kwargs()
+                    if hasattr(cmf_constraints, "to_evaluator_kwargs")
+                    else cmf_constraints
+                )
+                if isinstance(cmf_kwargs, dict) and cmf_kwargs.get("strong_heredity"):
+                    raise ValueError(
+                        "strong heredity is not supported by the CMF search"
+                    )
             if cmf_driver in {"jax", "jax_count", "count", "main"}:
                 general_builder, evaluator, metadata = cmf_builder.build_jax_count_evaluator(
                     id_col=self.id_col,
