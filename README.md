@@ -785,7 +785,8 @@ B_m  = b0_m + sum_j beta_mj z_j                # exponent_form="linear"
 
 One or several AADT terms are supported (e.g. a single segment AADT, or
 major + minor approach AADT). NB2 uses the SAS NLMIXED convention
-`Var = mu + alpha mu^2`, so estimates are directly comparable with the paper.
+`Var = mu + alpha mu^2`. The tests use synthetic data and do not reproduce
+the paper's estimates.
 
 Any coefficient can be random: site level (panel: constant across a
 site's years; optionally correlated), group level (e.g. corridor or

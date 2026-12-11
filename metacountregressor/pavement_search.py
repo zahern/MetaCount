@@ -368,6 +368,8 @@ class PavementMultiObjectiveEvaluator:
     def _holdout_logrmse(self, st, res) -> float:
         """Hold-out RMSE on the modelled response scale (``psi_col``).
 
+        Pass log-PSI in ``psi_col`` for a log-scale RMSE.
+
         Clusters whose jointly selected error structure is non-OLS are
         predicted one-step-ahead with the observed prior level (previous
         hold-out observation, falling back to the last training
@@ -392,26 +394,24 @@ class PavementMultiObjectiveEvaluator:
             try:
                 if model == "ols":
                     X_tr, X_te, y_tr = self._designs(st_k, fit_k, k, d_te)
-                    # The hold-out metric is on log(PSI) and the regression
-                    # includes an intercept.  The old code fitted raw PSI with
-                    # no intercept and compared the result with log(PSI).
+                    # The metric is on the supplied response scale: pass
+                    # log-PSI in psi_col for a log-scale RMSE.  The regression
+                    # includes an intercept and is fitted on the same scale as
+                    # the temporal models.
                     X_tr = np.hstack([np.ones((len(X_tr), 1)), X_tr])
                     X_te = np.hstack([np.ones((len(X_te), 1)), X_te])
-                    y_tr_log = np.log(np.clip(np.asarray(y_tr, float),
-                                              1e-3, None))
-                    beta, *_ = np.linalg.lstsq(X_tr, y_tr_log, rcond=None)
+                    beta, *_ = np.linalg.lstsq(
+                        X_tr, np.asarray(y_tr, float), rcond=None)
                     pred = np.clip(X_te @ beta, -30.0, 30.0)
                 else:
                     pred = self._temporal_holdout_predict(
                         st_k, k, d_te, model, temporal_fits.get(k))
-                # Score on the SAME scale the regression was fitted on
+                # Score on the SAME scale the model was fitted on
                 # (``psi_col`` as supplied -- pass log-PSI for a log-scale
-                # RMSE). Comparing level-scale predictions against log(PSI)
-                # made this objective meaningless.
-                y_log = np.log(np.clip(d_te[self.base.psi_col]
-                                       .to_numpy(float), 1e-3, None))
-                sq_err += float(np.sum((pred - y_log) ** 2))
-                n_all += len(y_log)
+                # RMSE).
+                y_obs = d_te[self.base.psi_col].to_numpy(float)
+                sq_err += float(np.sum((pred - y_obs) ** 2))
+                n_all += len(y_obs)
                 if dbg:
                     print(f"    [holdout] K{k} model={model} "
                           f"pred=[{pred.min():.2f},{pred.max():.2f}]")

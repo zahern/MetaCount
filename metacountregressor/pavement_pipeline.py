@@ -359,10 +359,11 @@ class PavementDeteriorationEvaluator:
 
         The functional-form design is carried into the temporal fitters as
         plain columns, so every error structure is estimated on the same
-        design and scored on log-PSI levels with the identical conditional
-        sample. ``ols`` keeps the form fit itself (same design, same beta),
-        just re-scored on the conditional sample so the BIC scale matches
-        the temporal structures.
+        design and scored on the supplied ``psi_col`` scale with the
+        identical conditional sample; pass log-PSI for a log-scale BIC.
+        ``ols`` keeps the form fit itself (same design, same beta), just
+        re-scored on the conditional sample so the BIC scale matches the
+        temporal structures.
         """
         import pandas as pd
 

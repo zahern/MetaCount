@@ -186,3 +186,20 @@ def test_search_rejects_group_levels_without_group_col():
     with pytest.raises(ValueError, match="group_col"):
         HierarchicalSPFSearch(_one_aadt(n_sites=20), "Y", aadt_cols=["AADT"],
                               candidates=["LANES"], random_levels=("group",))
+
+def test_search_evaluates_random_level_and_linear_exponent_form():
+    from metacountregressor.hierarchical_spf import HierarchicalSPFSearch
+    df = _one_aadt(n_sites=80, years=3, seed=31)
+    search = HierarchicalSPFSearch(
+        df, "Y", aadt_cols=["AADT"], candidates=["LANES", "URBAN"],
+        site_col="SITE", group_col="DIST", offset_col="LNLEN",
+        random_levels=("site",), max_random=1,
+        exponent_forms=("linear",), R=10, final_R=10, verbose=False,
+    )
+    base = ("linear", (1, 0), ())
+    forced = ("linear", (1, 0), (("alpha[LANES]", "site"),))
+    assert forced in search._neighbours(base)
+    assert np.isfinite(search.evaluate(forced))
+    spec = search._spec(forced)
+    assert spec.exponent_form == "linear"
+    assert spec.random == {"alpha[LANES]": "site"}
