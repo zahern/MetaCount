@@ -91,16 +91,30 @@ def _as_float(values) -> np.ndarray:
 
 
 def apply_transform(values, name: str, hinge_knot: float | None = None,
-                    center: float | None = None, scale: float | None = None):
-    """Apply a named 1-D transform, returning a finite-valued float array.
+                    center: float | None = None, scale: float | None = None,
+                    missing: str = "center"):
+    """Apply a named 1-D transform and standardise the result.
 
-    ``hinge_knot`` is required for the ``hinge`` form; ``center``/``scale`` are
-    optional z-scoring applied *after* the transform (recommended for squared
-    and inverse forms so the search sees a comparable scale).
+    ``hinge_knot`` is required for the ``hinge`` form.  ``center`` and
+    ``scale`` are applied *after* the transform.  When they are omitted, the
+    mean and standard deviation of the transformed values are used.
+
+    ``missing`` controls non-finite values, including missing inputs:
+
+    - ``"center"`` (default): replace them with the transformed centre,
+      standardised with the chosen ``center`` and ``scale``.
+    - ``"nan"``: keep them as ``nan``.
+    - ``"raise"``: raise ``ValueError``.
+
+    The default is an explicit imputation policy.  It never substitutes the
+    raw input mean, which is not the mean of a nonlinear transform.
     """
+    missing = str(missing).lower()
+    if missing not in {"center", "nan", "raise"}:
+        raise ValueError(
+            f"missing must be 'center', 'nan' or 'raise', got {missing!r}"
+        )
     x = _as_float(values)
-    if center is None:
-        center = float(np.nanmean(x)) if np.isfinite(x).any() else 0.0
     name = str(name).lower()
     with np.errstate(all="ignore"):
         if name in ("no", "none", "identity", "id"):
@@ -117,8 +131,10 @@ def apply_transform(values, name: str, hinge_knot: float | None = None,
         elif name == "cube":
             f = x ** 3
         elif name == "inv":
-            f = 1.0 / np.where(np.abs(x) < 1e-6,
-                               np.sign(x) * 1e-6 + (1e-6 if x == 0 else 0.0), x)
+            near_zero = np.abs(x) < 1e-6
+            safe = np.where(near_zero, np.sign(x) * 1e-6, x)
+            safe = np.where(near_zero & (safe == 0), 1e-6, safe)
+            f = 1.0 / safe
         elif name == "arcsinh":
             f = np.arcsinh(x)
         elif name == "exp_clip":
@@ -129,11 +145,27 @@ def apply_transform(values, name: str, hinge_knot: float | None = None,
             f = np.maximum(x - float(hinge_knot), 0.0)
         else:
             raise ValueError(f"unknown transform {name!r}")
+
+    finite = np.isfinite(f)
+    transformed_center = float(np.nanmean(f)) if finite.any() else 0.0
+    if center is None:
+        center = transformed_center
     if scale is None:
-        sd = float(np.nanstd(f)) if np.isfinite(f).any() else 0.0
+        sd = float(np.nanstd(f)) if finite.any() else 0.0
         scale = sd if sd > _EPS else 1.0
     out = (f - center) / scale
-    return np.where(np.isfinite(out), out, center)
+
+    if missing == "raise":
+        if np.any(~np.isfinite(out)):
+            raise ValueError(
+                "transform produced non-finite values; set missing='center' "
+                "or missing='nan'"
+            )
+        return out
+    if missing == "nan":
+        return out
+    fill_value = (transformed_center - center) / scale
+    return np.where(np.isfinite(out), out, fill_value)
 
 
 TRANSFORMS = {
