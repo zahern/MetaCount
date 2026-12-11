@@ -184,6 +184,9 @@ def test_workflows_target_main():
         "cmf-tests must run the tests directory")
     assert not any("tests/test_" in run for run in runs), (
         "cmf-tests must not name test files individually")
+    assert "python -m pytest --collect-only -q" in _run_text(
+        checks["jobs"]["cmf-tests"]
+    )
 
 
 def test_prepare_release_opens_a_pr_without_pushing_main():
@@ -225,7 +228,7 @@ def test_prepare_release_opens_a_pr_without_pushing_main():
 def test_full_package_job_builds_and_smoke_tests_the_wheel():
     checks = _workflow("cmf-tests.yml")
     job = checks["jobs"]["full-package"]
-    assert _as_list(job["needs"]) == ["cmf-tests"]
+    assert "needs" not in job
     assert job["permissions"] == {"contents": "read"}
     assert int(job["timeout-minutes"]) == 45
     steps = job["steps"]
@@ -235,7 +238,7 @@ def test_full_package_job_builds_and_smoke_tests_the_wheel():
     assert "release_version.py check-wheel dist/*.whl" in runs
     assert "python -m venv" in runs
     assert "dist/*.whl" in runs
-    assert 'pymc>=5,<7' in runs
+    assert "[bayesian]" in runs
     assert "scripts/verify_installed_package.py" in runs
     smoke = next(
         step for step in steps if "verify_installed_package.py" in step.get("run", "")

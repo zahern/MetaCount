@@ -58,6 +58,9 @@ jobs:
       # "test.py"]), so a new test file is picked up here without editing this
       # workflow. The list this replaced had already gone stale: the two CMF
       # test files added in #10 were missing from it and never ran.
+      - name: Collect tests
+        run: python -m pytest --collect-only -q
+
       - name: Run tests
         run: |
           mkdir -p "$RUNNER_TEMP/reports"
@@ -72,7 +75,6 @@ jobs:
           if-no-files-found: warn
 
   full-package:
-    needs: cmf-tests
     runs-on: ubuntu-latest
     # Build and installation smoke on the oldest supported line. The full
     # suite runs on 3.12 because the current JAX 0.12 line requires it; this
@@ -110,12 +112,12 @@ jobs:
       - name: Check the built wheel matches version.txt
         run: python scripts/release_version.py check-wheel dist/*.whl
 
-      - name: Install the wheel in a clean environment outside the repo
+      - name: Install the wheel and Bayesian extra in a clean environment
         run: |
           python -m venv "$RUNNER_TEMP/wheel-venv"
           "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --upgrade pip
-          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install dist/*.whl
-          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install "pymc>=5,<7" "arviz>=0.17,<1"
+          wheel=$(ls dist/*.whl)
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install "${wheel}[bayesian]"
 
       - name: Smoke-test installed package outside the repo
         working-directory: ${{ runner.temp }}

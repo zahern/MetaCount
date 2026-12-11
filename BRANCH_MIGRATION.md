@@ -57,7 +57,7 @@ branch was deleted or newly created for this audit.
    merge, do not prepare another bump: `main` is still the pending version, so
    re-dispatch with the same `release_sha`. Do not add a skip marker to a
    normal push that must run CMF.
-   `full-package` depends on `cmf-tests`: it builds the wheel and sdist, runs
+   `full-package` builds the wheel and sdist, runs
    Twine and the built-wheel version check, installs the wheel in a clean
    Python 3.11 environment outside the checkout, and runs
    `scripts/verify_installed_package.py` for count, CMF, duration, linear,

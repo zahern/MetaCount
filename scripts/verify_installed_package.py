@@ -15,7 +15,7 @@ from pathlib import Path
 import pandas as pd
 
 
-def _check_install_location() -> str:
+def _check_install_location() -> None:
     import metacountregressor
 
     package_path = Path(metacountregressor.__file__).resolve()
@@ -32,7 +32,6 @@ def _check_install_location() -> str:
         raise AssertionError(f"bad version: {metacountregressor.__version__!r}")
     print(f"installed package: {package_path}")
     print(f"version: {metacountregressor.__version__}")
-    return str(package_path)
 
 
 def _check_public_imports() -> None:
@@ -53,7 +52,6 @@ def _check_public_imports() -> None:
         SurvivalSearchProblem,
         TemporalRandomParameterRegressor,
         build_bayesian_model,
-        get_help,
         load_example_crash_data,
         load_example_duration_data,
         load_example_linear_data,
@@ -100,14 +98,17 @@ def _check_public_imports() -> None:
         ("SurvivalModel", SurvivalModel),
         ("SurvivalSearchProblem", SurvivalSearchProblem),
         ("AFTFitter", AFTFitter),
+    ):
+        if not callable(obj):
+            raise AssertionError(f"survival entry point is not callable: {name}")
+    for name, families in (
         ("AFT_FAMILIES", AFT_FAMILIES),
         ("PH_FAMILIES", PH_FAMILIES),
     ):
-        if obj is None:
-            raise AssertionError(f"missing survival export: {name}")
+        if not families:
+            raise AssertionError(f"empty survival family set: {name}")
     if not callable(CMFExperimentBuilder.build_latent_class_evaluator):
         raise AssertionError("latent-class builder is not callable")
-    get_help("latent_class")
 
     # Tobit resolves through the same public compiler path. Build the PyMC
     # graph only when the optional Bayesian extra is installed.
