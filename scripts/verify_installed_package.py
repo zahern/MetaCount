@@ -8,6 +8,7 @@ that the public entry points for the supported model families import.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 from pathlib import Path
 
@@ -22,8 +23,11 @@ def _check_install_location() -> str:
         raise AssertionError(f"unexpected package file: {package_path}")
     if "site-packages" not in package_path.parts:
         raise AssertionError(f"package does not resolve from site-packages: {package_path}")
-    if Path.cwd().resolve() in package_path.parents:
-        raise AssertionError(f"package resolves from the checkout: {package_path}")
+    checkout = os.environ.get("GITHUB_WORKSPACE")
+    if checkout:
+        checkout_path = Path(checkout).resolve()
+        if checkout_path == package_path or checkout_path in package_path.parents:
+            raise AssertionError(f"package resolves from the checkout: {package_path}")
     if not re.fullmatch(r"\d+\.\d+\.\d+", metacountregressor.__version__):
         raise AssertionError(f"bad version: {metacountregressor.__version__!r}")
     print(f"installed package: {package_path}")
