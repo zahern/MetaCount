@@ -22,10 +22,11 @@ Supported forms
   restores parent terms after a search drops a child.
 * **Causal lags** - lagged outcomes or exposure and rolling summaries.  Only
   past buckets are used, and a bucket after the forecast issue time is left
-  missing.
+  missing.  Without an issue time, the build is marked retrospective.
 * **Directed upstream lags** - neighbour values from an explicit directed map.
   The default uses the previous bucket, and values after the forecast issue
-  time are left missing.
+  time are left missing.  Without an issue time, the build is marked
+  retrospective.
 
 No spline basis is created by this module.  Interaction blocks are bounded by
 ``max_interaction_levels`` and the rank check; the existing BIC-guided search
@@ -149,12 +150,14 @@ class TemporalFormsConfig:
     clock or relative time axis.  Set ``time_of_day_col`` when the time axis is
     not a clock axis (for example, when ``time_col`` is relative event time).
     Event phase is built only when ``event_start_col`` is set; relative-event
-    time requires it.  For lag or spatial candidates, set ``issue_time_col``
-    to keep their source buckets at or before the forecast issue time.  The
-    issue time must be on the same axis as the source time column.  For lags,
-    set ``lag_time_col`` to the clock column when ``time_col`` is relative;
-    for spatial features, use the clock column as ``time_col`` when the issue
-    time is clock time.  An issue time on a different axis is not valid.
+    time requires it.  For causal lags, set ``lag_time_col`` and
+    ``lag_issue_time_col`` when ``issue_time_col`` is set.  For spatial
+    features, set ``spatial_time_col`` and ``spatial_issue_time_col``.  Each
+    pair must use the same time axis.  The build fails if either member of a
+    required pair is missing, so an unverified source axis cannot pass.  A
+    source issue time at or after the source bucket keeps the value; a later
+    source is missing.  Without ``issue_time_col``, a causal build is marked
+    retrospective.
     """
 
     time_col: str = "time_min"
@@ -187,11 +190,14 @@ class TemporalFormsConfig:
     lag_columns: tuple[str, ...] = ()
     lag_unit_col: Optional[str] = None
     lag_time_col: Optional[str] = None
+    lag_issue_time_col: Optional[str] = None
     lags: tuple[int, ...] = (1, 2, 3, 4)
     rolling_windows: tuple[int, ...] = ()
 
     spatial_columns: tuple[str, ...] = ()
     spatial_unit_col: Optional[str] = None
+    spatial_time_col: Optional[str] = None
+    spatial_issue_time_col: Optional[str] = None
     spatial_upstream: Mapping[Any, Sequence[Any]] = field(default_factory=dict)
     spatial_lags: tuple[int, ...] = (1,)
     include_same_bucket_spatial: bool = False
@@ -1168,6 +1174,51 @@ def build_temporal_forms(
             stage_of[name] = stage
             kind_of[name] = kind
 
+    lag_source_time_col = cfg.lag_time_col or cfg.time_col
+    lag_issue_time_col = None
+    if cfg.lag_columns and cfg.issue_time_col is not None:
+        if cfg.lag_time_col is None:
+            raise ValueError(
+                "lag_time_col is required when issue_time_col is set; "
+                "set it to the source time axis"
+            )
+        if cfg.lag_issue_time_col is None:
+            raise ValueError(
+                "lag_issue_time_col is required when issue_time_col is set; "
+                "set it to an issue time on the lag_time_col axis"
+            )
+        _require_columns(
+            frame,
+            [cfg.lag_time_col, cfg.lag_issue_time_col],
+            "build_temporal_forms",
+        )
+        lag_issue_time_col = cfg.lag_issue_time_col
+
+    spatial_source_time_col = cfg.spatial_time_col or cfg.time_col
+    spatial_issue_time_col = None
+    if cfg.spatial_columns and cfg.issue_time_col is not None:
+        if cfg.spatial_time_col is None:
+            raise ValueError(
+                "spatial_time_col is required when issue_time_col is set; "
+                "set it to the source time axis"
+            )
+        if cfg.spatial_issue_time_col is None:
+            raise ValueError(
+                "spatial_issue_time_col is required when issue_time_col is set; "
+                "set it to an issue time on the spatial_time_col axis"
+            )
+        _require_columns(
+            frame,
+            [cfg.spatial_time_col, cfg.spatial_issue_time_col],
+            "build_temporal_forms",
+        )
+        spatial_issue_time_col = cfg.spatial_issue_time_col
+
+    retrospective = bool(
+        cfg.issue_time_col is None
+        and (cfg.lag_columns or cfg.spatial_columns)
+    )
+
     phase_columns: list[str] = []
     if cfg.include_linear_event_time and cfg.event_start_col is None:
         raise ValueError(
@@ -1237,11 +1288,11 @@ def build_temporal_forms(
         out, lag_columns, lag_metadata = lagged_features(
             out,
             unit_col=cfg.lag_unit_col,
-            time_col=cfg.lag_time_col or cfg.time_col,
+            time_col=lag_source_time_col,
             columns=cfg.lag_columns,
             lags=cfg.lags,
             rolling_windows=cfg.rolling_windows,
-            issue_time_col=cfg.issue_time_col,
+            issue_time_col=lag_issue_time_col,
         )
         add("ST3_lags", lag_columns, "lag")
         metadata["lags"] = lag_metadata
@@ -1256,12 +1307,12 @@ def build_temporal_forms(
         out, spatial_columns, spatial_metadata = spatial_lag_features(
             out,
             unit_col=cfg.spatial_unit_col,
-            time_col=cfg.time_col,
+            time_col=spatial_source_time_col,
             columns=cfg.spatial_columns,
             upstream=cfg.spatial_upstream,
             lags=cfg.spatial_lags,
             include_same_bucket=cfg.include_same_bucket_spatial,
-            issue_time_col=cfg.issue_time_col,
+            issue_time_col=spatial_issue_time_col,
         )
         add("ST4_spatial_lags", spatial_columns, "spatial_lag")
         metadata["spatial_lags"] = spatial_metadata
@@ -1329,10 +1380,13 @@ def build_temporal_forms(
     elif cfg.issue_time_col is not None:
         forecast_mode = "rolling"
     elif cfg.lag_columns or cfg.spatial_columns:
-        forecast_mode = "rolling_causal"
+        forecast_mode = (
+            "retrospective_causal" if retrospective else "rolling_causal"
+        )
     else:
         forecast_mode = "unspecified"
     metadata["forecast_mode"] = forecast_mode
+    metadata["retrospective"] = retrospective
     metadata["finish_time_checked"] = cfg.issue_time_col is not None
 
     if cfg.standardise_continuous:

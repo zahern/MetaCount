@@ -404,29 +404,6 @@ def test_lags_use_each_rows_issue_time():
     assert u2.loc[4.0, "y__lag1"] == 23.0
 
 
-def test_relative_time_lags_use_clock_axis_for_issue_cutoff():
-    frame = pd.DataFrame({
-        "unit": ["U1"] * 6,
-        "rel": np.arange(6, dtype=float),
-        "clock": 1000.0 + 10.0 * np.arange(6, dtype=float),
-        "issue_time": [1015.0] * 6,
-        "y": np.arange(10.0, 16.0),
-    })
-    design = build_temporal_forms(frame, TemporalFormsConfig(
-        time_col="rel",
-        include_phase=False,
-        issue_time_col="issue_time",
-        lag_unit_col="unit",
-        lag_time_col="clock",
-        lag_columns=("y",),
-        lags=(1,),
-        check_rank=False,
-    ))
-    by_rel = design.frame.set_index("rel")
-    assert by_rel.loc[2.0, "y__lag1"] == 11.0
-    assert np.isnan(by_rel.loc[3.0, "y__lag1"])
-
-
 def test_duplicate_unit_time_keys_are_rejected():
     frame = _lag_frame()
     frame = pd.concat([frame, frame.iloc[[0]]], ignore_index=True)
@@ -489,6 +466,21 @@ def test_directed_upstream_lag_does_not_read_downstream():
     ].item() == 1.0
 
 
+def _relative_clock_panel():
+    records = []
+    for time in range(6):
+        clock = 1000.0 + 10.0 * time
+        records.append({
+            "unit": "A", "rel": float(time), "clock": clock,
+            "issue_time": 1015.0, "y": float(time),
+        })
+        records.append({
+            "unit": "B", "rel": float(time), "clock": clock,
+            "issue_time": 1015.0, "y": 100.0 + time,
+        })
+    return pd.DataFrame(records)
+
+
 def _two_unit_panel():
     records = []
     for time in range(6):
@@ -542,9 +534,13 @@ def test_build_temporal_forms_enforces_issue_time_for_causal_features():
         include_phase=False,
         issue_time_col="issue_time",
         lag_unit_col="unit",
+        lag_time_col="time",
+        lag_issue_time_col="issue_time",
         lag_columns=("y",),
         lags=(1,),
         spatial_unit_col="unit",
+        spatial_time_col="time",
+        spatial_issue_time_col="issue_time",
         spatial_columns=("y",),
         spatial_upstream={"B": ["A"]},
         spatial_lags=(1,),
@@ -559,6 +555,168 @@ def test_build_temporal_forms_enforces_issue_time_for_causal_features():
     assert np.isnan(b_rows.loc[4.0, "y__upstream_lag1"])
     assert design.metadata["lags"]["issue_time_checked"] is True
     assert design.metadata["spatial_lags"]["issue_time_checked"] is True
+    assert design.metadata["retrospective"] is False
+
+
+def test_relative_target_lag_uses_clock_source_axis():
+    design = build_temporal_forms(_relative_clock_panel(), TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        lag_unit_col="unit",
+        lag_time_col="clock",
+        lag_issue_time_col="issue_time",
+        lag_columns=("y",),
+        lags=(1,),
+        check_rank=False,
+    ))
+    b_rows = design.frame[design.frame["unit"] == "B"].set_index("rel")
+    assert b_rows.loc[2.0, "y__lag1"] == 101.0
+    assert np.isnan(b_rows.loc[3.0, "y__lag1"])
+
+
+def test_relative_target_spatial_uses_clock_source_axis():
+    design = build_temporal_forms(_relative_clock_panel(), TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        spatial_unit_col="unit",
+        spatial_time_col="clock",
+        spatial_issue_time_col="issue_time",
+        spatial_columns=("y",),
+        spatial_upstream={"B": ["A"]},
+        spatial_lags=(1,),
+        check_rank=False,
+    ))
+    b_rows = design.frame[design.frame["unit"] == "B"].set_index("rel")
+    assert b_rows.loc[2.0, "y__upstream_lag1"] == 1.0
+    assert np.isnan(b_rows.loc[3.0, "y__upstream_lag1"])
+
+
+def test_lag_source_axis_without_issue_axis_fails_closed():
+    config = TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        lag_unit_col="unit",
+        lag_time_col="rel",
+        lag_columns=("y",),
+        lags=(1,),
+        check_rank=False,
+    )
+    with pytest.raises(ValueError, match="lag_issue_time_col"):
+        build_temporal_forms(_relative_clock_panel(), config)
+
+
+def test_untyped_source_axis_fails_closed():
+    config = TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        lag_unit_col="unit",
+        lag_time_col="clock",
+        lag_columns=("y",),
+        lags=(1,),
+        check_rank=False,
+    )
+    with pytest.raises(ValueError, match="lag_issue_time_col"):
+        build_temporal_forms(_relative_clock_panel(), config)
+
+
+def test_spatial_source_axis_without_issue_axis_fails_closed():
+    config = TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        spatial_unit_col="unit",
+        spatial_time_col="rel",
+        spatial_columns=("y",),
+        spatial_upstream={"B": ["A"]},
+        spatial_lags=(1,),
+        check_rank=False,
+    )
+    with pytest.raises(ValueError, match="spatial_issue_time_col"):
+        build_temporal_forms(_relative_clock_panel(), config)
+
+
+def test_lag_source_time_is_required_when_issue_time_is_set():
+    config = TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        lag_unit_col="unit",
+        lag_columns=("y",),
+        lags=(1,),
+        check_rank=False,
+    )
+    with pytest.raises(ValueError, match="lag_time_col"):
+        build_temporal_forms(_relative_clock_panel(), config)
+
+
+def test_spatial_source_time_is_required_when_issue_time_is_set():
+    config = TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        spatial_unit_col="unit",
+        spatial_columns=("y",),
+        spatial_upstream={"B": ["A"]},
+        spatial_lags=(1,),
+        check_rank=False,
+    )
+    with pytest.raises(ValueError, match="spatial_time_col"):
+        build_temporal_forms(_relative_clock_panel(), config)
+
+
+def test_time_of_day_column_does_not_set_causal_source_axis():
+    frame = _relative_clock_panel().rename(
+        columns={"rel": "abs_min", "clock": "tod_min"}
+    )
+    lag_config = TemporalFormsConfig(
+        time_col="abs_min",
+        time_of_day_col="tod_min",
+        include_phase=False,
+        issue_time_col="issue_time",
+        lag_unit_col="unit",
+        lag_columns=("y",),
+        lags=(1,),
+        check_rank=False,
+    )
+    with pytest.raises(ValueError, match="lag_time_col"):
+        build_temporal_forms(frame, lag_config)
+
+    spatial_config = TemporalFormsConfig(
+        time_col="abs_min",
+        time_of_day_col="tod_min",
+        include_phase=False,
+        issue_time_col="issue_time",
+        spatial_unit_col="unit",
+        spatial_columns=("y",),
+        spatial_upstream={"B": ["A"]},
+        spatial_lags=(1,),
+        check_rank=False,
+    )
+    with pytest.raises(ValueError, match="spatial_time_col"):
+        build_temporal_forms(frame, spatial_config)
+
+
+def test_causal_build_without_issue_time_is_marked_retrospective():
+    design = build_temporal_forms(_two_unit_panel(), TemporalFormsConfig(
+        time_col="time",
+        include_phase=False,
+        lag_unit_col="unit",
+        lag_columns=("y",),
+        lags=(1,),
+        spatial_unit_col="unit",
+        spatial_columns=("y",),
+        spatial_upstream={"B": ["A"]},
+        spatial_lags=(1,),
+        check_rank=False,
+    ))
+    assert design.metadata["retrospective"] is True
+    assert design.metadata["forecast_mode"] == "retrospective_causal"
+    assert design.metadata["lags"]["issue_time_checked"] is False
+    assert design.metadata["spatial_lags"]["issue_time_checked"] is False
 
 
 def test_spatial_map_rejects_self_loops_and_unknown_units():
