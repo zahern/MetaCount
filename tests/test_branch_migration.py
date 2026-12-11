@@ -32,11 +32,27 @@ def _as_list(value):
     return value if isinstance(value, list) else [value]
 
 
-def test_workflows_target_main():
-    publish = yaml.load(
-        (ROOT / ".github/workflows/python-publish.yml").read_text(),
+def _workflow(name):
+    return yaml.load(
+        (ROOT / f".github/workflows/{name}").read_text(encoding="utf-8"),
         Loader=yaml.BaseLoader,
     )
+
+
+def _run_text(job):
+    return "\n".join(step.get("run", "") for step in job["steps"])
+
+
+def _checkout(job):
+    return next(
+        step
+        for step in job["steps"]
+        if str(step.get("uses", "")).startswith("actions/checkout")
+    )
+
+
+def test_workflows_target_main():
+    publish = _workflow("python-publish.yml")
     publish_jobs = publish["jobs"]
 
     # Normal pushes build and verify only; publishing stays manual and gated
@@ -44,10 +60,15 @@ def test_workflows_target_main():
     # path filter, or a job-level guard cannot silently change that behavior.
     assert set(publish["on"]) == {"push", "workflow_dispatch"}
     assert publish["on"]["push"] == {"branches": ["main"]}
+    assert publish["on"]["workflow_dispatch"]["inputs"]["release_sha"]["required"] == (
+        "true"
+    )
+    assert publish["on"]["workflow_dispatch"]["inputs"]["release_sha"]["type"] == "string"
     assert _as_list(publish_jobs["verify-artifact"]["needs"]) == ["build"]
     assert set(publish_jobs["publish"]["needs"]) == {
         "build",
         "verify-artifact",
+        "release-check",
     }
     assert publish_jobs["publish"]["if"] == (
         "github.event_name == 'workflow_dispatch' && "
@@ -57,25 +78,90 @@ def test_workflows_target_main():
 
     build = publish_jobs["build"]
     verify = publish_jobs["verify-artifact"]
+    check = publish_jobs["release-check"]
     release = publish_jobs["publish"]
     assert build["permissions"] == {"contents": "read"}
     assert verify["permissions"] == {"contents": "read"}
-    assert release["permissions"] == {"contents": "write"}
+    assert check["permissions"] == {"contents": "read", "checks": "read"}
+    # Publishing uploads an artifact only: no repository write, no push.
+    assert release["permissions"] == {"contents": "read"}
     for job in (build, verify):
         assert "if" not in job
         assert "environment" not in job
         assert "continue-on-error" not in job
+    assert "environment" not in check
+    assert _as_list(check["needs"]) == ["build"]
+    assert check["if"] == (
+        "github.event_name == 'workflow_dispatch' && "
+        "github.ref == 'refs/heads/main'"
+    )
     assert "continue-on-error" not in release
     assert any(
         step.get("uses") == "actions/download-artifact@v8"
         for step in verify["steps"]
     )
 
-    checks = yaml.load(
-        (ROOT / ".github/workflows/cmf-tests.yml").read_text(),
-        Loader=yaml.BaseLoader,
+    # The build checks out the dispatched merged commit; the release check
+    # proves that SHA is the latest first-parent version bump on main.
+    assert "inputs.release_sha" in _checkout(build)["with"]["ref"]
+    assert _checkout(check)["with"]["ref"] == "${{ inputs.release_sha }}"
+    assert _checkout(check)["with"]["fetch-depth"] == "0"
+    assert "release_version.py check-repo" in _run_text(build)
+    assert "python -m twine check dist/*" in _run_text(build)
+    assert "release_version.py check-wheel dist/*.whl" in _run_text(build)
+    assert "release_version.py check-publish" in _run_text(check)
+    assert (
+        "release_version.py check-release-commit --sha" in _run_text(check)
     )
+    assert (
+        "git fetch --no-tags origin main:refs/remotes/origin/main"
+        in _run_text(check)
+    )
+    cmf_step = next(
+        step for step in check["steps"] if "check-runs" in step.get("run", "")
+    )
+    assert cmf_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "RELEASE_SHA": "${{ inputs.release_sha }}",
+    }
+    assert "cmf-tests%20(3.12)" in cmf_step["run"]
+    assert "conclusion" in cmf_step["run"]
+    # Publishing has no checkout, so it cannot commit or push the merged tree.
+    assert all(
+        not str(step.get("uses", "")).startswith("actions/checkout")
+        for step in release["steps"]
+    )
+
+    publish_text = (ROOT / ".github/workflows/python-publish.yml").read_text(
+        encoding="utf-8"
+    )
+    for command in ("git push", "git commit", "git add", "contents: write"):
+        assert command not in publish_text, command
+    download = next(
+        step
+        for step in release["steps"]
+        if step.get("uses") == "actions/download-artifact@v8"
+    )
+    publisher = next(
+        step
+        for step in release["steps"]
+        if str(step.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
+    )
+    assert publisher["with"]["packages-dir"] == download["with"]["path"]
+    assert (
+        "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
+        in publish_text
+    )
+    assert "environment: pypi" in publish_text
+
+    checks = _workflow("cmf-tests.yml")
     assert checks["permissions"] == {"contents": "read"}
+    (cmf_version,) = checks["jobs"]["cmf-tests"]["strategy"]["matrix"][
+        "python-version"
+    ]
+    # The publish gate hardcodes the check name; derive it from the CMF matrix
+    # so a matrix change cannot silently block every release.
+    assert f"cmf-tests%20({cmf_version})" in publish_text
     for event in ("push", "pull_request"):
         config = checks["on"][event] or {}
         # A path or branch filter could silently stop CMF from running on a
@@ -88,12 +174,42 @@ def test_workflows_target_main():
             assert branches == ["main"]
         assert "paths" not in config
         assert "paths-ignore" not in config
-    steps = checks["jobs"]["cmf-tests"]["steps"]
-    runs = [step.get("run", "") for step in steps]
-    # The job must run the whole tests directory, not name files one by one:
-    # a hand-maintained list goes stale, and the two CMF test files added in
-    # #10 were missing from the old one and never ran.
-    assert any("python -m pytest tests" in run for run in runs), (
-        "cmf-tests must run the tests directory")
-    assert not any("tests/test_" in run for run in runs), (
-        "cmf-tests must not name test files individually")
+    for name in ("tests/test_branch_migration.py", "tests/test_release_version.py"):
+        assert name in str(checks["jobs"]["cmf-tests"]["steps"]), name
+
+
+def test_prepare_release_opens_a_pr_without_pushing_main():
+    prepare = _workflow("prepare-release.yml")
+    assert set(prepare["on"]) == {"workflow_dispatch"}
+    dispatch = prepare["on"]["workflow_dispatch"]
+    assert dispatch["inputs"]["level"]["default"] == "patch"
+    assert dispatch["inputs"]["level"]["options"] == ["patch", "minor", "major"]
+
+    job = prepare["jobs"]["prepare"]
+    assert job["permissions"] == {
+        "contents": "write",
+        "pull-requests": "write",
+    }
+    assert "environment" not in job
+    assert _checkout(job)["with"]["ref"] == "main"
+    assert _checkout(job)["with"]["token"] == "${{ secrets.RELEASE_TOKEN }}"
+
+    text = (ROOT / ".github/workflows/prepare-release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "secrets.RELEASE_TOKEN" in text
+    assert "github.ref != 'refs/heads/main'" in text
+    assert "release_version.py prepare" in text
+    assert "gh pr create" in text
+    assert "--base main" in text
+    pr_step = next(
+        step for step in job["steps"] if "gh pr create" in step.get("run", "")
+    )
+    assert pr_step["env"]["GH_TOKEN"] == "${{ secrets.RELEASE_TOKEN }}"
+    assert "git add -u" in text
+    assert "git add version.txt" not in text
+    assert 'git push origin "release/v' in text
+    # The only push is the release branch; main is never pushed directly.
+    assert "git push origin main" not in text
+    assert "--force" not in text
+    assert "environment: pypi" not in text

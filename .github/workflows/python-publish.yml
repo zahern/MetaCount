@@ -1,12 +1,17 @@
 name: Build and Publish to PyPI
 
-# Normal pushes build and verify only. Publishing is a separate manual action:
-# the publish job is skipped on push and waits for the pypi environment
-# approval when the workflow is dispatched manually.
+# Pushes build and verify only.  Publishing is a separate manual dispatch that
+# checks out the merged version-bump commit and waits for the pypi environment
+# approval.  This workflow never writes to the repository.
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full 40-character SHA of the merged version-bump commit on main
+        required: true
+        type: string
 
 jobs:
   build:
@@ -16,95 +21,41 @@ jobs:
       contents: read
 
     steps:
+      - name: Require a dispatch from main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Dispatch this workflow from main; another ref would not run the release checks reviewed on main."
+          exit 1
+
       - uses: actions/checkout@v7
+        with:
+          # Publish exactly the merged commit, not a later main tip.
+          ref: ${{ inputs.release_sha || github.sha }}
 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
 
-      - name: Compute next version
-        run: |
-          python - <<'EOF'
-          import json
-          import re
-          import urllib.request
-          from pathlib import Path
-
-          # The wheel version comes from version.txt (root pyproject
-          # [tool.setuptools.dynamic]); the runtime __version__ comes from
-          # metacountregressor/_version.py.  Both must move together, so read
-          # both, never lower either one, and never reuse a PyPI version.
-          version_pattern = r'__version__\s*=\s*"(\d+)\.(\d+)\.(\d+)"'
-          runtime_file = Path("metacountregressor/_version.py")
-          runtime_match = re.search(
-              version_pattern,
-              runtime_file.read_text(encoding="utf-8-sig"),
-          )
-          if not runtime_match:
-              raise SystemExit(f"Could not parse a version from {runtime_file}")
-          runtime_version = tuple(int(part) for part in runtime_match.groups())
-
-          wheel_file = Path("version.txt")
-          wheel_text = wheel_file.read_text(encoding="utf-8-sig").strip()
-          if not re.fullmatch(r"\d+\.\d+\.\d+", wheel_text):
-              raise SystemExit(f"Could not parse a version from {wheel_file}")
-          wheel_version = tuple(int(part) for part in wheel_text.split("."))
-
-          repo_version = max(runtime_version, wheel_version)
-
-          try:
-              with urllib.request.urlopen(
-                  "https://pypi.org/pypi/metacountregressor/json", timeout=20
-              ) as response:
-                  pypi_version = tuple(
-                      int(part)
-                      for part in json.load(response)["info"]["version"].split(".")
-                  )
-          except Exception as exc:
-              print(f"PyPI lookup failed ({exc}); using the repo version")
-              pypi_version = repo_version
-
-          base = max(repo_version, pypi_version)
-          new_version = f"{base[0]}.{base[1]}.{base[2] + 1}"
-          runtime_file.write_text(
-              f'__version__ = "{new_version}"\n', encoding="utf-8"
-          )
-          wheel_file.write_text(new_version + "\n", encoding="utf-8")
-          print(
-              f"Version bumped: runtime {'.'.join(map(str, runtime_version))}, "
-              f"wheel {'.'.join(map(str, wheel_version))} -> {new_version}"
-          )
-          EOF
+      - name: Check the version files agree
+        run: python scripts/release_version.py check-repo
 
       - run: |
           python -m pip install --upgrade pip
-          pip install build
+          pip install build twine
 
       - run: python -m build
 
-      - name: Verify built wheel version
-        run: |
-          python - <<'EOF'
-          from pathlib import Path
+      - name: Check the built wheel matches version.txt
+        run: python scripts/release_version.py check-wheel dist/*.whl
 
-          expected = Path("version.txt").read_text(encoding="utf-8").strip()
-          wheels = {path.name.split("-")[1] for path in Path("dist").glob("*.whl")}
-          if wheels != {expected}:
-              raise SystemExit(
-                  f"Built wheel versions {sorted(wheels)} do not match version.txt {expected}"
-              )
-          print(f"Built wheel version: {expected}")
-          EOF
+      - run: python -m twine check dist/*
 
       - uses: actions/upload-artifact@v7
         with:
           name: package
           retention-days: 30
           if-no-files-found: error
-          path: |
-            dist/
-            version.txt
-            metacountregressor/_version.py
+          path: dist/
 
   verify-artifact:
     needs: build
@@ -117,50 +68,76 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: package
-          path: artifact
+          path: artifact/dist
 
-      - name: Verify artifact handoff
+      - name: Verify the artifact names agree
         run: |
           python3 - <<'EOF'
           import re
           from pathlib import Path
 
-          version = Path("artifact/version.txt").read_text(encoding="utf-8").strip()
-          runtime = re.search(
-              r'__version__\s*=\s*"([^"]+)"',
-              Path("artifact/metacountregressor/_version.py").read_text(
-                  encoding="utf-8-sig"
-              ),
-          )
-          if not runtime or runtime.group(1) != version:
-              raise SystemExit(
-                  "Downloaded version files disagree: version.txt="
-                  f"{version}, _version.py={runtime.group(1) if runtime else 'missing'}"
-              )
           dist = Path("artifact/dist")
-          wheels = {
-              path.name.split("-")[1]
-              for path in dist.glob("*.whl")
+          wheel_files = list(dist.glob("*.whl"))
+          sdist_files = list(dist.glob("*.tar.gz"))
+          if len(wheel_files) != 1 or len(sdist_files) != 1:
+              raise SystemExit(
+                  "Expected exactly one wheel and one sdist; found "
+                  f"{len(wheel_files)} wheel(s) and {len(sdist_files)} sdist(s)"
+              )
+          wheels = {path.name.split("-")[1] for path in wheel_files}
+          sdists = {
+              path.name.removeprefix("metacountregressor-").removesuffix(".tar.gz")
+              for path in sdist_files
           }
-          if wheels != {version}:
+          if wheels != sdists:
               raise SystemExit(
-                  f"Downloaded wheel versions {sorted(wheels)} do not match "
-                  f"version.txt {version}"
+                  f"Wheel and sdist versions disagree: {sorted(wheels)}, "
+                  f"{sorted(sdists)}"
               )
-          expected_sdist = f"metacountregressor-{version}.tar.gz"
-          sdists = {path.name for path in dist.glob("*.tar.gz")}
-          if sdists != {expected_sdist}:
-              raise SystemExit(
-                  f"Expected only {expected_sdist}; found {sorted(sdists)}"
-              )
-          print(
-              f"Artifact handoff verified: {version} "
-              f"({sorted(wheels)}, {expected_sdist})"
-          )
+          version = wheels.pop()
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"Unparseable version in artifact names: {version!r}")
+          print(f"Artifact verified: metacountregressor {version}")
           EOF
 
+  release-check:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      checks: read
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_sha }}
+          fetch-depth: 0
+
+      - name: Require the merged version-bump commit from main
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          python3 scripts/release_version.py check-release-commit --sha "$RELEASE_SHA"
+
+      - name: Check the version is unpublished
+        run: python3 scripts/release_version.py check-publish
+
+      - name: Require CMF to have passed on the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          api="repos/${GITHUB_REPOSITORY}/commits/${RELEASE_SHA}/check-runs?check_name=cmf-tests%20(3.12)&filter=latest"
+          if ! gh api "${api}" --jq '.check_runs[0].conclusion // empty' | grep -qx success; then
+            echo "::error::CMF has not passed on ${RELEASE_SHA}; wait for CMF tests / cmf-tests (3.12) and re-dispatch."
+            exit 1
+          fi
+
   publish:
-    needs: [build, verify-artifact]
+    needs: [build, verify-artifact, release-check]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: pypi
@@ -171,69 +148,51 @@ jobs:
       queue: max
 
     permissions:
-      contents: write
+      contents: read
 
     steps:
-      - uses: actions/checkout@v7
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
       - uses: actions/download-artifact@v8
         with:
           name: package
-          path: artifact
-
-      - name: Restore the built version files
-        run: |
-          cp artifact/version.txt version.txt
-          cp artifact/metacountregressor/_version.py metacountregressor/_version.py
+          path: artifact/dist
 
       - name: Check the artifact version is still unpublished
         run: |
           python3 - <<'EOF'
           import json
-          import re
           import urllib.request
           from pathlib import Path
 
-          version = Path("version.txt").read_text(encoding="utf-8").strip()
-          runtime = re.search(
-              r'__version__\s*=\s*"([^"]+)"',
-              Path("metacountregressor/_version.py").read_text(encoding="utf-8-sig"),
-          )
-          if not runtime or runtime.group(1) != version:
+          dist = Path("artifact/dist")
+          wheel_files = list(dist.glob("*.whl"))
+          sdist_files = list(dist.glob("*.tar.gz"))
+          if len(wheel_files) != 1 or len(sdist_files) != 1:
               raise SystemExit(
-                  "Restored version files disagree: version.txt="
-                  f"{version}, _version.py={runtime.group(1) if runtime else 'missing'}"
+                  "Artifact does not contain exactly one wheel and one sdist: "
+                  f"{len(wheel_files)} wheel(s), {len(sdist_files)} sdist(s)"
               )
+          versions = {path.name.split("-")[1] for path in wheel_files}
+          versions |= {
+              path.name.removeprefix("metacountregressor-").removesuffix(".tar.gz")
+              for path in sdist_files
+          }
+          if len(versions) != 1:
+              raise SystemExit(
+                  f"Artifact version names disagree: {sorted(versions)}"
+              )
+          version = versions.pop()
           with urllib.request.urlopen(
               "https://pypi.org/pypi/metacountregressor/json", timeout=20
           ) as response:
               current = json.load(response)["info"]["version"]
-          print(f"artifact version: {version}; PyPI version: {current}")
           as_tuple = lambda value: tuple(int(part) for part in value.split("."))
+          print(f"artifact version: {version}; PyPI version: {current}")
           if as_tuple(version) <= as_tuple(current):
               raise SystemExit(
                   f"Artifact version {version} is not newer than PyPI {current}; "
-                  "aborting before the version bump."
+                  "refusing to publish."
               )
           EOF
-
-      - name: Check the checkout is still the tip of main
-        run: |
-          git fetch origin main
-          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
-            echo "::error::main advanced after this run started; re-run the latest workflow instead of publishing this artifact."
-            exit 1
-          fi
-
-      - name: Commit version bump
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add version.txt metacountregressor/_version.py
-          git commit -m "chore: bump version"
-          git push
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
