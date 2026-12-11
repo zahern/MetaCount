@@ -36,31 +36,133 @@ branch was deleted or newly created for this audit.
    succeeds, after re-fetching both refs. If master moved, review its new
    commits and reconcile them first. This establishes that master has no
    commits missing from main; it does not review other archived work.
-4. The PyPI workflow builds and verifies on pushes to `main`; pushes made
-   with `GITHUB_TOKEN` do not start a new run. The `publish` job is conditional
-   on a manual `workflow_dispatch` from `main`.
-   Its `build` job builds and uploads the artifact; `verify-artifact`
-   downloads and checks the wheel, sdist and version files; on a manual run
-   the `publish` job then waits for approval from the `pypi` environment.
-   Reject the deployment for a build-only handoff test. If `main` advances
-   while a run waits for approval, that run stops before the bump; re-run the
-   latest workflow instead. A normal push or the migration merge cannot
-   release; dispatch only after review. Do not add a skip marker to a normal
-   push that must run CMF. Decide on a reviewed release process
-   compatible with branch protection before enabling it; requiring PRs or
-   status checks without an appropriate release process will block the
-   publish job's direct version push.
-5. Once migration and CI are verified, set `main` as the default branch in
-   GitHub settings. Protect `main`, require pull requests and the
-   `CMF tests / cmf-tests (3.12)` check (confirm its exact displayed name in
-   GitHub), and restrict direct pushes and force pushes. The publish job pushes
-   its version bump directly with the default `GITHUB_TOKEN`; GitHub suppresses
-   workflow runs for pushes made with that token, and the token cannot bypass
-   protection. Before enabling these rules, either configure a ruleset with a
-   dedicated GitHub App token (the job must mint and use that token instead of
-   `GITHUB_TOKEN`), or change the bump to a pull request
-   (the required check now runs on it); otherwise the push will be rejected.
-   Confirm the rule applies to the
-   intended actors and that checks appear on a test PR.
+4. Releases move through two workflows, and neither writes `main` directly.
+   `Prepare release` (manual dispatch) reads both version files, requires them
+   to agree and to equal the PyPI version, bumps them on `release/vX.Y.Z`, and
+   opens a PR with `RELEASE_TOKEN`; set it as the rollout checklist describes.
+   A PR opened with `GITHUB_TOKEN` does not start CMF automatically. The PR
+   runs CMF and the full-package wheel check; merge it only after both pass. If `main` is already ahead of PyPI,
+   prepare refuses to bump again so no version is skipped; publish the pending
+   version first.
+   `Build and Publish to PyPI` builds and verifies every push to `main` without
+   publishing. To release, dispatch it from `main` with `release_sha` set to the
+   full SHA of the merged version-bump commit. `release-check` confirms that SHA
+   is the latest first-parent commit on `main` that changed either version file,
+   that `cmf-tests (3.12)` and `full-package` succeeded on it, and that its version is newer than
+   PyPI, then the `pypi` environment must approve. If you dispatch before the
+   post-merge CMF and full-package runs finish, or a later push cancelled them,
+   `release-check` fails; re-run the checks for `release_sha` or wait, then
+   re-dispatch. The workflow checks out exactly `release_sha`, uploads the
+   artifact it built, and never commits or pushes. If publishing fails after
+   merge, do not prepare another bump: `main` is still the pending version, so
+   re-dispatch with the same `release_sha`. Do not add a skip marker to a
+   normal push that must run CMF.
+   `full-package` builds the wheel and sdist, runs
+   Twine and the built-wheel version check, installs the wheel in a clean
+   Python 3.11 environment outside the checkout, and runs
+   `scripts/verify_installed_package.py` for count, CMF, duration, linear,
+   Tobit, survival, multivariate, latent-class, Bayesian and HPC imports. It
+   uploads the `package` and `test-report` artifacts.
+5. Once these workflows are verified on `main`, add the `main` ruleset from
+   the rollout checklist below. Do not add a bypass for the release workflows:
+   the version bump must arrive through its PR, and the publish workflow has no
+   repository write access. Confirm the rule applies to the intended actors and
+   that checks appear on a test PR.
 
 No default-branch or protection settings are changed by this migration PR.
+The rollout below is manual and starts only after this PR merges.
+
+## Rollout checklist
+
+### 1. Set the `RELEASE_TOKEN` secret
+
+- [ ] Create a fine-grained personal access token owned by an account with
+      write access to this repository, scoped to **Only select repositories ->
+      zahern/MetaCount**.
+- [ ] Grant exactly **Contents: Read and write** and **Pull requests: Read and
+      write**. These cover the checkout, the push of `release/vX.Y.Z`, and
+      `gh pr create`; no `Actions`, `Workflows`, or `Administration` permission
+      is needed (`Metadata: Read` is implicit).
+- [ ] Add it as the Actions **repository** secret `RELEASE_TOKEN` (Settings ->
+      Secrets and variables -> Actions); the prepare job has no environment,
+      so an environment secret would not reach it. Use a fine-grained PAT with
+      a valid expiry. An empty secret stops at "Require RELEASE_TOKEN";
+      missing scopes fail at checkout, the branch push, or `gh pr create`.
+
+### 2. Prepare and merge one bump
+
+`release-check` needs a real merged bump, and `prepare` needs `main` to match
+PyPI (1.0.227 at audit time).
+
+- [ ] Actions -> **Prepare release** -> **Run workflow**, branch `main`, level
+      `patch`. The run must push only `release/vX.Y.Z`, open `Release X.Y.Z`
+      against `main`, and change only `version.txt` and
+      `metacountregressor/_version.py`.
+- [ ] Confirm the PR shows `cmf-tests (3.12)` and `full-package` and that both pass, then merge it with a
+      merge commit or squash; never push directly to `main`. Do not add a
+      `[skip ci]`-style marker to the bump or merge commit.
+- [ ] Fetch, then read the SHA exactly as `release-check` will:
+
+      ```bash
+      git fetch --no-tags origin main:refs/remotes/origin/main
+      git log --first-parent -1 --format=%H origin/main -- \
+        version.txt metacountregressor/_version.py
+      ```
+
+      Wait for `cmf-tests (3.12)` and `full-package` to succeed on it: wait if either is still
+      running, and re-run CMF for that SHA if it was cancelled.
+
+### 3. Build-only dispatch
+
+- [ ] Confirm `pypi` requires a reviewer and the dispatcher can approve: the
+      reviewer list includes them with **Prevent self-review** off, or includes
+      a second reviewer. Do not bypass the environment as an administrator.
+- [ ] If no reviewer exists, add one before continuing; this test must never
+      run without an approval gate.
+- [ ] Actions -> **Build and Publish to PyPI** -> **Run workflow**, branch
+      `main`, `release_sha` = the full 40-character SHA from step 2. CLI:
+      `gh workflow run "Build and Publish to PyPI" --ref main -f release_sha='<sha>'`
+- [ ] Confirm `build` checks out `<sha>`, `verify-artifact` passes, and
+      `release-check` passes. That check requires `<sha>` to be the latest
+      first-parent commit on `main` touching either version file,
+      `cmf-tests (3.12)` and `full-package` to be `success` on `<sha>`, and the version to be
+      newer than PyPI.
+- [ ] Confirm `publish` is waiting for approval on `pypi`, then **Review
+      deployments** -> select `pypi` -> **Reject**. A rejected run is the
+      expected result of this test.
+- [ ] Confirm no PyPI upload and no repository write: PyPI's JSON still
+      reports the previous version, and `git ls-remote origin` is unchanged
+      from just before the dispatch (no new commit, tag, or branch). `publish`
+      has no checkout and only `contents: read`.
+- [ ] Confirm the `Build and Publish to PyPI` run for a normal push to `main`
+      has successful `build` and `verify-artifact` jobs and skipped
+      `release-check` and `publish` jobs.
+
+After the test, re-dispatch the same `<sha>` and approve `pypi` to release; do
+not prepare another bump (`main` is already newer than PyPI).
+
+### 4. `main` ruleset
+
+Add this last, after steps 1-3 behave as expected, so a broken workflow is not
+locked in.
+
+- [ ] Settings -> Rules -> Rulesets -> **New ruleset** -> **New branch
+      ruleset**; name it `main`. `main` is already the default branch; leave
+      Settings -> General unchanged.
+- [ ] Set **Enforcement status: Active** and leave the **Bypass list empty**.
+      Do not bypass for the release workflows or your account: the bump must
+      merge through its PR, and publishing has no repository write access.
+- [ ] Target branches: **Add a target** -> **Include by pattern** -> `main`.
+- [ ] Enable **Restrict deletions** and **Block force pushes**.
+- [ ] Enable **Require a pull request before merging** with **Required
+      approvals: 0**. Do not set 1 unless a second maintainer will review;
+      GitHub does not count self-approval, so 1 would block a solo maintainer.
+- [ ] Leave **Require linear history** off; it forbids the merge commits that
+      the migration and release flow allow.
+- [ ] Enable **Require status checks to pass**, add `cmf-tests (3.12)` and
+      `full-package` from
+      **GitHub Actions** (listed under `CMF tests`), and enable **Require
+      branches to be up to date before merging**.
+- [ ] **Create**, then open a throwaway PR to `main` and confirm it shows the
+      PR requirement, the `cmf-tests (3.12)` and `full-package` checks, and no bypass for your
+      account.

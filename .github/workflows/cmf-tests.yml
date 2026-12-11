@@ -58,6 +58,77 @@ jobs:
       # "test.py"]), so a new test file is picked up here without editing this
       # workflow. The list this replaced had already gone stale: the two CMF
       # test files added in #10 were missing from it and never ran.
+      - name: Collect tests
+        run: python -m pytest --collect-only -q
+
       - name: Run tests
         run: |
-          python -m pytest tests -q --durations=10
+          mkdir -p "$RUNNER_TEMP/reports"
+          python -m pytest tests -ra -q --durations=10 --junitxml="$RUNNER_TEMP/reports/pytest.xml"
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-report
+          path: ${{ runner.temp }}/reports/pytest.xml
+          if-no-files-found: warn
+
+  full-package:
+    runs-on: ubuntu-latest
+    # Build and installation smoke on the oldest supported line. The full
+    # suite runs on 3.12 because the current JAX 0.12 line requires it; this
+    # job catches wheel, dependency and import problems without repeating
+    # the slow suite.
+    timeout-minutes: 45
+
+    permissions:
+      contents: read
+
+    env:
+      JAX_PLATFORMS: cpu
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build twine
+
+      - name: Build wheel and sdist
+        run: python -m build
+
+      - name: Validate package metadata
+        run: python -m twine check dist/*
+
+      - name: Check the built wheel matches version.txt
+        run: python scripts/release_version.py check-wheel dist/*.whl
+
+      - name: Install the wheel and Bayesian extra in a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --upgrade pip
+          wheel=$(ls dist/*.whl)
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install "${wheel}[bayesian]"
+
+      - name: Smoke-test installed package outside the repo
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/wheel-venv/bin/python" "$GITHUB_WORKSPACE/scripts/verify_installed_package.py"
+
+      - name: Upload package artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 14
