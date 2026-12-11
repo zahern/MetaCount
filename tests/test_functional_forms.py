@@ -125,6 +125,24 @@ def test_poisson_bic_screen_uses_corrected_square_centering():
     )
 
 
+def test_poisson_bic_screen_ranks_square_for_strong_quadratic_effect():
+    rng = np.random.default_rng(2026)
+    x = rng.uniform(-2.0, 2.0, size=400)
+    y = rng.poisson(np.exp(0.5 + 1.2 * x ** 2))
+    frame = pd.DataFrame({"x": x})
+
+    table = poisson_bic_screen(
+        frame,
+        "x",
+        y,
+        forms=("log1p", "sqrt", "square", "arcsinh"),
+        include_hinge=False,
+    )
+
+    assert next(iter(table)) == "square"
+    assert table["square"]["beta"][1] > 0.0
+
+
 @pytest.mark.parametrize("missing_column", ["x", "z"])
 def test_expand_interactions_centres_identity_and_missing_product(
     missing_column,
