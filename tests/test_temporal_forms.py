@@ -355,6 +355,78 @@ def test_lags_only_use_past_outcomes():
     ].item() == 999.0
 
 
+def test_lags_stop_at_issue_time():
+    frame = pd.DataFrame({
+        "unit": ["U1"] * 6,
+        "time": np.arange(6, dtype=float),
+        "issue_time": [2.0] * 6,
+        "y": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+    })
+    out, columns, metadata = lagged_features(
+        frame,
+        unit_col="unit",
+        time_col="time",
+        columns=("y",),
+        lags=(1, 2),
+        rolling_windows=(3,),
+        issue_time_col="issue_time",
+    )
+    assert columns == ["y__lag1", "y__lag2", "y__roll3"]
+    by_time = out.set_index("time")
+    assert by_time.loc[3.0, "y__lag1"] == 30.0
+    assert np.isnan(by_time.loc[4.0, "y__lag1"])
+    assert by_time.loc[4.0, "y__lag2"] == 30.0
+    assert by_time.loc[3.0, "y__roll3"] == 20.0
+    assert np.isnan(by_time.loc[4.0, "y__roll3"])
+    assert metadata["issue_time_checked"] is True
+    assert metadata["issue_time_missing"] == 0
+
+
+def test_lags_use_each_rows_issue_time():
+    frame = pd.DataFrame({
+        "unit": ["U1"] * 6 + ["U2"] * 6,
+        "time": list(np.arange(6, dtype=float)) * 2,
+        "issue_time": [2.0] * 6 + [3.0] * 6,
+        "y": list(np.arange(10.0, 16.0)) + list(np.arange(20.0, 26.0)),
+    })
+    out, _, _ = lagged_features(
+        frame,
+        unit_col="unit",
+        time_col="time",
+        columns=("y",),
+        lags=(1,),
+        issue_time_col="issue_time",
+    )
+    u1 = out[out["unit"] == "U1"].set_index("time")
+    u2 = out[out["unit"] == "U2"].set_index("time")
+    assert u1.loc[3.0, "y__lag1"] == 12.0
+    assert np.isnan(u1.loc[4.0, "y__lag1"])
+    assert u2.loc[4.0, "y__lag1"] == 23.0
+
+
+def test_relative_time_lags_use_clock_axis_for_issue_cutoff():
+    frame = pd.DataFrame({
+        "unit": ["U1"] * 6,
+        "rel": np.arange(6, dtype=float),
+        "clock": 1000.0 + 10.0 * np.arange(6, dtype=float),
+        "issue_time": [1015.0] * 6,
+        "y": np.arange(10.0, 16.0),
+    })
+    design = build_temporal_forms(frame, TemporalFormsConfig(
+        time_col="rel",
+        include_phase=False,
+        issue_time_col="issue_time",
+        lag_unit_col="unit",
+        lag_time_col="clock",
+        lag_columns=("y",),
+        lags=(1,),
+        check_rank=False,
+    ))
+    by_rel = design.frame.set_index("rel")
+    assert by_rel.loc[2.0, "y__lag1"] == 11.0
+    assert np.isnan(by_rel.loc[3.0, "y__lag1"])
+
+
 def test_duplicate_unit_time_keys_are_rejected():
     frame = _lag_frame()
     frame = pd.concat([frame, frame.iloc[[0]]], ignore_index=True)
@@ -415,6 +487,78 @@ def test_directed_upstream_lag_does_not_read_downstream():
     assert same_bucket.frame.loc[
         (same_bucket.frame["unit"] == "B") & (same_bucket.frame["time"] == 1), "y__upstream"
     ].item() == 1.0
+
+
+def _two_unit_panel():
+    records = []
+    for time in range(6):
+        records.append({
+            "unit": "A", "time": float(time), "issue_time": 2.0, "y": float(time)
+        })
+        records.append({
+            "unit": "B", "time": float(time), "issue_time": 2.0,
+            "y": 100.0 + time,
+        })
+    return pd.DataFrame(records)
+
+
+def test_spatial_lags_stop_at_issue_time():
+    frame = _two_unit_panel()
+    out, columns, metadata = spatial_lag_features(
+        frame,
+        unit_col="unit",
+        time_col="time",
+        columns=("y",),
+        upstream={"B": ["A"]},
+        lags=(1,),
+        issue_time_col="issue_time",
+    )
+    assert columns == ["y__upstream_lag1"]
+    b_rows = out[out["unit"] == "B"].set_index("time")
+    assert b_rows.loc[3.0, "y__upstream_lag1"] == 2.0
+    assert np.isnan(b_rows.loc[4.0, "y__upstream_lag1"])
+    assert metadata["issue_time_checked"] is True
+
+    same, same_columns, _ = spatial_lag_features(
+        frame,
+        unit_col="unit",
+        time_col="time",
+        columns=("y",),
+        upstream={"B": ["A"]},
+        lags=(0,),
+        include_same_bucket=True,
+        issue_time_col="issue_time",
+    )
+    assert same_columns == ["y__upstream"]
+    same_b_rows = same[same["unit"] == "B"].set_index("time")
+    assert same_b_rows.loc[2.0, "y__upstream"] == 2.0
+    assert np.isnan(same_b_rows.loc[3.0, "y__upstream"])
+
+
+def test_build_temporal_forms_enforces_issue_time_for_causal_features():
+    frame = _two_unit_panel()
+    design = build_temporal_forms(frame, TemporalFormsConfig(
+        time_col="time",
+        include_phase=False,
+        issue_time_col="issue_time",
+        lag_unit_col="unit",
+        lag_columns=("y",),
+        lags=(1,),
+        spatial_unit_col="unit",
+        spatial_columns=("y",),
+        spatial_upstream={"B": ["A"]},
+        spatial_lags=(1,),
+        check_rank=False,
+    ))
+    assert "y__lag1" in design.columns
+    assert "y__upstream_lag1" in design.columns
+    b_rows = design.frame[design.frame["unit"] == "B"].set_index("time")
+    assert b_rows.loc[3.0, "y__lag1"] == 102.0
+    assert np.isnan(b_rows.loc[4.0, "y__lag1"])
+    assert b_rows.loc[3.0, "y__upstream_lag1"] == 2.0
+    assert np.isnan(b_rows.loc[4.0, "y__upstream_lag1"])
+    assert design.metadata["lags"]["issue_time_checked"] is True
+    assert design.metadata["spatial_lags"]["issue_time_checked"] is True
 
 
 def test_spatial_map_rejects_self_loops_and_unknown_units():
