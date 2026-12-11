@@ -125,6 +125,7 @@ def test_workflows_target_main():
         "RELEASE_SHA": "${{ inputs.release_sha }}",
     }
     assert "cmf-tests%20(3.12)" in cmf_step["run"]
+    assert "full-package" in cmf_step["run"]
     assert "conclusion" in cmf_step["run"]
     # Publishing has no checkout, so it cannot commit or push the merged tree.
     assert all(
@@ -220,3 +221,30 @@ def test_prepare_release_opens_a_pr_without_pushing_main():
     assert "git push origin main" not in text
     assert "--force" not in text
     assert "environment: pypi" not in text
+
+def test_full_package_job_builds_and_smoke_tests_the_wheel():
+    checks = _workflow("cmf-tests.yml")
+    job = checks["jobs"]["full-package"]
+    assert _as_list(job["needs"]) == ["cmf-tests"]
+    assert job["permissions"] == {"contents": "read"}
+    assert int(job["timeout-minutes"]) == 45
+    steps = job["steps"]
+    runs = _run_text(job)
+    assert "python -m build" in runs
+    assert "python -m twine check dist/*" in runs
+    assert "release_version.py check-wheel dist/*.whl" in runs
+    assert "python -m venv" in runs
+    assert "dist/*.whl" in runs
+    assert 'pymc>=5,<7' in runs
+    assert "scripts/verify_installed_package.py" in runs
+    smoke = next(
+        step for step in steps if "verify_installed_package.py" in step.get("run", "")
+    )
+    assert smoke["working-directory"] == "${{ runner.temp }}"
+    assert any(step.get("uses") == "actions/upload-artifact@v7" for step in steps)
+    cmf_job = checks["jobs"]["cmf-tests"]
+    assert any(
+        step.get("uses") == "actions/upload-artifact@v7"
+        and step.get("with", {}).get("name") == "test-report"
+        for step in cmf_job["steps"]
+    )

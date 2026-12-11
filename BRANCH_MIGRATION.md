@@ -41,22 +41,28 @@ branch was deleted or newly created for this audit.
    to agree and to equal the PyPI version, bumps them on `release/vX.Y.Z`, and
    opens a PR with `RELEASE_TOKEN`; set it as the rollout checklist describes.
    A PR opened with `GITHUB_TOKEN` does not start CMF automatically. The PR
-   runs CMF; merge it only after CMF passes. If `main` is already ahead of PyPI,
+   runs CMF and the full-package wheel check; merge it only after both pass. If `main` is already ahead of PyPI,
    prepare refuses to bump again so no version is skipped; publish the pending
    version first.
    `Build and Publish to PyPI` builds and verifies every push to `main` without
    publishing. To release, dispatch it from `main` with `release_sha` set to the
    full SHA of the merged version-bump commit. `release-check` confirms that SHA
    is the latest first-parent commit on `main` that changed either version file,
-   that `cmf-tests (3.12)` succeeded on it, and that its version is newer than
+   that `cmf-tests (3.12)` and `full-package` succeeded on it, and that its version is newer than
    PyPI, then the `pypi` environment must approve. If you dispatch before the
-   post-merge CMF run finishes, or a later push cancelled that run,
-   `release-check` fails; re-run CMF for `release_sha` or wait, then
+   post-merge CMF and full-package runs finish, or a later push cancelled them,
+   `release-check` fails; re-run the checks for `release_sha` or wait, then
    re-dispatch. The workflow checks out exactly `release_sha`, uploads the
    artifact it built, and never commits or pushes. If publishing fails after
    merge, do not prepare another bump: `main` is still the pending version, so
    re-dispatch with the same `release_sha`. Do not add a skip marker to a
    normal push that must run CMF.
+   `full-package` depends on `cmf-tests`: it builds the wheel and sdist, runs
+   Twine and the built-wheel version check, installs the wheel in a clean
+   Python 3.11 environment outside the checkout, and runs
+   `scripts/verify_installed_package.py` for count, CMF, duration, linear,
+   Tobit, survival, multivariate, latent-class, Bayesian and HPC imports. It
+   uploads the `package` and `test-report` artifacts.
 5. Once these workflows are verified on `main`, add the `main` ruleset from
    the rollout checklist below. Do not add a bypass for the release workflows:
    the version bump must arrive through its PR, and the publish workflow has no
@@ -92,7 +98,7 @@ PyPI (1.0.227 at audit time).
       `patch`. The run must push only `release/vX.Y.Z`, open `Release X.Y.Z`
       against `main`, and change only `version.txt` and
       `metacountregressor/_version.py`.
-- [ ] Confirm the PR shows `cmf-tests (3.12)` and passes, then merge it with a
+- [ ] Confirm the PR shows `cmf-tests (3.12)` and `full-package` and that both pass, then merge it with a
       merge commit or squash; never push directly to `main`. Do not add a
       `[skip ci]`-style marker to the bump or merge commit.
 - [ ] Fetch, then read the SHA exactly as `release-check` will:
@@ -103,7 +109,7 @@ PyPI (1.0.227 at audit time).
         version.txt metacountregressor/_version.py
       ```
 
-      Wait for `cmf-tests (3.12)` to succeed on it: wait if it is still
+      Wait for `cmf-tests (3.12)` and `full-package` to succeed on it: wait if either is still
       running, and re-run CMF for that SHA if it was cancelled.
 
 ### 3. Build-only dispatch
@@ -119,7 +125,7 @@ PyPI (1.0.227 at audit time).
 - [ ] Confirm `build` checks out `<sha>`, `verify-artifact` passes, and
       `release-check` passes. That check requires `<sha>` to be the latest
       first-parent commit on `main` touching either version file,
-      `cmf-tests (3.12)` to be `success` on `<sha>`, and the version to be
+      `cmf-tests (3.12)` and `full-package` to be `success` on `<sha>`, and the version to be
       newer than PyPI.
 - [ ] Confirm `publish` is waiting for approval on `pypi`, then **Review
       deployments** -> select `pypi` -> **Reject**. A rejected run is the
@@ -153,9 +159,10 @@ locked in.
       GitHub does not count self-approval, so 1 would block a solo maintainer.
 - [ ] Leave **Require linear history** off; it forbids the merge commits that
       the migration and release flow allow.
-- [ ] Enable **Require status checks to pass**, add `cmf-tests (3.12)` from
+- [ ] Enable **Require status checks to pass**, add `cmf-tests (3.12)` and
+      `full-package` from
       **GitHub Actions** (listed under `CMF tests`), and enable **Require
       branches to be up to date before merging**.
 - [ ] **Create**, then open a throwaway PR to `main` and confirm it shows the
-      PR requirement, the `cmf-tests (3.12)` check, and no bypass for your
+      PR requirement, the `cmf-tests (3.12)` and `full-package` checks, and no bypass for your
       account.

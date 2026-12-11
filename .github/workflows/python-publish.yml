@@ -125,16 +125,18 @@ jobs:
       - name: Check the version is unpublished
         run: python3 scripts/release_version.py check-publish
 
-      - name: Require CMF to have passed on the release commit
+      - name: Require CMF and full-package checks on the release commit
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ inputs.release_sha }}
         run: |
-          api="repos/${GITHUB_REPOSITORY}/commits/${RELEASE_SHA}/check-runs?check_name=cmf-tests%20(3.12)&filter=latest"
-          if ! gh api "${api}" --jq '.check_runs[0].conclusion // empty' | grep -qx success; then
-            echo "::error::CMF has not passed on ${RELEASE_SHA}; wait for CMF tests / cmf-tests (3.12) and re-dispatch."
-            exit 1
-          fi
+          for check in 'cmf-tests%20(3.12)' 'full-package'; do
+            api="repos/${GITHUB_REPOSITORY}/commits/${RELEASE_SHA}/check-runs?check_name=${check}&filter=latest"
+            if ! gh api "${api}" --jq '.check_runs[0].conclusion // empty' | grep -qx success; then
+              echo "::error::Required check '${check}' has not passed on ${RELEASE_SHA}; wait for the PR checks and re-dispatch."
+              exit 1
+            fi
+          done
 
   publish:
     needs: [build, verify-artifact, release-check]
