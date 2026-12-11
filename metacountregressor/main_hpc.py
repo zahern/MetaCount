@@ -704,8 +704,15 @@ def _transform_correlated_draws(z_corr, mean, scale, dist_codes):
     return jnp.sum(betas * selector, axis=-1)
 
 
-def random_correlated(mean, chol_params, draws, K, dist_codes):
+def random_correlated(mean, chol_params, draws, K, dist_codes,
+                      row_log_scale=None):
+    """Correlated random coefficients beta_i = mean_i + D_i L v_i.
 
+    ``row_log_scale`` (N, K), when given, is the heterogeneity-in-variances
+    term omega' w_i: D_i = diag(exp(omega' w_i)) rescales each coefficient's
+    row for observation i, so Var(beta_i) = D_i L L' D_i varies across
+    observations while the correlation matrix stays common.
+    """
     L = jnp.zeros((K, K))
     tril = jnp.tril_indices(K)
     L = L.at[tril].set(chol_params)
@@ -714,11 +721,16 @@ def random_correlated(mean, chol_params, draws, K, dist_codes):
     L = L.at[diag].set(_positive_scale(L[diag]))
 
     z_corr = jnp.einsum("ij,njr->nir", L, draws)
+    scale = jnp.diag(L)
+    if row_log_scale is not None:
+        row_scale = jnp.exp(jnp.clip(row_log_scale, -12.0, 6.0))
+        z_corr = z_corr * row_scale[:, :, None]
+        scale = scale[None, :] * row_scale
 
     beta = _transform_correlated_draws(
         z_corr,
         mean,
-        jnp.diag(L),
+        scale,
         dist_codes
     )
 
@@ -846,19 +858,20 @@ def build_eta(params, data, spec: ModelSpec):
         # For correlated effects, variance heterogeneity affects the Cholesky factor
         # We apply the mean shift across observations to the log-diagonal
         chol = blocks["chol"]
-        if shift_var is not None:
-            # Average variance heterogeneity shift across observations for the Cholesky diagonal
-            shift_var_cor = jnp.mean(shift_var[:, :spec.Kr_cor], axis=0)
-            K = spec.Kr_cor
-            diag_idx = jnp.array([i * (i + 3) // 2 for i in range(K)])
-            chol = chol.at[diag_idx].add(shift_var_cor)
+        # Heterogeneity in variances must be observation-specific. The old
+        # code averaged omega'w_i over ALL observations and added that single
+        # constant to the Cholesky diagonal, so every site had the same
+        # variance (and with centred w the effect was ~0 / unidentified).
+        row_log_scale = (shift_var[:, :spec.Kr_cor]
+                         if shift_var is not None else None)
 
         beta_cor = random_correlated(
             mean_cor,
             chol,
             data["draws_cor"],
             spec.Kr_cor,
-            jnp.array([DIST_MAP[d] for d in spec.random_cor_dists])
+            jnp.array([DIST_MAP[d] for d in spec.random_cor_dists]),
+            row_log_scale=row_log_scale,
         )
 
         eta += jnp.einsum("npk,nkr->npr", data["Xr_cor"], beta_cor)
@@ -874,6 +887,11 @@ def build_eta(params, data, spec: ModelSpec):
         if gse_shift is not None:
             _shift_ind = _shift_ind + gse_shift[:, spec.Kr_cor:]
         mean_ind = blocks["mean_ind"]
+        _zm = tuple(getattr(spec, "ind_zero_mean", ()) or ())
+        if _zm and any(_zm):
+            # site-level deviations of hierarchical (group + site) random
+            # coefficients have mean zero; the group level carries the mean
+            mean_ind = mean_ind * jnp.array([0.0 if z else 1.0 for z in _zm])
         mean_ind = mean_ind[None, :] + _shift_ind
 
         sd_ind = blocks["sd_ind"]
@@ -913,21 +931,12 @@ def build_eta(params, data, spec: ModelSpec):
                 _shift_g = jnp.einsum("gk,km->gm", _Xh_group, _gamma_g)
                 mean_g = mean_g[None, :] + _shift_g
 
-        if shift_var is not None:
-            # Apply variance heterogeneity shift to grouped log-SDs
-            # Use pre-computed group-level variance heterogeneity shift
-            g_start = spec.Kr_cor + spec.Kr_ind
-            g_end = g_start + spec.Kg
-            
-            # Use pre-computed group-level shift from Xh_var_group
-            Xh_var_group = data.get("Xh_var_group")
-            if Xh_var_group is not None and Xh_var_group.shape[0] > 0 and Xh_var_group.shape[1] > 0:
-                # Xh_var_group has shape (n_groups, Kv)
-                # We need to map this to the grouped random effects
-                # The grouped effects are at position g_start:g_end in random total
-                # For simplicity, apply the same group-level shift to all grouped effects
-                if g_end <= Xh_var_group.shape[1] + g_start:
-                    sd_g = sd_g + Xh_var_group[:, :spec.Kg]
+        # NOTE: there is no estimated parameter for heterogeneity in the
+        # variances of GROUPED coefficients (gamma_var spans only the
+        # correlated + independent coefficients). The previous code added the
+        # raw covariate values in Xh_var_group straight onto the grouped
+        # log-SDs with no coefficient, which distorted the likelihood; that
+        # term is intentionally not applied.
 
         beta_g_all = transform_draws(
             data["draws_g"],
@@ -1602,6 +1611,14 @@ def build_jax_data(
     # coefficient on *centred* log(AADT) is not a random elasticity, because
     # centring adds an implied random intercept of SD = tau * mean(log AADT).
     _scaler = compute_scaler(df, _predictor_cols) if standardize else {}
+    # Random-coefficient columns are SCALED but never CENTRED: with a random
+    # slope, beta_i*(x - m)/s is a different model from beta_i*x (centring
+    # adds an implied random intercept beta_i*m/s, e.g. SD = tau*mean(lnAADT)).
+    # Scaling alone is an exact reparameterisation, so estimates map back
+    # to the caller's units and match software that uses raw columns.
+    for _rc in set(random_ind_cols) | set(random_cor_cols) | set(grouped_cols):
+        if _rc in _scaler:
+            _scaler[_rc] = (0.0, _scaler[_rc][1])
     if _scaler:
         df = apply_scaler(df, _scaler)
 
@@ -5619,11 +5636,20 @@ def unstandardize_summary_df(df_params, scaler, spec):
     df = df_params.copy()
     fixed_set = set(getattr(spec, "fixed_names", ())) - {"__INTERCEPT__"}
 
+    # Every coefficient on a centred column shifts the intercept: fixed
+    # terms AND random-parameter means (independent / correlated / grouped).
+    # Only fixed terms were corrected before, so RP models reported a biased
+    # constant (e.g. Washington Ex 16-3 RPNB: 3.24 vs 2.88).
     intercept_correction = 0.0
     for _, row in df.iterrows():
         name = row["Parameter"]
-        if name in fixed_set and name in scaler:
-            mu_k, sigma_k = scaler[name]
+        inner = None
+        if name in fixed_set:
+            inner = name
+        elif name.startswith(("cor_mean(", "mean(", "group_mean(")):
+            inner = name.split("(", 1)[1].rstrip(")")
+        if inner is not None and inner in scaler:
+            mu_k, sigma_k = scaler[inner]
             intercept_correction += float(row["Estimate"]) * mu_k / sigma_k
 
     for i, row in df.iterrows():
@@ -5658,6 +5684,17 @@ def unstandardize_summary_df(df_params, scaler, spec):
             inner = name.split("(", 1)[1].rstrip(")")
             if inner in scaler:
                 _, s = scaler[inner]
+                df.at[i, "Estimate"] = est / s
+                df.at[i, "Std.Err"] = (se / s) if not nan_se else se
+
+        elif name.startswith("chol(") and "," in name:
+            # beta_raw = beta_std / s_row, so every element of Cholesky row
+            # ``row`` (diagonal and below-diagonal alike) is divided by the
+            # scale of that row's variable. Previously chol(...) entries were
+            # left on the standardised scale.
+            row_var = name[5:-1].split(",")[0].strip()
+            if row_var in scaler:
+                _, s = scaler[row_var]
                 df.at[i, "Estimate"] = est / s
                 df.at[i, "Std.Err"] = (se / s) if not nan_se else se
 

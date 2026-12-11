@@ -24,9 +24,10 @@ Objectives (minimised)
 ----------------------
 1. composite BIC of the clusterwise pipeline (regression layer, optionally
    + Markov + hazard layers when ``enable_markov/enable_hazard``).
-2. hold-out RMSE on **log(PSI)** over the 2011--2012 test panel
-   (continuous in the genes; falls back to mean active parameter count
-   without a ``test_df``). Clusters with a non-OLS temporal code are
+2. hold-out RMSE of the response column (``psi_col``; pass log-PSI for the
+   log-scale RMSE) over the 2011--2012 test panel
+   (falls back to mean active parameter count without a ``test_df``).
+   Clusters with a non-OLS temporal code are
    predicted one-step-ahead with the observed prior level (previous
    hold-out row, else the last training row), so the temporal decision
    layer propagates into the hold-out metric too.
@@ -121,6 +122,13 @@ class PavementMultiObjectiveEvaluator:
             hazard_time_mode=hazard_time_mode,
             hazard_frailty=hazard_frailty)
         self.test_df = test_df
+        # Form gene -> allowed form ids (honours Constraints.no_form /
+        # allow_form; GP form 11 is excluded because the genome carries no
+        # expression tree).
+        self.form_choices = sorted(f for f in self.base.constraints.allowed_forms
+                                   if 0 <= int(f) < N_FORMS - 1)
+        if not self.form_choices:
+            raise ValueError("Constraints leave no searchable functional form")
         self.membership = np.asarray(membership, int)
         self.K = int(self.membership.max()) + 1
         if self.K > int(constraints.max_clusters):
@@ -165,6 +173,7 @@ class PavementMultiObjectiveEvaluator:
         # NSGA2Engine compatibility aliases
         self.vars = list(range(self.dimension))
         self.max_latent_classes = 1
+        self.allowed_roles = {}   # NSGA2Engine.optimize() queries this
 
         self._cache: Dict[tuple, np.ndarray] = {}
         self.last_eval_error = None
@@ -357,7 +366,9 @@ class PavementMultiObjectiveEvaluator:
         return rows
 
     def _holdout_logrmse(self, st, res) -> float:
-        """RMSE on log(PSI) over the hold-out panel.
+        """Hold-out RMSE on the modelled response scale (``psi_col``).
+
+        Pass log-PSI in ``psi_col`` for a log-scale RMSE.
 
         Clusters whose jointly selected error structure is non-OLS are
         predicted one-step-ahead with the observed prior level (previous
@@ -383,22 +394,24 @@ class PavementMultiObjectiveEvaluator:
             try:
                 if model == "ols":
                     X_tr, X_te, y_tr = self._designs(st_k, fit_k, k, d_te)
-                    # The hold-out metric is on log(PSI) and the regression
-                    # includes an intercept.  The old code fitted raw PSI with
-                    # no intercept and compared the result with log(PSI).
+                    # The metric is on the supplied response scale: pass
+                    # log-PSI in psi_col for a log-scale RMSE.  The regression
+                    # includes an intercept and is fitted on the same scale as
+                    # the temporal models.
                     X_tr = np.hstack([np.ones((len(X_tr), 1)), X_tr])
                     X_te = np.hstack([np.ones((len(X_te), 1)), X_te])
-                    y_tr_log = np.log(np.clip(np.asarray(y_tr, float),
-                                              1e-3, None))
-                    beta, *_ = np.linalg.lstsq(X_tr, y_tr_log, rcond=None)
+                    beta, *_ = np.linalg.lstsq(
+                        X_tr, np.asarray(y_tr, float), rcond=None)
                     pred = np.clip(X_te @ beta, -30.0, 30.0)
                 else:
                     pred = self._temporal_holdout_predict(
                         st_k, k, d_te, model, temporal_fits.get(k))
-                y_log = np.log(np.clip(d_te[self.base.psi_col]
-                                       .to_numpy(float), 1e-3, None))
-                sq_err += float(np.sum((pred - y_log) ** 2))
-                n_all += len(y_log)
+                # Score on the SAME scale the model was fitted on
+                # (``psi_col`` as supplied -- pass log-PSI for a log-scale
+                # RMSE).
+                y_obs = d_te[self.base.psi_col].to_numpy(float)
+                sq_err += float(np.sum((pred - y_obs) ** 2))
+                n_all += len(y_obs)
                 if dbg:
                     print(f"    [holdout] K{k} model={model} "
                           f"pred=[{pred.min():.2f},{pred.max():.2f}]")
@@ -467,9 +480,10 @@ class PavementMultiObjectiveEvaluator:
                 if has_prior:
                     pred[i] = py + drift + float((X_te[i] - px) @ b[1:])
                 else:
-                    # differenced coefficients carry no level information:
-                    # anchor to the observed level (pipeline convention)
-                    pred[i] = float(y_te[i])
+                    # differenced coefficients carry no level information;
+                    # anchor to the training-cluster mean level. (Using
+                    # y_te[i] here leaked the hold-out target.)
+                    pred[i] = float(np.mean(y_tr))
             elif model == "nur":
                 if has_prior:
                     pred[i] = nur_rho * py + (1.0 - nur_rho) * nur_mu \
@@ -491,7 +505,6 @@ class PavementMultiObjectiveEvaluator:
             if len(h) > 2:
                 del h[:-2]
 
-        pred = np.clip(pred, -30.0, 30.0)
         out = np.empty(len(d_te), dtype=float)
         out[order] = pred
         return out
@@ -505,7 +518,7 @@ class _PavementOperator:
         self.evaluator = evaluator
         self.mut_rate = mut_rate
 
-    def generate(self, pop, i, gen, max_iter):
+    def generate(self, pop, i, gen, max_iter, **_engine_kwargs):
         hi = _genome_high(self.evaluator)
         a = pop[np.random.randint(len(pop))]
         b = pop[np.random.randint(len(pop))]
