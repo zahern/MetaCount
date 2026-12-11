@@ -4,3 +4,14 @@ recursive-include metacountregressor/metacountregressor/data *.csv
 recursive-include metacountregressor/metacountregressor/templates *.ipynb
 recursive-include metacountregressor/data *.csv
 recursive-include metacountregressor/examples *.py *.md
+
+# Keep generated, test, research and metadata trees out of the sdist.
+prune tests
+prune research
+prune metacountregressor/build
+prune metacountregressor/application_gui
+prune metacountregressor/tests
+prune metacountregressor/legacy_old_do_not_use
+prune metacountregressor.egg-info
+global-exclude __pycache__
+global-exclude *.py[cod]

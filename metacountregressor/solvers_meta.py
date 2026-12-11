@@ -89,7 +89,7 @@ class JAXMLE(ObjectiveFunction):
             return 0.0, b_gam
 
         def handle_other(_):
-            # dispersion not 1,2,4 â†’ do nothing
+            # dispersion not 1,2,4 → do nothing
             return penalty, b_gam
 
         # --- main dispersion conditional ---
@@ -389,7 +389,7 @@ class JAXMLE(ObjectiveFunction):
     def nbinom_pmf_batched(self, y, mu, alpha):
         """
         Negative binomial PMF P(Y=y) = Î“(y+r)/(Î“(r)Î“(y+1)) * (p^r)*(1-p)^y
-        where mean = Î¼, var = Î¼ + Î±Î¼Â², r = 1/Î±, p = r/(r+Î¼)
+        where mean = Î¼, var = Î¼ + Î±Î¼², r = 1/Î±, p = r/(r+Î¼)
         """
         r = 1.0 / jnp.maximum(alpha, 1e-10)
         p = r / (r + mu)
@@ -469,7 +469,7 @@ class JAXMLE(ObjectiveFunction):
 
         # Build a switchable table for the dispersion cases
         proba_r_log = lax.switch(
-            dispersion,  # integer 0â€“4
+            dispersion,  # integer 0–4
             [
                 partial(poisson_case, (y, eVi, disp)),
                 partial(nb_case_pt, (y, eVi, disp))
@@ -480,7 +480,7 @@ class JAXMLE(ObjectiveFunction):
 
         # Combine panels appropriately
         if self.panels is None:
-            # Multiply across P panels â†’ (N, R)
+            # Multiply across P panels → (N, R)
             proba_panel_prod = jnp.prod(proba_r, axis=1)
         else:
             proba_panel_prod = self._prob_product_across_panels(proba_r, self.panel_info)
@@ -843,7 +843,7 @@ class JAXMLE(ObjectiveFunction):
         proba_safe = jnp.clip(proba_per_draw, eps, 1.0)
 
         # self._prob_product_against_panels()
-#        jax.debug.print(f"âš ï¸ Nonâ€‘finite loglik detected at step: {betas}", x=proba_safe)
+#        jax.debug.print(f"⚠️ Non‑finite loglik detected at step: {betas}", x=proba_safe)
         # print(top_stats)
         loglik_i_d= jnp.log(proba_safe)
         loglik_i = jnp.mean(loglik_i_d, axis = 1)
@@ -851,7 +851,7 @@ class JAXMLE(ObjectiveFunction):
         loglik = jnp.sum(loglik_i)
         jax.debug.print("loglik = {}", loglik)
         #if not jnp.isfinite(loglik):
-      #  jax.debug.print(f"âš ï¸ Nonâ€‘finite loglik detected at step: {betas}", x=loglik)
+      #  jax.debug.print(f"⚠️ Non‑finite loglik detected at step: {betas}", x=loglik)
         loglik = jnp.clip(loglik, log_lik_min, log_lik_max)
         if self.power_up_ll:
             penalty += self.regularise_l2(betas)
@@ -923,7 +923,7 @@ class JAXMLE(ObjectiveFunction):
         corr_indices = []
         chol_count = 0
 
-        # NOTE: small loop â€” fine outside jit; can be replaced with vmap if needed
+        # NOTE: small loop — fine outside jit; can be replaced with vmap if needed
         for ii, var in enumerate(varnames):
             is_correlated = var in self.none_handler(self.rdm_cor_fit)
 
@@ -1007,7 +1007,7 @@ class JAXMLE(ObjectiveFunction):
             None
         )
 
-        # panel combination â€” assumed already JAX-safe
+        # panel combination — assumed already JAX-safe
         if self.panels is not None:
             proba_r = self._prob_product_across_panels(proba_r, self.panel_info)
 
@@ -1669,7 +1669,7 @@ class JAXMLE(ObjectiveFunction):
             lambda _: (gbl_best_val, self.significant),
             operand=None
         )
-        # âœ… Convert results to NumPy before storing
+        # ✅ Convert results to NumPy before storing
         if hasattr(new_gbl_best, "block_until_ready"):
             new_gbl_best.block_until_ready()
         if hasattr(new_significant, "block_until_ready"):
@@ -1710,9 +1710,9 @@ class JAXMLE(ObjectiveFunction):
         clipped = jnp.clip(val, 0.001, 10)
 
         # Handle dispersion values:
-        # - If dispersion == 0 â†’ return 0.0 (numeric placeholder)
-        # - If dispersion == 1 â†’ return clipped dispersion
-        # - else â†’ return 0.0 (safe default)
+        # - If dispersion == 0 → return 0.0 (numeric placeholder)
+        # - If dispersion == 1 → return clipped dispersion
+        # - else → return 0.0 (safe default)
         return lax.switch(
             dispersion,
             [
@@ -1732,7 +1732,7 @@ class JAXMLE(ObjectiveFunction):
         except (TypeError, ValueError):
             return str(value)
 
-        # Use plain NumPy round â€” this is not part of your model, just for printing
+        # Use plain NumPy round — this is not part of your model, just for printing
         rounded_value = np.round(numeric_value, round_digits)
 
         # Format with fixed decimal places (adds trailing zeros)
@@ -1786,7 +1786,7 @@ def jax_minimize(fun, x0, method="SLSQP", tol=1e-8, options=None, callback=None,
 
     from jaxopt import implicit_diff, linear_solve
 
-    # 1ï¸âƒ£ handle Optax-based methods
+    # 1ï¸⃣ handle Optax-based methods
     if method.lower() in {"lion", "adam", "sgd", "rmsprop", "adagrad", "adamw"}:
         logging.info(f"Using OptaxSolver with {method.upper()}")
         learning_rate = options.get("learning_rate", 1e-3)

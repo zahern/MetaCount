@@ -106,7 +106,8 @@ class PavementDeteriorationEvaluator:
     """Evaluate one full decision structure -> composite BIC_tot."""
     def __init__(self, df, id_col, psi_col, cont_vars, cat_vars,
                  constraints: Constraints, time_col="age",
-                 treatment_col=None, gp_budget=None):
+                 treatment_col=None, hazard_time_mode="recurrent",
+                 hazard_frailty: bool = True, gp_budget=None):
         # Drop rows whose response / continuous covariates are not finite:
         # the least-squares and MLE layers cannot use them, and leaving them
         # in made every structure raise "SVD did not converge".
@@ -130,6 +131,13 @@ class PavementDeteriorationEvaluator:
         self.constraints = constraints
         self.time_col = time_col
         self.treatment_col = treatment_col
+        mode = str(hazard_time_mode).lower()
+        if mode not in {"recurrent", "first", "age"}:
+            raise ValueError(
+                "hazard_time_mode must be 'recurrent', 'first', or 'age'"
+            )
+        self.hazard_time_mode = mode
+        self.hazard_frailty = bool(hazard_frailty)
         self.cache = {}   # resume/persist hook (as in the MCR evaluator)
         # Segment-id order that the `membership` decision vector is aligned to.
         self.seg_ids = np.sort(df[id_col].unique())
@@ -150,6 +158,33 @@ class PavementDeteriorationEvaluator:
             return np.zeros((len(df), 0))
         return np.hstack(cols)
 
+    def _recurrent_hazard_clock(self, df):
+        """Gap time since the previous treatment, and a recurrent event flag.
+
+        ``t`` is reset to zero after each treatment within a segment, so the
+        hazard model estimates time-to-next-treatment rather than age.  This
+        is the recurrent-event analogue of the first-event flag; the previous
+        code passed raw age even when a treatment column was available.
+        """
+        times = df[self.time_col].to_numpy(float)
+        flags = (
+            df[self.treatment_col].to_numpy(float) > 0
+            if self.treatment_col else np.zeros(len(df), dtype=bool)
+        )
+        ids = df[self.id_col].to_numpy()
+        order = np.lexsort((times, ids))
+        gap = np.empty(len(df), dtype=float)
+        event = np.zeros(len(df), dtype=int)
+        last_treatment = {}
+        for i in order:
+            seg = ids[i]
+            last = last_treatment.get(seg, 0.0)
+            gap[i] = max(float(times[i]) - float(last), 1e-6)
+            if flags[i]:
+                event[i] = 1
+                last_treatment[seg] = float(times[i])
+        return gap, event
+
     def evaluate(self, structure) -> EvalResult:
         key = _hash_structure(structure)
         if key in self.cache:
@@ -157,6 +192,23 @@ class PavementDeteriorationEvaluator:
 
         K = int(structure["K"])
         membership = np.asarray(structure["membership"])
+        if K > int(self.constraints.max_clusters):
+            res = EvalResult(np.inf, np.inf, np.inf, np.inf)
+            self.cache[key] = res
+            return res
+        markov_on = list(structure.get("markov_on", [False] * K))
+        hazard_on = list(structure.get("hazard_on", [False] * K))
+        if (not self.constraints.allow_markov and any(markov_on)) or (
+            not self.constraints.allow_hazard and any(hazard_on)
+        ):
+            res = EvalResult(np.inf, np.inf, np.inf, np.inf)
+            self.cache[key] = res
+            return res
+        hazard_family = str(structure.get("hazard_family", "weibull"))
+        if any(hazard_on) and hazard_family not in self.constraints.allowed_hazard_families:
+            res = EvalResult(np.inf, np.inf, np.inf, np.inf)
+            self.cache[key] = res
+            return res
         cont = self.df[self.cont_vars].to_numpy(float)
         p = len(self.cont_vars)
         bic_reg = bic_mk = bic_haz = 0.0
@@ -174,6 +226,14 @@ class PavementDeteriorationEvaluator:
             Xc = df_k[self.cont_vars].to_numpy(float)
             mask = np.asarray(structure["var_mask"][k], bool)
             form = int(structure["form"][k])
+            if form not in self.constraints.allowed_forms:
+                res = EvalResult(np.inf, np.inf, np.inf, np.inf)
+                self.cache[key] = res
+                return res
+            if temporal_codes is not None and str(temporal_codes[k]) not in self.constraints.allowed_temporal:
+                res = EvalResult(np.inf, np.inf, np.inf, np.inf)
+                self.cache[key] = res
+                return res
             lam = np.asarray(structure["lam"][k], float) if "lam" in structure else np.ones(p)
             shape = structure.get("shape", [None] * K)[k]
             cat = self._cat_dummies(df_k)
@@ -226,29 +286,64 @@ class PavementDeteriorationEvaluator:
                     self.constraints.allow_markov:
                 R = int(structure["R"])
                 theta = structure["theta"][k]
-                states = discretize(df_k[self.psi_col].to_numpy(float), theta)
-                Xd = fit["design"]
-                tr = fit_transitions(states, Xd, n_states=R,
-                                     monotone=True,
-                                     has_treatment=self.treatment_col is not None,
-                                     treatment=(df_k[self.treatment_col].to_numpy(float)
-                                                if self.treatment_col else None))
-                bic_mk += markov_bic(tr["loglik"], tr["n_params"], n_k)
+                # Transitions must run forward in time *within a segment*.
+                # Sorting by (id, time) and passing group_ids prevents the last
+                # observation of one segment being linked to the first
+                # observation of the next.
+                order = np.lexsort((
+                    df_k[self.time_col].to_numpy(float),
+                    df_k[self.id_col].to_numpy(),
+                ))
+                states = discretize(
+                    df_k[self.psi_col].to_numpy(float)[order], theta
+                )
+                Xd = np.asarray(fit["design"], float)[order]
+                group_ids = df_k[self.id_col].to_numpy()[order]
+                treatment = (
+                    df_k[self.treatment_col].to_numpy(float)[order]
+                    if self.treatment_col else None
+                )
+                tr = fit_transitions(
+                    states, Xd, n_states=R,
+                    monotone=True,
+                    has_treatment=self.treatment_col is not None,
+                    treatment=treatment,
+                    group_ids=group_ids,
+                )
+                bic_mk += markov_bic(
+                    tr["loglik"], tr["n_params"],
+                    tr.get("n_trans", n_k),
+                )
                 transitions[k] = tr
 
             # (3) Hazard / survival layer (if active)
-            if bool(structure.get("hazard_on", [False] * K)[k]) and \
-                    self.constraints.allow_hazard:
-                t = df_k[self.time_col].to_numpy(float)
-                # event = first interval where a treatment is recorded, else censor
-                if self.treatment_col:
-                    event = df_k[self.treatment_col].to_numpy(float) > 0
+            if (bool(structure.get("hazard_on", [False] * K)[k])
+                    and self.constraints.allow_hazard):
+                if self.treatment_col and self.hazard_time_mode == "recurrent":
+                    t, event = self._recurrent_hazard_clock(df_k)
                 else:
-                    event = np.zeros(len(df_k), int)
-                hz = fit_hazard(Xc, self.cont_vars, form, lam,
-                                t, event, family=structure.get("hazard_family", "weibull"),
-                                cat_dummies=cat, active_mask=mask,
-                                shape=fit.get("shape"), gp_callable=gp_call)
+                    t = df_k[self.time_col].to_numpy(float)
+                    # First-event mode: mark only the first treatment per
+                    # segment and keep age as the hazard clock.
+                    event = np.zeros(len(df_k), dtype=int)
+                    if self.treatment_col:
+                        flags = df_k[self.treatment_col].to_numpy(float) > 0
+                        ids = df_k[self.id_col].to_numpy()
+                        seen = set()
+                        for i, (seg_id, flag) in enumerate(zip(ids, flags)):
+                            if flag and seg_id not in seen:
+                                event[i] = 1
+                                seen.add(seg_id)
+                hz = fit_hazard(
+                    Xc, self.cont_vars, form,
+                    np.asarray(structure["lam"][k]),
+                    t, event,
+                    family=structure.get("hazard_family", "weibull"),
+                    cat_dummies=cat, active_mask=mask,
+                    group_ids=df_k[self.id_col].to_numpy(),
+                    frailty=self.hazard_frailty,
+                    shape=fit.get("shape"), gp_callable=gp_call,
+                )
                 bic_haz += hz["bic"]
                 hazards[k] = hz
 

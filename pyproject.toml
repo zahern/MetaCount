@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "metacountregressor"
 dynamic = ["version"]
-description = "JAX-first hierarchical search and fitting for count, CMF, duration, linear, and survival models."
+description = "JAX-first hierarchical model search and fitting for count, CMF, duration, linear, survival, Tobit, and multivariate models."
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { file = "LICENSE.txt" }
 requires-python = ">=3.10"
@@ -39,7 +39,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    # Core scientific stack — lower bounds only (plus generous major guards)
+    # Core scientific stack - lower bounds only (plus generous major guards)
     # so this stays installable alongside SearchLibrium (numpy>=2.0,<3,
     # scipy>=1.10, jax>=0.4.30) and the HPC `zigenv` env (numpy 2.3.x,
     # scipy 1.15.x, jax 0.11.x, pandas 3.x, psutil 7.x, rich 14.x, ...).
@@ -84,7 +84,7 @@ gpu = [
     "jax[cuda12]>=0.4.30",
     "jaxlib[cuda12]>=0.4.30",
 ]
-# GIS / spatial helpers — not imported by core code; install only if needed.
+# GIS / spatial helpers - not imported by core code; install only if needed.
 # Upper bounds intentionally generous so zigenv (geopandas 1.1.x,
 # xarray 2025.10.x, pyarrow 22.x) satisfies them.
 gis = [
@@ -118,6 +118,7 @@ full = [
 ]
 dev = [
     "pytest>=7.0,<9.0",
+    "build>=1.2",
     "pytest-cov>=4.0,<5.0",
     "black>=23.0,<25.0",
     "ruff>=0.4,<1.0",
@@ -134,8 +135,11 @@ docs = [
 Homepage = "https://github.com/zahern/MetaCount"
 "Bug Tracker" = "https://github.com/zahern/MetaCount/issues"
 "Tutorials" = "https://github.com/zahern/MetaCount#tutorials--resources"
-Documentation = "https://github.com/zahern/MetaCount/blob/master/README.md"
+Documentation = "https://github.com/zahern/MetaCount/blob/main/README.md"
 Changelog = "https://github.com/zahern/MetaCount/releases"
+
+[project.scripts]
+metacount-copilot = "metacountregressor.copilot.cli:main"
 
 [tool.setuptools.dynamic]
 version = { file = "version.txt" }
@@ -157,6 +161,8 @@ metacountregressor = [
     "templates/*.ipynb",
     "data/*.csv",
 ]
+"metacountregressor.copilot" = ["README.md"]
+"metacountregressor.copilot.delphos" = ["README.md"]
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -173,8 +179,15 @@ include = [
 # modules and bloats the distribution).  The nested
 # `metacountregressor/metacountregressor/` tree is NOT excluded: those files
 # are deliberate compatibility shims plus required data/templates.
+# Generated GUI output, legacy implementations and the research scripts are
+# not runtime dependencies; they stay out of the wheel.  Tests live at the
+# repository root (`tests/`), outside the package; the `metacountregressor.tests*`
+# entry is kept as defence in depth if a package-local test tree returns.
 exclude = [
     "metacountregressor.build*",
+    "metacountregressor.application_gui*",
+    "metacountregressor.tests*",
+    "metacountregressor.legacy_old_do_not_use*",
 ]
 
 # `include-package-data = true` copies any file living under a package
@@ -201,6 +214,6 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-python_files = ["test_*.py"]
+python_files = ["test_*.py", "*_test.py", "test.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"

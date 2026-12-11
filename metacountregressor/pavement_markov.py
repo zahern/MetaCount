@@ -65,21 +65,51 @@ def _transition_logits(coeffs, Xd, n_states, has_treatment, treatment=None):
 
 
 def fit_transitions(states, Xd, n_states, treatment=None,
-                    monotone=False, has_treatment=False):
+                    monotone=False, has_treatment=False, group_ids=None):
     """Estimate per-cluster transition probabilities via multinomial logit.
 
-    states : (n,) sequence of state at time t (1..R)
+    states : (n,) sequence of state at time t (1..R), ordered by segment/time
     Xd     : (n, q) covariate design (form-transformed) for the *origin* row
-    Returns dict(P, loglik, n_params, n_states).
+    group_ids : optional (n,) segment identifier.  Transitions are formed only
+        between consecutive rows that belong to the same segment; without it,
+        the last row of one segment would be linked to the first row of the
+        next segment, contaminating every panel-boundary transition.
+    treatment : optional (n,) treatment indicator.  When provided (and
+        ``has_treatment`` is true) it is appended as an origin-row covariate so
+        the transition model can estimate the treatment-reset effect instead
+        of silently ignoring it.
+    Returns dict(P, loglik, n_params, n_states, n_trans).
     """
     states = np.asarray(states, int)
     Xd = np.asarray(Xd, float)
     n, q = Xd.shape
-    # align origin t and destination t+1
-    orig = states[:-1]
-    dest = states[1:]
-    Xo = Xd[:-1]
+    if len(states) != n:
+        raise ValueError("states and Xd must have the same number of rows")
+    if group_ids is not None:
+        group_ids = np.asarray(group_ids)
+        if len(group_ids) != n:
+            raise ValueError("group_ids must have one entry per row")
+        # Keep only within-segment transitions.
+        same_segment = group_ids[:-1] == group_ids[1:]
+    else:
+        same_segment = np.ones(max(n - 1, 0), dtype=bool)
+
+    # align origin t and destination t+1 within each segment
+    orig = states[:-1][same_segment]
+    dest = states[1:][same_segment]
+    Xo = Xd[:-1][same_segment]
     n_trans = len(orig)
+    if n_trans == 0:
+        raise ValueError("no within-segment transitions to fit")
+
+    treatment_o = None
+    if has_treatment and treatment is not None:
+        treatment = np.asarray(treatment, float)
+        if len(treatment) != n:
+            raise ValueError("treatment must have one entry per row")
+        treatment_o = treatment[:-1][same_segment]
+        Xo = np.column_stack([Xo, treatment_o])
+        q += 1
 
     def unpack(params):
         # params: intercept (n_states,n_states) + slope (n_states,n_states,q)
@@ -97,9 +127,16 @@ def fit_transitions(states, Xd, n_states, treatment=None,
             Xm = Xo[mask]
             logits = b0[i] + Xm @ b1[i].T              # (m, n_states)
             if monotone:
-                # forbid improvement: zero prob for j < i
-                logits = logits.at[:, :i].set(-1e9) if hasattr(logits, "at") \
-                    else _zero_lower(logits, i)
+                # Forbid improvement (j < i) for untreated origins.  A
+                # treatment is a reset, so treated origins must be allowed to
+                # jump to a better state; otherwise the treatment covariate
+                # can only redistribute probability among non-improving
+                # destinations.
+                raw_logits = logits
+                logits = _zero_lower(logits, i)
+                if treatment_o is not None:
+                    treated = treatment_o[mask] > 0
+                    logits = np.where(treated[:, None], raw_logits, logits)
             p = softmax(logits, axis=1)
             ll += np.sum(np.log(p[np.arange(mask.sum()), dest[mask] - 1] + 1e-12))
         return -ll
@@ -119,11 +156,16 @@ def fit_transitions(states, Xd, n_states, treatment=None,
         Xm = Xo[mask]
         logits = b0[i] + Xm @ b1[i].T
         if monotone:
+            raw_logits = logits
             logits = _zero_lower(logits, i)
+            if treatment_o is not None:
+                treated = treatment_o[mask] > 0
+                logits = np.where(treated[:, None], raw_logits, logits)
         P[i] = softmax(logits, axis=1).mean(axis=0)
     return {"P": P, "loglik": float(ll),
             "n_params": int(n_states * n_states * (1 + q)),
-            "n_states": n_states, "b0": b0, "b1": b1}
+            "n_states": n_states, "n_trans": int(n_trans),
+            "b0": b0, "b1": b1}
 
 
 def _zero_lower(M, i):

@@ -522,7 +522,9 @@ class CMFExperimentBuilder:
             translated_exclude = [name for name in translated_exclude if name != log_aadt_col]
 
         if default_roles is None:
-            default_roles = [0, 1, 2, 3, 4, 5, 6]
+            default_roles = [0, 1, 2, 3, 5, 6]
+            if group_id_col is not None:
+                default_roles.append(4)
             if max_latent_classes > 1:
                 default_roles.extend([7, 8])
 
@@ -668,6 +670,7 @@ class CMFExperimentBuilder:
         R: int = 200,
         lower_level_param_bounds: tuple[float, float] = (-1.0, 1.0),
     ) -> dict[str, Any]:
+        """Fit a manual CMF spec; grouped terms use ``group_id_col``."""
         try:
             from .experiment_package import ExperimentBuilder
         except ImportError:

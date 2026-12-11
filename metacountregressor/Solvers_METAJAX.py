@@ -8,6 +8,23 @@ plt = None
 def _ensure_plt():
     global plt
     if plt is None:
+        import os
+        # Searches should never fail *after* a successful optimization just
+        # because the plot backend cannot open a Tk window (common on HPC,
+        # CI, and Windows environments with a broken Tcl install).  Plotting
+        # here only saves PNGs, so use a non-interactive backend unless the
+        # caller explicitly asks for another one.
+        backend = os.environ.get("META_COUNT_PLOT_BACKEND")
+        try:
+            import matplotlib
+            if backend:
+                matplotlib.use(backend, force=True)
+            elif not os.environ.get("MPLBACKEND"):
+                matplotlib.use("Agg", force=True)
+        except Exception:
+            # Let pyplot try its default if matplotlib itself is unavailable;
+            # finalize_plots() is already best-effort.
+            pass
         import matplotlib.pyplot as _plt
         plt = _plt
     return plt
@@ -98,6 +115,51 @@ def _repair_mutex(roles, vars_list, mutex_groups, rng=None):
                     kept = True
                 else:
                     roles[i] = 0
+    return roles
+
+
+def _count_heredity_violations(roles, vars_list, requires):
+    """Return the number of active children with a missing parent term."""
+    if not requires:
+        return 0
+    index = {var: i for i, var in enumerate(vars_list)}
+    violations = 0
+    for child, parents in requires.items():
+        child_index = index.get(child)
+        if child_index is None or int(roles[child_index]) == 0:
+            continue
+        if any(
+            parent not in index or int(roles[index[parent]]) == 0
+            for parent in parents
+        ):
+            violations += 1
+    return violations
+
+
+def _repair_heredity(roles, vars_list, requires):
+    """Drop an active child when any of its parents is inactive.
+
+    Repeats until stable so a child that is itself a parent is repaired
+    transitively.  Dropping the child is the conservative direction: the
+    search can still add parents later and re-test the interaction.
+    """
+    if not requires:
+        return roles
+    index = {var: i for i, var in enumerate(vars_list)}
+    for _ in range(len(requires) + 1):
+        changed = False
+        for child, parents in requires.items():
+            child_index = index.get(child)
+            if child_index is None or int(roles[child_index]) == 0:
+                continue
+            if any(
+                parent not in index or int(roles[index[parent]]) == 0
+                for parent in parents
+            ):
+                roles[child_index] = 0
+                changed = True
+        if not changed:
+            break
     return roles
 
 
@@ -249,6 +311,12 @@ class AdvancedSimulatedAnnealing:
                 if _count_mutex_violations(roles, self.evaluator.vars, mutex) > 0:
                     return False
 
+            requires = getattr(self.evaluator, "strong_heredity", None)
+            if requires and _count_heredity_violations(
+                roles, self.evaluator.vars, requires
+            ) > 0:
+                return False
+
             return True
 
 
@@ -271,6 +339,10 @@ class AdvancedSimulatedAnnealing:
             mutex = getattr(self.evaluator, "mutual_exclusion", None)
             if mutex:
                 roles = _repair_mutex(roles, self.evaluator.vars, mutex, rng=np.random)
+
+            requires = getattr(self.evaluator, "strong_heredity", None)
+            if requires:
+                roles = _repair_heredity(roles, self.evaluator.vars, requires)
 
             solution[:D] = roles
             
@@ -746,6 +818,9 @@ class AdvancedSimulatedAnnealing:
         range(5, 5) = [] when dim_core == 5, raising immediately.
         """
         D = self.dim_core
+        # A one-variable catalogue cannot satisfy the default min_active=2;
+        # clamp rather than raising after every attempt.
+        min_active = max(1, min(int(min_active), D))
         has_lc = getattr(self.evaluator, "max_latent_classes", 1) > 1
         print(f"[SA init] searching for valid solution "
               f"(min_active={min_active}, dim_core={D}, dim={self.dim}, has_lc={has_lc})")
@@ -784,6 +859,11 @@ class AdvancedSimulatedAnnealing:
                 if has_lc and self.dim > 2 * D + 2:
                     _max_lc = getattr(self.evaluator, "max_latent_classes", 2)
                     for j in range(2 * D + 2, min(3 * D + 2, self.dim)):
+                        solution[j] = np.random.randint(0, _max_lc + 1)
+                    # Membership masks (3D+2 … 4D+1): which class(es) each
+                    # membership variable enters.  These were previously
+                    # never generated even though build_spec() reads them.
+                    for j in range(3 * D + 2, min(4 * D + 2, self.dim)):
                         solution[j] = np.random.randint(0, _max_lc + 1)
 
                 solution = self.repair(solution)
@@ -943,8 +1023,8 @@ class AdvancedSimulatedAnnealing:
         last_best = None
         if self.init_solution is not None:
             # Warm start (e.g. best structure from a previous cached run):
-            # evaluate it; fall back to random init if it is infeasible.
-            current = self.init_solution.copy()
+            # repair it first so an orphan interaction cannot be kept.
+            current = self.repair(np.asarray(self.init_solution, dtype=int).copy())
             current_score = self.evaluator.fitness(current)
             if not np.isfinite(current_score).all() or float(
                 np.max(np.asarray(current_score, dtype=float))
@@ -1083,8 +1163,22 @@ class AdvancedSimulatedAnnealing:
                 lc_code = np.random.randint(0, max(max_lc, 1), size=1) if max_lc > 1 else np.zeros(1, dtype=int)
                 # class_mask genes (per-class variable assignments, 0..max_lc)
                 class_mask = np.random.randint(0, max_lc + 1, size=D) if max_lc > 1 else np.zeros(D, dtype=int)
+                membership_mask = (
+                    np.random.randint(0, max_lc + 1, size=D)
+                    if max_lc > 1 and self.dim > 3 * D + 2
+                    else np.zeros(0, dtype=int)
+                )
 
-                current = np.concatenate([roles, dists, disp, lc_code, class_mask])
+                parts = [roles, dists, disp]
+                if self.dim > 2 * D + 1:
+                    parts.append(lc_code)
+                if self.dim > 2 * D + 2:
+                    parts.append(class_mask)
+                if self.dim > 3 * D + 2:
+                    parts.append(membership_mask)
+                current = np.concatenate(parts)[: self.dim]
+                if current.size < self.dim:
+                    current = np.pad(current, (0, self.dim - current.size))
                 current_score = self.evaluator.fitness(current)
                 no_improve = 0
 
@@ -1584,8 +1678,22 @@ class NSGA2Engine:
             lc_code = np.random.randint(0, max(max_lc, 1), size=1) if max_lc > 1 else np.zeros(1, dtype=int)
             # class_mask genes (per-class variable assignments, 0..max_lc)
             class_mask = np.random.randint(0, max_lc + 1, size=D) if max_lc > 1 else np.zeros(D, dtype=int)
+            membership_mask = (
+                np.random.randint(0, max_lc + 1, size=D)
+                if max_lc > 1 and self.dim > 3 * D + 2
+                else np.zeros(0, dtype=int)
+            )
 
-            candidate = np.hstack((roles, dists, disp, lc_code, class_mask))
+            parts = [roles, dists, disp]
+            if self.dim > 2 * D + 1:
+                parts.append(lc_code)
+            if self.dim > 2 * D + 2:
+                parts.append(class_mask)
+            if self.dim > 3 * D + 2:
+                parts.append(membership_mask)
+            candidate = np.concatenate(parts)[: self.dim]
+            if candidate.size < self.dim:
+                candidate = np.pad(candidate, (0, self.dim - candidate.size))
             candidate = self.repair(candidate)
 
             pop.append(candidate)
@@ -1841,6 +1949,12 @@ class NSGA2Engine:
         if mutex:
             violation += _count_mutex_violations(roles, self.evaluator.vars, mutex)
 
+        requires = getattr(self.evaluator, "strong_heredity", None)
+        if requires:
+            violation += _count_heredity_violations(
+                roles, self.evaluator.vars, requires
+            )
+
         return violation
     
     
@@ -1864,6 +1978,10 @@ class NSGA2Engine:
         mutex = getattr(self.evaluator, "mutual_exclusion", None)
         if mutex:
             roles = _repair_mutex(roles, self.evaluator.vars, mutex, rng=np.random)
+
+        requires = getattr(self.evaluator, "strong_heredity", None)
+        if requires:
+            roles = _repair_heredity(roles, self.evaluator.vars, requires)
 
         solution[:D] = roles
         return solution

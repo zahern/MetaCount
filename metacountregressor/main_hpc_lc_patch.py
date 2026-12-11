@@ -8,31 +8,31 @@
 # picks up the changes automatically.
 #
 # What is added
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────
 # Membership variables: covariates that explain which latent class an
 # individual belongs to.  Instead of fixed class-share constants pi_c,
 # the class probability for individual n becomes:
 #
-#   pi_c(n) = softmax( gamma_c Â· [1, z_n1, â€¦, z_nK] )
+#   pi_c(n) = softmax( gamma_c · [1, z_n1, …, z_nK] )
 #
 # where z_nk are the membership covariates for individual n.
 #
 # Role encoding (extends the existing role scheme)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-#   Role 7 â€“ Membership only
+# ─────────────────────────────────────────────────
+#   Role 7 – Membership only
 #             Variable enters the class-probability equation (gamma).
 #             It has NO effect in the outcome equation.
-#             When latent_classes = 1 â†’ treated as excluded (role 0).
+#             When latent_classes = 1 → treated as excluded (role 0).
 #
-#   Role 8 â€“ Membership + class-specific outcome
+#   Role 8 – Membership + class-specific outcome
 #             Variable enters BOTH the class-probability equation (gamma)
 #             AND the outcome equation as a fixed covariate.
 #             Because the model has C classes, each class gets its own
 #             fixed coefficient for this variable automatically.
-#             When latent_classes = 1 â†’ treated as fixed (role 1).
+#             When latent_classes = 1 → treated as fixed (role 1).
 #
 # Parameter layout for a C-class model with K_mem membership variables
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────
 #   params = [
 #       theta_1  (K_base params for class 1's outcome model)
 #       theta_2
@@ -40,19 +40,19 @@
 #       theta_C
 #       gamma_flat  ((C-1) * (K_mem + 1) params)
 #                   gamma_flat.reshape(C-1, K_mem+1)
-#                   columns: [intercept, z1, z2, â€¦, zK_mem]
+#                   columns: [intercept, z1, z2, …, zK_mem]
 #                   row c: log-odds coefficients for class c+1 vs class 1
 #   ]
 #
 # Backward compatibility
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-# When K_mem = 0, gamma_flat has shape (C-1, 1) â€” only an intercept per
-# class â€” which is identical to the previous constant logits vector.
+# ─────────────────────
+# When K_mem = 0, gamma_flat has shape (C-1, 1) — only an intercept per
+# class — which is identical to the previous constant logits vector.
 # All existing code that does not specify membership_terms continues to
 # work without modification.
 #
 # HOW TO APPLY
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────
 # At the top of experiment_package.py (or your run script) add:
 #
 #   import main_hpc_lc_patch   # applies patches and exports new symbols
@@ -82,7 +82,7 @@ try:
 except ImportError:
     from regularization import compute_regularized_estimates_jax
 
-# â”€â”€ Import the rest of main_hpc unchanged â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Import the rest of main_hpc unchanged ──────────────────────────────
 try:
     from . import main_hpc as _hpc  # type: ignore[attr-defined]
     from .main_hpc import (
@@ -147,12 +147,12 @@ except ImportError:  # flat import (script run from inside the package dir)
 configure_jax()
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 0.  Tobit OLS initialiser
 #     Computes OLS starting values from the non-censored observations.
 #     Used by fit_manual_model to bypass the Poisson-style prefit for
 #     Tobit models (which would give completely wrong starting values).
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 def _tobit_ols_init(data: dict, K_base: int) -> np.ndarray:
     """
@@ -192,7 +192,7 @@ def _tobit_ols_init(data: dict, K_base: int) -> np.ndarray:
 
     resid     = y_nz - X_nz @ beta_ols
     sigma_hat = max(float(resid.std()), 0.1)
-    # inverse-softplus so that softplus(sigma_raw) â‰ˆ sigma_hat
+    # inverse-softplus so that softplus(sigma_raw) ≈ sigma_hat
     sigma_raw = float(np.log(np.exp(sigma_hat) - 1.0 + 1e-8))
 
     params = np.zeros(K_base)
@@ -202,11 +202,11 @@ def _tobit_ols_init(data: dict, K_base: int) -> np.ndarray:
     return params
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 1.  EXTENDED ModelSpec
 #     Adds membership_names and K_membership.
 #     Replaces the dataclass in main_hpc.
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -215,23 +215,35 @@ class ModelSpec:
     Kr_cor:              int
     Kg:                  int
     Kh:                  int
-    Kv:                  int
-    Kzi:                 int
-    model:               str
-    zero_inflated:       bool
-    fixed_names:         tuple
-    zi_names:            tuple
-    random_ind_names:    tuple
-    random_cor_names:    tuple
-    grouped_names:       tuple
-    hetro_names:         tuple
-    hetro_var_names:     tuple
+    # Defaults mirror main_hpc.ModelSpec exactly.  This class replaces the
+    # base class, so any caller that omits the optional core fields must keep
+    # working regardless of import/collection order (for example
+    # `ModelSpec(Kf=1, Kr_ind=0, Kr_cor=0, Kg=0, Kh=0, model="nb")`).
+    Kv:                  int = 0
+    Kzi:                 int = 0
+    model:               str = "poisson"
+    zero_inflated:       bool = False
+    fixed_names:         tuple = ()
+    zi_names:            tuple = ()
+    random_ind_names:    tuple = ()
+    random_cor_names:    tuple = ()
+    grouped_names:       tuple = ()
+    hetro_names:         tuple = ()
+    hetro_var_names:     tuple = ()
     Kgse:                int   = 0
     gse_names:           tuple = ()
     random_ind_dists:    tuple = ()
     random_cor_dists:    tuple = ()
     grouped_dists:       tuple = ()
-    latent_classes:      int   = 1
+    # ——— VARIANCE REGULARISATION ————
+    # Log-barrier keeping random-SD / dispersion scale params away from zero
+    # (see _variance_penalty).  Set variance_reg = 0.0 to disable.
+    variance_reg:   float = 10.0
+    variance_floor: float = 1e-3
+    variance_cap:   float = 50.0
+    # Keep the base class's fields first and in order so a positional
+    # construction that is valid for main_hpc.ModelSpec is also valid here.
+    latent_classes: int = 1
     # ——— MEMBERSHIP ————
     membership_names:    tuple = ()   # pooled set of all membership variables (union over classes)
     K_membership:        int   = 0    # len(membership_names) — total unique membership vars
@@ -259,11 +271,6 @@ class ModelSpec:
     # whole premise is that (k, d) are data-adaptive rather than preset.
     parte_shrinkage_in_loop: bool = True
     parte_variant:        str  = "k3d3"  # "k1d1" | "k2d2" | "k3d3"
-    # ——— VARIANCE REGULARISATION ————
-    # Log-barrier keeping random-SD / dispersion scale params away from zero
-    # (see _variance_penalty).  Set variance_reg = 0.0 to disable.
-    variance_reg:   float = 10.0
-    variance_floor: float = 1e-3
 
     @property
     def K_random_total(self):
@@ -283,10 +290,10 @@ class ModelSpec:
 _hpc.ModelSpec = ModelSpec
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 2.  build_param_index
 #     LC tail is now (C-1)*(K_mem+1) instead of (C-1).
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 def build_param_index(spec: ModelSpec) -> dict:
 
@@ -297,9 +304,9 @@ def build_param_index(spec: ModelSpec) -> dict:
     K_mem = spec.K_membership
     models = spec.models  # per-class model strings
 
-    # â”€â”€ Per-class membership indices (new) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Per-class membership indices (new) ─────────────────────────────
     # class_membership_idx: tuple of tuples, length C-1, one per non-reference class
-    #   class 2 (first non-ref) â†’ class_membership_idx[0] = (0, 2) etc.
+    #   class 2 (first non-ref) → class_membership_idx[0] = (0, 2) etc.
     _cm_idx = spec.class_membership_idx
     if _cm_idx and len(_cm_idx) == C - 1 and K_mem > 0:
         per_class_K_mem = tuple(len(idx_tup) for idx_tup in _cm_idx)
@@ -335,7 +342,7 @@ def build_param_index(spec: ModelSpec) -> dict:
     index["class_K_base"]   = tuple(class_K_base)
     index["class_models"]   = tuple(models)
 
-    # â”€â”€ Gamma: jagged per-class arrays (one per non-reference class) â”€â”€â”€
+    # ── Gamma: jagged per-class arrays (one per non-reference class) ───
     # gamma_c has shape (K_c+1,) where K_c = number of membership vars for that class
     gamma_offsets = []
     gamma_sizes = []
@@ -364,10 +371,10 @@ def build_param_index(spec: ModelSpec) -> dict:
 _hpc.build_param_index = build_param_index
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 3.  Extended build_jax_data
 #     Adds membership_cols parameter; appends Xmem to the data dict.
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 def build_jax_data(
     df,
@@ -455,8 +462,7 @@ def build_jax_data(
     # Group IDs - compute per-individual (N) not per-observation (N*P)
     if group_id_col is not None and len(grouped_cols) > 0:
         # Get unique individuals from balanced panel
-        df_balanced = df.sort_values(id_col).groupby(id_col).first().reset_index()
-        group_codes = df_balanced[group_id_col].astype("category").cat.codes.values
+        _, group_codes = _hpc._panel_group_codes(df, id_col, group_id_col)
         G = len(np.unique(group_codes))
     else:
         group_codes = None
@@ -500,7 +506,7 @@ def build_jax_data(
         _class_fixed_idx = ()
     class_fixed_idx = tuple(_class_fixed_idx)
 
-    # â”€â”€ Per-class membership column indices â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Per-class membership column indices ────────────────────────────
     _mem_names = list(membership_cols)
     _mem_map = {name: i for i, name in enumerate(_mem_names)}
     _class_membership_idx = []  # one tuple per non-reference class
@@ -616,10 +622,10 @@ def build_jax_data(
 _hpc.build_jax_data = build_jax_data
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 4.  Extended parse_manual_spec
 #     Handles "membership_terms" key in the spec dict.
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 def _validate_role_exclusivity(manual_spec: dict):
     """Roles of a given variable are mutually exclusive (see main_hpc)."""
@@ -811,22 +817,22 @@ def build_model_from_manual_spec(
 _hpc.build_model_from_manual_spec = build_model_from_manual_spec
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 6.  Mixed-model log-likelihood with membership covariates
 #
 #     The LC branch is the only section changed.  The single-class path
 #     is identical to main_hpc so we keep it intact.
 #
 #     Class-probability model (NEW)
-#     â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+#     ─────────────────────────────
 #     gamma  : (C-1, K_mem+1)   row c = log-odds coefficients for class c+1
 #     Z_full : (N, K_mem+1)     col 0 = 1 (intercept), cols 1..K = members
 #
 #     log pi_i = log_softmax( Z_full @ gamma.T , axis=1 )   shape (N, C)
 #
 #     When K_mem=0, Z_full = ones(N,1) and gamma is just the (C-1) scalar
-#     logits â€” backward-compatible with the old constant-pi behaviour.
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+#     logits — backward-compatible with the old constant-pi behaviour.
+# ═══════════════════════════════════════════════════════════════════════
 
 
 def _l2_penalty(params, spec: ModelSpec):
@@ -922,7 +928,7 @@ def _parte_shrink_theta(theta_c, objective, param_index_c: dict, variant: str = 
     parameter vector immediately after its M-step MLE solve.
 
     ``objective`` must be the same weighted negative log-likelihood the
-    M-step just minimised over ``theta_c`` â€” its Hessian at the solution
+    M-step just minimised over ``theta_c`` — its Hessian at the solution
     is the (weighted) Fisher information PARTE shrinks against.  (k, d)
     are selected adaptively (eqs 37-41); there is no free hyperparameter.
 
@@ -1050,7 +1056,7 @@ def _call_loglik_lc(params, data, spec, indivi: bool = False):
 @partial(jax.jit, static_argnames=("spec", "indivi"))
 def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
 
-    # â”€â”€ LATENT CLASS BRANCH â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── LATENT CLASS BRANCH ─────────────────────────────────────────
     if spec.latent_classes > 1:
 
         C         = spec.latent_classes
@@ -1074,14 +1080,14 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
             offset += _kc
         total_theta = offset
 
-        # Class-specific outcome parameters (jagged â€” NOT rectangular)
+        # Class-specific outcome parameters (jagged — NOT rectangular)
         theta_all = []  # list of jnp arrays with different lengths
         for c in range(C):
             kc = class_K_base[c]
             oc = class_offsets[c]
             theta_all.append(params[oc:oc + kc])
 
-        # â”€â”€ Per-class membership gamma and Z matrices â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Per-class membership gamma and Z matrices ──────────────────
         cm_idx = getattr(spec, 'class_membership_idx', ())
         if not cm_idx or len(cm_idx) != C - 1 or K_mem == 0:
             # Fallback: all membership vars for all classes (backward compat)
@@ -1116,7 +1122,7 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
         ll_classes = []
         for c in range(C):
             base_spec_c = replace(base_spec_nolc, model=models[c])
-            # â”€â”€ Per-class data slicing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            # ── Per-class data slicing ─────────────────────────────────
             _data_c = data
             _spec_c = base_spec_c
             cfix = spec.class_fixed_idx[c] if spec.class_fixed_idx and c < len(spec.class_fixed_idx) else None
@@ -1149,10 +1155,10 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
             and spec.model in ("poisson", "nb") and not spec.zero_inflated):
         return _nested_hierarchical_loglik(params, data, spec, indivi)
 
-    # â”€â”€ SINGLE-CLASS BRANCH (unchanged from main_hpc) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── SINGLE-CLASS BRANCH (unchanged from main_hpc) ───────────────
     blocks = unpack_params(params, spec)
     eta    = build_eta(params, data, spec)
-    # Linear-predictor models work in data scale â€” wider clip to preserve gradients.
+    # Linear-predictor models work in data scale — wider clip to preserve gradients.
     # Survival AFT families also use log(t) scale so their etas are unbounded.
     if spec.model in {"gaussian", "tobit", "weibull", "loglogistic"}:
         eta = jnp.clip(eta, -500.0, 500.0)
@@ -1228,7 +1234,7 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
     else:
         ll = ll_count
 
-    # â”€â”€ Variance regularisation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Variance regularisation ───────────────────────────────────────
     # Keep random-SD / dispersion scale params from collapsing to zero.
     vr = float(getattr(spec, "variance_reg", 0.0))
     if vr and vr > 0.0:
@@ -1242,7 +1248,9 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
     ll       = ll * mask
     ll_panel = jnp.sum(ll, axis=1)
 
-    if R > 1:
+    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
+        ll_ind = _hpc._joint_group_loglik(ll_panel, data)
+    elif R > 1:
         ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
     else:
         ll_ind = ll_panel.squeeze(-1)
@@ -1326,18 +1334,18 @@ def _nested_hierarchical_loglik(params, data, spec, indivi=False):
 _hpc.mixed_model_loglik = mixed_model_loglik
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-# 7.  fit_em â€” EM algorithm aware of membership covariates
+# ═══════════════════════════════════════════════════════════════════════
+# 7.  fit_em — EM algorithm aware of membership covariates
 #
 #     The original fit_em in main_hpc.py treated params[C*K_base:] as a
 #     flat (C-1,) logits vector.  With membership variables the gamma
-#     section has shape (C-1, K_mem+1) â€” one intercept + K_mem slopes
+#     section has shape (C-1, K_mem+1) — one intercept + K_mem slopes
 #     per class-pair.  This replacement:
-#       â€¢ E-step: computes individual-specific log_pi via per-class Z_c @ gamma_c
-#       â€¢ M-step (gamma): minimises the weighted MNL cross-entropy per class
-#       â€¢ M-step (theta): unchanged (weighted outcome log-lik per class)
+#       • E-step: computes individual-specific log_pi via per-class Z_c @ gamma_c
+#       • M-step (gamma): minimises the weighted MNL cross-entropy per class
+#       • M-step (theta): unchanged (weighted outcome log-lik per class)
 #     When K_mem=0 the behaviour is identical to the original.
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 def fit_em(init_params, data, spec: ModelSpec,
            max_iter=100, tol=1e-6, verbose=True, return_trace=False):
@@ -1368,7 +1376,7 @@ def fit_em(init_params, data, spec: ModelSpec,
     K_mem      = spec.K_membership
     models     = spec.models  # per-class model strings
     base_spec_nolc = replace(spec, latent_classes=1)
-    # â”€â”€ Per-class membership indices â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Per-class membership indices ───────────────────────────────────
     cm_idx = getattr(spec, 'class_membership_idx', ())
     if not cm_idx or len(cm_idx) != C - 1 or K_mem == 0:
         cm_idx = tuple(tuple(range(K_mem)) for _ in range(C - 1))
@@ -1399,7 +1407,7 @@ def fit_em(init_params, data, spec: ModelSpec,
     N = int(data["y"].shape[0])
 
     # Per-class data: pre-slice Xf to each class's own fixed-effect columns
-    # (matching class_base_specs[c].Kf) once, up front â€” every per-class
+    # (matching class_base_specs[c].Kf) once, up front — every per-class
     # mixed_model_loglik call below must use this, not the unsliced `data`,
     # whenever class_fixed_idx has reduced that class's Kf below the global.
     class_data = []
@@ -1412,7 +1420,7 @@ def fit_em(init_params, data, spec: ModelSpec,
         else:
             class_data.append(data)
 
-    # Build per-class Z matrices (one per non-reference class) â€” fixed for all iters
+    # Build per-class Z matrices (one per non-reference class) — fixed for all iters
     Xmem_np = np.array(data["Xmem"])  # (N, P, K_mem)
     Z_mats = []   # list of (N, Kc+1) arrays, one per non-reference class
     for _c in range(C - 1):
@@ -1460,7 +1468,7 @@ def fit_em(init_params, data, spec: ModelSpec,
         # Temperature schedule for E-step
         # ==============================================================
         warmup_frac = min(1.0, iteration / max(1, max_iter * 0.4))
-        T = max(1.0, 2.0 - warmup_frac)              # 2.0 â†’ 1.0 over first 40%
+        T = max(1.0, 2.0 - warmup_frac)              # 2.0 → 1.0 over first 40%
 
         # ==============================================================
         # M-step budget (fixed: the jitted runners compile once per class,
@@ -1529,7 +1537,7 @@ def fit_em(init_params, data, spec: ModelSpec,
         if iteration >= 3 and np.any(mean_w < _collapse_cutoff):
             if verbose:
                 print(f"  [EM] class collapse at iter {iteration} "
-                      f"(min mean weight {mean_w.min():.4f} < {_collapse_cutoff:.4f}) â€” stopping early")
+                      f"(min mean weight {mean_w.min():.4f} < {_collapse_cutoff:.4f}) — stopping early")
             break
 
         # ==========================================================
@@ -1625,24 +1633,24 @@ def fit_em(init_params, data, spec: ModelSpec,
 _hpc.fit_em = fit_em          # keep original accessible as fit_em
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 7a-sq. fit_em_squarem
 #
 #   Drop-in replacement for fit_em that applies the Squared Extrapolation
 #   Method (SQUAREM) of Varadhan & Roland (2008) to accelerate convergence.
 #
 #   Algorithm (outer loop):
-#     1. Î¸â‚ = F(Î¸)      â€” one full E+M step
-#     2. Î¸â‚‚ = F(Î¸â‚)     â€” second full E+M step
-#     3. r = Î¸â‚ âˆ’ Î¸,  v = Î¸â‚‚ âˆ’ 2Î¸â‚ + Î¸
-#     4. Î± = min(âˆ’â€–râ€–/â€–vâ€–, âˆ’1)      (step length â‰¤ âˆ’1)
-#     5. Î¸_prop = Î¸ âˆ’ 2Î±Â·r + Î±Â²Â·v   (extrapolation)
-#     6. Step-halve Î± toward âˆ’1 until LL(Î¸_prop) â‰¥ LL at step 1
-#        or fall back to Î¸â‚‚ if no gain.
+#     1. Î¸₁ = F(Î¸)      — one full E+M step
+#     2. Î¸₂ = F(Î¸₁)     — second full E+M step
+#     3. r = Î¸₁ − Î¸,  v = Î¸₂ − 2Î¸₁ + Î¸
+#     4. Î± = min(−‖r‖/‖v‖, −1)      (step length ≤ −1)
+#     5. Î¸_prop = Î¸ − 2Î±·r + Î±²·v   (extrapolation)
+#     6. Step-halve Î± toward −1 until LL(Î¸_prop) ≥ LL at step 1
+#        or fall back to Î¸₂ if no gain.
 #
 #   All parameters (theta + gamma) are unconstrained reals so no projection
 #   is needed after the extrapolation.
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 def fit_em_squarem(init_params, data, spec: ModelSpec,
                    max_iter=100, tol=1e-6, verbose=True, return_trace=False):
@@ -1674,7 +1682,7 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
     K_mem      = spec.K_membership
     models     = spec.models
     base_spec_nolc = replace(spec, latent_classes=1)
-    # â”€â”€ Per-class membership indices â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Per-class membership indices ───────────────────────────────────
     cm_idx = getattr(spec, 'class_membership_idx', ())
     if not cm_idx or len(cm_idx) != C - 1 or K_mem == 0:
         cm_idx = tuple(tuple(range(K_mem)) for _ in range(C - 1))
@@ -1704,7 +1712,7 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
     N = int(data["y"].shape[0])
 
     # Per-class data: pre-slice Xf to each class's own fixed-effect columns
-    # (matching class_base_specs[c].Kf) once, up front â€” every per-class
+    # (matching class_base_specs[c].Kf) once, up front — every per-class
     # mixed_model_loglik call below must use this, not the unsliced `data`,
     # whenever class_fixed_idx has reduced that class's Kf below the global.
     class_data = []
@@ -1731,7 +1739,7 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
         Z_mats.append(Z_c)
     Z_mats_jnp = tuple(jnp.array(Z_c) for Z_c in Z_mats)
 
-    # â”€â”€ Quick marginal loglik (no M-step) for step-halving checks â”€â”€â”€â”€â”€â”€
+    # ── Quick marginal loglik (no M-step) for step-halving checks ──────
     # Stable, once-compiled M-step runners (see _build_mstep_runners)
     theta_objectives, theta_runners, gamma_runners = _build_mstep_runners(
         C, class_data, class_base_specs, Z_mats_jnp,
@@ -1841,12 +1849,12 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
         params2, mean_w2 = _one_em_step(params1, T=T)
         em_calls += 1
 
-        # Collapse guard (after warmup) â€” threshold relaxes with more classes
+        # Collapse guard (after warmup) — threshold relaxes with more classes
         _collapse_cutoff = max(0.005, 0.02 / C)
         if outer_iter >= 3 and np.any(mean_w2 < _collapse_cutoff):
             if verbose:
                 print(f"  [SQUAREM] class collapse at outer_iter {outer_iter} "
-                      f"(min mean weight {mean_w2.min():.4f} < {_collapse_cutoff:.4f}) â€” stopping early")
+                      f"(min mean weight {mean_w2.min():.4f} < {_collapse_cutoff:.4f}) — stopping early")
             params = params2
             break
 
@@ -1876,7 +1884,7 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
                     used_alpha = alpha
                     accepted   = True
                     break
-                alpha = (alpha + (-1.0)) / 2.0  # halve toward Î± = âˆ’1
+                alpha = (alpha + (-1.0)) / 2.0  # halve toward Î± = −1
 
             params = p_acc
 
@@ -1915,14 +1923,14 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
 _hpc.fit_em = fit_em_squarem
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # 7b. _seed_classes_from_clusters
 #
 #     Given a single-class warm-start theta_1, cluster observations in
 #     the space of (fixed covariates, per-obs LL) and fit a per-cluster
 #     weighted model.  Returns C genuinely differentiated theta vectors,
 #     which prevents EM from collapsing all classes onto the same solution.
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 def _seed_classes_from_clusters(
     theta_1: np.ndarray,
@@ -2011,7 +2019,7 @@ def _seed_classes_from_clusters(
         if n_c >= 3:
             y_c_mean = float(np.maximum(y_all[in_cluster].mean(), 1e-3))
             # Shift intercept so the class predicts y_c_mean at the
-            # global covariate average â€” prevents EM collapse.
+            # global covariate average — prevents EM collapse.
             delta_intercept = np.log(y_c_mean) - np.log(y_global_mean)
             theta_c[0] = theta_c[0] + delta_intercept
         else:
@@ -2041,9 +2049,9 @@ def _seed_classes_from_clusters(
     return thetas
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-# 8.  print_summary â€” extended with membership gamma section
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
+# 8.  print_summary — extended with membership gamma section
+# ═══════════════════════════════════════════════════════════════════════
 
 def print_summary(result, objective, data, spec: ModelSpec,
                   param_index, se=None, return_df=None):
@@ -2053,7 +2061,7 @@ def print_summary(result, objective, data, spec: ModelSpec,
     variable, one row per class).
     """
 
-    # â”€â”€ LC DISPATCH â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── LC DISPATCH ─────────────────────────────────────────────────
     if spec.latent_classes > 1:
         C         = spec.latent_classes
         K_mem     = spec.K_membership
@@ -2083,7 +2091,7 @@ def print_summary(result, objective, data, spec: ModelSpec,
             se_all.append(se_np[oc:oc + kc])
 
         total_theta = class_offsets[-1] + class_K_base[-1] if C > 0 else 0
-        # â”€â”€ Per-class gamma extraction (jagged) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Per-class gamma extraction (jagged) ─────────────────────────
         cm_idx = getattr(spec, 'class_membership_idx', ())
         if not cm_idx or len(cm_idx) != C - 1 or K_mem == 0:
             cm_idx = tuple(tuple(range(K_mem)) for _ in range(C - 1))
@@ -2128,7 +2136,7 @@ def print_summary(result, objective, data, spec: ModelSpec,
         print(f"   Per-class distributions: {list(models)}")
         print("=" * 65)
 
-        # â”€â”€ Per-class outcome params â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Per-class outcome params ──────────────────────────────
         class DummyRes:
             pass
 
@@ -2173,9 +2181,9 @@ def print_summary(result, objective, data, spec: ModelSpec,
                     print(f"  param[{i}] = {float(val):+.6f}")
                 print()
 
-# â”€â”€ Membership gamma (per-class) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Membership gamma (per-class) ──────────────────────────
         # This whole block is display-only.  Wrap it so that any
-        # (e.g. formatting) failure cannot abort the fit â€” the fitted
+        # (e.g. formatting) failure cannot abort the fit — the fitted
         # model and its quality metrics are reported regardless.
         try:
             print("\n" + "=" * 65)
@@ -2212,7 +2220,7 @@ def print_summary(result, objective, data, spec: ModelSpec,
             if K_mem > 0:
                 print("  g_ck > 0: higher value of z_k -> higher probability of class c+1.")
 
-            # â”€â”€ Class shares â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            # ── Class shares ─────────────────────────────────────────
             print("\n" + "-" * 65)
             print("  MARGINAL CLASS PROBABILITIES (at sample-mean covariates)\n")
             for c in range(C):
@@ -2223,7 +2231,7 @@ def print_summary(result, objective, data, spec: ModelSpec,
             print(f"\n  [fitness error] membership summary: {exc}")
             print("  (model still fitted; continuing with raw results)")
 
-        # â”€â”€ Build summary dict for LC models â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Build summary dict for LC models ─────────────────────
         lc_ll = float(-objective(params_np))
         lc_k  = len(params_np)
         lc_n  = data["y"].shape[0]
@@ -2237,7 +2245,7 @@ def print_summary(result, objective, data, spec: ModelSpec,
             "class_probs":    pi_mean.tolist(),
         }
 
-    # â”€â”€ SINGLE-CLASS SUMMARY (delegate to main_hpc's print_summary) â”€
+    # ── SINGLE-CLASS SUMMARY (delegate to main_hpc's print_summary) ─
     _orig_print = _hpc.__dict__.get("_orig_print_summary")
     if _orig_print is None:
         # Fall back: minimal inline summary
@@ -2292,6 +2300,15 @@ def print_summary(result, objective, data, spec: ModelSpec,
                                else result.x)
         final_ll = float(-objective(params_np))
         k, n = len(params_np), data["y"].shape[0]
+        # The delegated printer already applied PARTE and recorded the
+        # likelihood at the PARTE vector (``loglik_parte``, plus aic_parte /
+        # bic_parte and the SE diagnostics) in its fit-stats dict.  Rebuilding
+        # the dict from scratch below used to drop all of that, so callers
+        # could not tell a shrunken vector from a collapsed one; keep the
+        # MLE-based entries above and carry the rest over.
+        inherited: dict = {}
+        if _named_df is not None:
+            inherited = dict(getattr(_named_df, "attrs", {}).get("fit_stats") or {})
         stats_out = {
             "loglik":   final_ll,
             "num_parm": k,
@@ -2299,6 +2316,8 @@ def print_summary(result, objective, data, spec: ModelSpec,
             "aic":      2 * k - 2 * final_ll,
             "bic":      k * np.log(n) - 2 * final_ll,
         }
+        for _key, _val in inherited.items():
+            stats_out.setdefault(_key, _val)
         if return_df is not None and return_df and _named_df is not None:
             # Carry the fit-stats dict along on the DataFrame so callers can
             # get BOTH from one (expensive) summary call -- the Hessian-based
@@ -2315,9 +2334,9 @@ _hpc._orig_print_summary = _hpc.print_summary
 _hpc.print_summary       = print_summary
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-# 9.  unpack_lc_params â€” helper for extracting per-class thetas + gamma
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
+# 9.  unpack_lc_params — helper for extracting per-class thetas + gamma
+# ═══════════════════════════════════════════════════════════════════════
 
 def unpack_lc_params(params, spec: ModelSpec):
     """
@@ -2427,9 +2446,9 @@ def compute_lc_posteriors(params, data, spec: ModelSpec):
     return posterior, log_pi, logL
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 # Public re-exports for experiment_package.py
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ═══════════════════════════════════════════════════════════════════════
 
 __all__ = [
     "ModelSpec",
@@ -2446,4 +2465,3 @@ __all__ = [
     "unpack_lc_params",
     "compute_lc_posteriors",
 ]
-

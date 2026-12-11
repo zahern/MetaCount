@@ -36,6 +36,12 @@ Typical use
     df2, new_cols = expand_forms(df, ["log_flow_z", "curvature_z"],
                                  include_hinge=True, include_interactions=True)
     variables = base_variables + new_cols          # offer them to the search
+
+Temporal design forms
+---------------------
+Non-spline event-phase, time-of-day, harmonic, interaction and lag columns are
+built by :mod:`metacountregressor.temporal_forms` and re-exported here.  They
+use the same column-based contract, so the existing search can choose them.
 """
 from __future__ import annotations
 
@@ -43,6 +49,19 @@ import re
 
 import numpy as np
 import pandas as pd
+
+try:
+    from .temporal_forms import (
+        TemporalDesign,
+        TemporalFormsConfig,
+        build_temporal_forms,
+    )
+except ImportError:  # flat import fallback
+    from temporal_forms import (
+        TemporalDesign,
+        TemporalFormsConfig,
+        build_temporal_forms,
+    )
 
 __all__ = [
     "TRANSFORMS",
@@ -52,6 +71,9 @@ __all__ = [
     "poisson_bic_screen",
     "discover_best_form",
     "DEFAULT_FORMS",
+    "TemporalFormsConfig",
+    "TemporalDesign",
+    "build_temporal_forms",
 ]
 
 _EPS = 1e-9
@@ -69,16 +91,30 @@ def _as_float(values) -> np.ndarray:
 
 
 def apply_transform(values, name: str, hinge_knot: float | None = None,
-                    center: float | None = None, scale: float | None = None):
-    """Apply a named 1-D transform, returning a finite-valued float array.
+                    center: float | None = None, scale: float | None = None,
+                    missing: str = "center"):
+    """Apply a named 1-D transform and standardise the result.
 
-    ``hinge_knot`` is required for the ``hinge`` form; ``center``/``scale`` are
-    optional z-scoring applied *after* the transform (recommended for squared
-    and inverse forms so the search sees a comparable scale).
+    ``hinge_knot`` is required for the ``hinge`` form.  ``center`` and
+    ``scale`` are applied *after* the transform.  When they are omitted, the
+    mean and standard deviation of the finite transformed values are used.
+
+    ``missing`` controls non-finite values, including missing inputs:
+
+    - ``"center"`` (default): replace them with the transformed centre,
+      standardised with the chosen ``center`` and ``scale``.
+    - ``"nan"``: keep them as ``nan``.
+    - ``"raise"``: raise ``ValueError``.
+
+    The default is an explicit imputation policy.  It never substitutes the
+    raw input mean, which is not the mean of a nonlinear transform.
     """
+    missing = str(missing).lower()
+    if missing not in {"center", "nan", "raise"}:
+        raise ValueError(
+            f"missing must be 'center', 'nan' or 'raise', got {missing!r}"
+        )
     x = _as_float(values)
-    if center is None:
-        center = float(np.nanmean(x)) if np.isfinite(x).any() else 0.0
     name = str(name).lower()
     with np.errstate(all="ignore"):
         if name in ("no", "none", "identity", "id"):
@@ -95,8 +131,10 @@ def apply_transform(values, name: str, hinge_knot: float | None = None,
         elif name == "cube":
             f = x ** 3
         elif name == "inv":
-            f = 1.0 / np.where(np.abs(x) < 1e-6,
-                               np.sign(x) * 1e-6 + (1e-6 if x == 0 else 0.0), x)
+            near_zero = np.abs(x) < 1e-6
+            safe = np.where(near_zero, np.sign(x) * 1e-6, x)
+            safe = np.where(near_zero & (safe == 0), 1e-6, safe)
+            f = 1.0 / safe
         elif name == "arcsinh":
             f = np.arcsinh(x)
         elif name == "exp_clip":
@@ -107,11 +145,28 @@ def apply_transform(values, name: str, hinge_knot: float | None = None,
             f = np.maximum(x - float(hinge_knot), 0.0)
         else:
             raise ValueError(f"unknown transform {name!r}")
+
+    finite = np.isfinite(f)
+    finite_values = f[finite]
+    transformed_center = float(finite_values.mean()) if finite_values.size else 0.0
+    if center is None:
+        center = transformed_center
     if scale is None:
-        sd = float(np.nanstd(f)) if np.isfinite(f).any() else 0.0
+        sd = float(finite_values.std()) if finite_values.size else 0.0
         scale = sd if sd > _EPS else 1.0
     out = (f - center) / scale
-    return np.where(np.isfinite(out), out, center)
+
+    if missing == "raise":
+        if np.any(~np.isfinite(out)):
+            raise ValueError(
+                "transform produced non-finite values; set missing='center' "
+                "or missing='nan'"
+            )
+        return out
+    if missing == "nan":
+        return np.where(np.isfinite(out), out, np.nan)
+    fill_value = (transformed_center - center) / scale
+    return np.where(np.isfinite(out), out, fill_value)
 
 
 TRANSFORMS = {

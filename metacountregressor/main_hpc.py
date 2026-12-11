@@ -15,7 +15,7 @@ except ImportError as _jaxopt_exc:  # pragma: no cover - dependency guard
         "metacountregressor requires the 'jaxopt' package.  "
         "Install the backend with:  pip install jax jaxlib jaxopt"
     ) from _jaxopt_exc
-from jaxopt import LBFGS, GradientDescent, NonlinearCG, BFGS
+from jaxopt import LBFGS, GradientDescent, NonlinearCG, BFGS, OptStep
 import pandas as pd
 import scipy.stats as stats
 try:
@@ -636,6 +636,74 @@ def build_cholesky(params, K):
 
 
 
+def _triangular_inv_cdf(u):
+    """Inverse CDF of the symmetric triangular distribution on [-1, 1].
+
+    The mode is 0.  ``u`` is a uniform draw in (0, 1).  The previous
+    implementation used ``2 * u - 1`` for the triangular branch, which is
+    the *uniform* inverse CDF: every triangular random parameter was
+    silently fitted and predicted as a uniform one.
+    """
+    u = jnp.clip(u, 1e-12, 1.0 - 1e-12)
+    return jnp.where(
+        u < 0.5,
+        -1.0 + jnp.sqrt(2.0 * u),
+        1.0 - jnp.sqrt(2.0 * (1.0 - u)),
+    )
+
+
+def _transform_correlated_draws(z_corr, mean, scale, dist_codes):
+    """Distribution transform for already-correlated normal draws.
+
+    ``z_corr[n, k, r]`` already contains the Cholesky scale, so the normal
+    and log-normal branches must *not* apply a second scale.  The bounded
+    triangular/uniform branches do need the marginal scale: their shape is
+    driven by ``Phi(z_corr / scale)`` and their support is
+    ``mean +/- scale``.  Standardising by the marginal SD first keeps the
+    copula (the rank dependence) and reproduces the independent-draw
+    marginal distribution exactly when K = 1.
+
+    Before this helper the correlated path passed a unit scale for every
+    distribution.  Correlated triangular/uniform coefficients therefore had
+    support ``mean +/- 1`` regardless of the fitted SD, while the
+    independent path used ``mean +/- sd``; the two model families were not
+    the same distribution.
+    """
+    scale = jnp.asarray(scale)
+    if mean.ndim == 1:
+        mean = mean[None, :, None]
+    else:
+        mean = mean[:, :, None]
+    if scale.ndim == 1:
+        scale = scale[None, :, None]
+    else:
+        scale = scale[:, :, None]
+    scale = jnp.clip(scale, 1e-12, None)
+
+    z = z_corr
+    z_std = z / scale
+    u = jsp.stats.norm.cdf(z_std)
+
+    beta_normal = mean + z
+    beta_lognormal = jnp.exp(mean + z)
+    beta_neglognormal = -jnp.exp(mean + z)
+    beta_tri = mean + scale * _triangular_inv_cdf(u)
+    beta_uniform = mean + scale * (2.0 * u - 1.0)
+
+    betas = jnp.stack(
+        [
+            beta_normal,
+            beta_lognormal,
+            beta_tri,
+            beta_uniform,
+            beta_neglognormal,
+        ],
+        axis=-1,
+    )
+    selector = jax.nn.one_hot(dist_codes, 5)[None, :, None, :]
+    return jnp.sum(betas * selector, axis=-1)
+
+
 def random_correlated(mean, chol_params, draws, K, dist_codes,
                       row_log_scale=None):
     """Correlated random coefficients beta_i = mean_i + D_i L v_i.
@@ -653,15 +721,16 @@ def random_correlated(mean, chol_params, draws, K, dist_codes,
     L = L.at[diag].set(_positive_scale(L[diag]))
 
     z_corr = jnp.einsum("ij,njr->nir", L, draws)
+    scale = jnp.diag(L)
     if row_log_scale is not None:
-        z_corr = z_corr * jnp.exp(jnp.clip(row_log_scale, -12.0, 6.0))[:, :, None]
+        row_scale = jnp.exp(jnp.clip(row_log_scale, -12.0, 6.0))
+        z_corr = z_corr * row_scale[:, :, None]
+        scale = scale[None, :] * row_scale
 
-    scale_dummy = jnp.zeros(K)  # not used, embedded in chol
-
-    beta = transform_draws(
+    beta = _transform_correlated_draws(
         z_corr,
         mean,
-        scale_dummy,
+        scale,
         dist_codes
     )
 
@@ -898,6 +967,14 @@ def ensure_3d(x):
     return x
 
 
+def _joint_group_loglik(ll_panel, data):
+    """Integrate the product of panel likelihoods sharing each group draw."""
+    n_groups = data["draws_g"].shape[0]
+    ll_group = jax.ops.segment_sum(
+        ll_panel, data["group_ids"], num_segments=n_groups)
+    return jsp.special.logsumexp(ll_group, axis=-1) - jnp.log(ll_panel.shape[-1])
+
+
 def transform_draws(draws, mean, scale, dist_codes):
     """
     draws: (N,K,R) standard normal or uniform
@@ -935,19 +1012,14 @@ def transform_draws(draws, mean, scale, dist_codes):
     # Neglognormal (strictly negative site effects for treatments that only reduce)
     beta_neglognormal = -jnp.exp(mean + scale * z)
 
-    # Triangular (using inverse CDF of symmetric triangular)
-    # Assume draws are uniform in (-1,1)
-    # Symmetric triangular on [mean - scale, mean + scale] via its inverse
-    # CDF. (The previous mean + scale*(2u - 1) is the UNIFORM inverse CDF,
-    # so "triangular" random parameters were silently uniform.)
-    u = jnp.clip(jsp.stats.norm.cdf(z), 1e-12, 1.0 - 1e-12)
-    t = jnp.where(u < 0.5, jnp.sqrt(2.0 * u) - 1.0,
-                  1.0 - jnp.sqrt(2.0 * (1.0 - u)))
-    beta_tri = mean + scale * t
-    
-        # Uniform (mean + scale * u) where u in (-1,1)
-    u = jsp.stats.norm.cdf(z) * 2 - 1
-    beta_uniform = mean + scale * u
+    # Triangular: inverse CDF of the symmetric triangular distribution
+    # with support [-1, 1] and mode 0.  ``2*u - 1`` is the *uniform*
+    # inverse CDF and was previously used for both branches.
+    u = jsp.stats.norm.cdf(z)
+    beta_tri = mean + scale * _triangular_inv_cdf(u)
+
+    # Uniform: inverse CDF on [-1, 1].
+    beta_uniform = mean + scale * (2.0 * u - 1.0)
 
     # Stack and select
     betas = jnp.stack([beta_normal, beta_lognormal, beta_tri, beta_uniform, beta_neglognormal], axis=-1)
@@ -1114,7 +1186,9 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi = False):
     ll_panel = jnp.sum(ll, axis=1)
 
     # ✅ Log-sum-exp simulation averaging
-    if R > 1:
+    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
+        ll_ind = _joint_group_loglik(ll_panel, data)
+    elif R > 1:
         ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
     else:
         ll_ind = ll_panel.squeeze(-1)
@@ -1376,6 +1450,16 @@ def build_model_from_manual_spec(
     return data, spec
 
 
+def _panel_group_codes(df, id_col, group_id_col):
+    ordered = df.sort_values(id_col, kind="mergesort")
+    if ordered[group_id_col].isna().any():
+        raise ValueError("group IDs must not be missing")
+    groups = ordered.groupby(id_col, sort=False, dropna=False)[group_id_col]
+    if (groups.nunique(dropna=False) != 1).any():
+        raise ValueError("group ID must be constant within each panel")
+    return ordered, pd.Categorical(groups.first()).codes
+
+
 def balance_panel_dataframe(df, id_col, y_col, feature_cols):
 
     # O(N) single-pass build: the old per-id boolean scan
@@ -1551,8 +1635,7 @@ def build_jax_data(
     # -----------------------------
     if group_id_col is not None and len(grouped_cols) > 0:
 
-        df_sorted = df.sort_values(id_col)
-        group_codes = df_sorted[group_id_col].astype("category").cat.codes.values
+        df_sorted, group_codes = _panel_group_codes(df, id_col, group_id_col)
         unique_groups = np.unique(group_codes)
         G = len(unique_groups)
 
@@ -1597,7 +1680,8 @@ def build_jax_data(
         # group_ids, so the rows cannot drift out of alignment if
         # balance_panel_dataframe drops an id.
         _tmp = df_sorted[list(hetro_cols)].copy()
-        _tmp["__group_code__"] = group_codes
+        _tmp["__group_code__"] = pd.Categorical(
+            df_sorted[group_id_col]).codes
         _Xh_group = (_tmp.groupby("__group_code__", observed=True)
                      [list(hetro_cols)].mean()
                      .reindex(range(G)).fillna(0.0).to_numpy(dtype=float))
@@ -1826,12 +1910,572 @@ def build_param_index(spec: ModelSpec):
 
 
 
-def compute_predictions(params, data, spec):
-        eta = build_eta(params, data, spec)
+# =========================================================
+# LEVEL-AWARE PREDICTION
+# =========================================================
+# A fitted specification can contain several layers above the fixed effects:
+# independent random parameters, correlated random parameters, grouped
+# random parameters, heterogeneity in means/variances, zero inflation, and
+# latent classes.  Prediction has to integrate over each layer in the right
+# order.  In particular:
+#   * one-sided mixing distributions (lognormal / neglognormal) must be
+#     averaged in the outcome space, not evaluated at the mean coefficient;
+#   * correlated random parameters need joint draws before the nonlinear
+#     link, or the cross-tail dependence is lost;
+#   * heterogeneity in means must shift every draw's mean;
+#   * latent classes need a weighted mixture, not the reference class alone;
+#   * zero inflation multiplies the conditional mean by (1 - pi).
+# The helpers below keep those levels explicit.
+
+def _prediction_class_layout(spec):
+    """Return ``[(offset, length), ...]`` and the per-class model names."""
+    C = max(1, int(getattr(spec, "latent_classes", 1)))
+    pindex = build_param_index(spec)
+
+    if C == 1:
+        return [(0, int(pindex["total_params"]))], [
+            str(getattr(spec, "model", "poisson"))
+        ]
+
+    if "class_offsets" in pindex and "class_K_base" in pindex:
+        offsets = list(pindex["class_offsets"])
+        lengths = list(pindex["class_K_base"])
+    else:
+        # Basic main_hpc layout: C equal-length class blocks followed by
+        # C - 1 class-shift logits.
+        K_base = int(pindex.get("K_base", pindex["total_params"] // C))
+        offsets = [c * K_base for c in range(C)]
+        lengths = [K_base] * C
+
+    models = list(getattr(spec, "models", ()) or ())
+    if len(models) < C:
+        models.extend([str(getattr(spec, "model", "poisson"))] * (C - len(models)))
+    return list(zip(offsets, lengths)), models[:C]
+
+
+def _prediction_class_data(data, spec, class_index):
+    """Slice the fixed-effect block when a class uses a different variable set."""
+    data_c = data
+    kf = int(data["Xf"].shape[2])
+    cfix = getattr(spec, "class_fixed_idx", ())
+    if cfix and class_index < len(cfix):
+        indices = list(cfix[class_index])
+        if len(indices) != kf:
+            data_c = dict(data)
+            data_c["Xf"] = data["Xf"][:, :, indices]
+            kf = len(indices)
+    return data_c, kf
+
+
+def _prediction_conditional_mean(eta, theta, spec_c):
+    """E[Y | eta, class parameters] for one class and one draw axis."""
+    model = str(getattr(spec_c, "model", "poisson")).lower()
+    blocks = unpack_params(theta, spec_c)
+
+    if model in {"poisson", "nb", "nb1"}:
+        return jnp.exp(eta)
+
+    if model == "gaussian":
+        return eta
+
+    if model == "lognormal":
+        # y = exp(eta + sigma * eps); E[y | eta] = exp(eta + sigma^2 / 2).
+        # The old predictor returned exp(eta), understating every duration
+        # prediction by exp(sigma^2 / 2).
+        sigma = jax.nn.softplus(blocks["sigma"])
+        return jnp.exp(eta + 0.5 * sigma ** 2)
+
+    if model == "tobit":
+        # Average the censored conditional mean over draws.  Applying the
+        # censoring correction to the draw-average eta is not the same
+        # expectation because Phi(z) * z is nonlinear in eta.
+        sigma = jax.nn.softplus(blocks["sigma"])
+        z = eta / sigma
+        return jsp.stats.norm.cdf(z) * eta + sigma * jsp.stats.norm.pdf(z)
+
+    raise ValueError(
+        f"level-aware prediction does not support model={model!r}; "
+        "supported families are poisson, nb, nb1, gaussian, lognormal, tobit."
+    )
+
+
+def _prediction_zero_inflation(theta, data_c, spec_c):
+    """Return the excess-zero probability pi, or None when the model has no ZI."""
+    if not bool(getattr(spec_c, "zero_inflated", False)):
+        return None
+    blocks = unpack_params(theta, spec_c)
+    if int(getattr(spec_c, "Kzi", 0)) > 0:
+        eta_zi = jnp.einsum(
+            "npk,k->np", data_c["Xzi"], blocks["beta_zi"]
+        )[..., None]
+    else:
+        eta_zi = jnp.zeros_like(data_c["y"][..., :1])
+    return jax.nn.sigmoid(eta_zi)
+
+
+def _prediction_outcome_draws(eta, theta, spec_c, pi, seed=0):
+    """Sample actual outcomes Y from one class and one draw axis.
+
+    ``eta`` and ``pi`` are the class-conditional linear predictor and
+    excess-zero probability.  This is the observation-level predictive
+    distribution, not the conditional mean.  It is what makes one-sided
+    random-parameter tails visible in prediction intervals: a lognormal
+    random coefficient creates a right-skewed distribution of Y, and the
+    Poisson/NB observation noise adds the count tail on top.
+    """
+    model = str(getattr(spec_c, "model", "poisson")).lower()
+    blocks = unpack_params(theta, spec_c)
+    rng = np.random.default_rng(int(seed))
+    eta_np = np.asarray(eta)
+
+    if model in {"poisson", "nb", "nb1"}:
+        mu = np.exp(eta_np)
+        if model == "poisson":
+            draws = rng.poisson(mu)
+        else:
+            log_alpha = np.asarray(blocks["alpha"])
+            alpha = float(np.exp(np.clip(log_alpha, -12.0, 12.0)))
+            if alpha < 1e-8:
+                draws = rng.poisson(mu)
+            elif model == "nb":
+                r = 1.0 / alpha
+                p = 1.0 / (1.0 + alpha * mu)
+                draws = rng.negative_binomial(r, p)
+            else:  # nb1: Var = mu * (1 + alpha)
+                r = mu / alpha
+                p = 1.0 / (1.0 + alpha)
+                draws = rng.negative_binomial(r, p)
+        if pi is not None:
+            structural_zero = rng.random(mu.shape) < np.asarray(pi)
+            draws = np.where(structural_zero, 0, draws)
+        return draws
+
+    if model == "gaussian":
+        sigma = float(jax.nn.softplus(blocks["sigma"]))
+        return rng.normal(eta_np, sigma)
+
+    if model == "lognormal":
+        sigma = float(jax.nn.softplus(blocks["sigma"]))
+        return rng.lognormal(mean=eta_np, sigma=sigma)
+
+    if model == "tobit":
+        sigma = float(jax.nn.softplus(blocks["sigma"]))
+        return np.maximum(0.0, rng.normal(eta_np, sigma))
+
+    raise ValueError(
+        f"predictive draws are not implemented for model={model!r}."
+    )
+
+
+def _prediction_class_weights(params, data, spec, class_probabilities=None):
+    """Prior class probabilities for new data (or a caller-supplied matrix)."""
+    C = max(1, int(getattr(spec, "latent_classes", 1)))
+    N = int(data["Xf"].shape[0])
+    if C == 1:
+        return jnp.ones((N, 1))
+
+    if class_probabilities is not None:
+        weights = jnp.asarray(class_probabilities, dtype=float)
+        if weights.ndim == 1:
+            weights = jnp.broadcast_to(weights[None, :], (N, C))
+        if weights.shape != (N, C):
+            raise ValueError(
+                f"class_probabilities must have shape ({N}, {C}); "
+                f"got {tuple(weights.shape)}."
+            )
+        return weights / jnp.clip(weights.sum(axis=1, keepdims=True), 1e-12, None)
+
+    pindex = build_param_index(spec)
+    if "class_gamma_offsets" in pindex and "class_gamma_sizes" in pindex:
+        # Latent-class patch layout: per-class membership equations.
+        K_mem = int(getattr(spec, "K_membership", 0))
+        cm_idx = getattr(spec, "class_membership_idx", ())
+        Xmem = data.get("Xmem", None)
+        logits = []
+        for c in range(C - 1):
+            offset = int(pindex["class_gamma_offsets"][c])
+            size = int(pindex["class_gamma_sizes"][c])
+            gamma = params[offset:offset + size]
+            indices = (
+                cm_idx[c]
+                if cm_idx and c < len(cm_idx)
+                else tuple(range(K_mem))
+            )
+            if K_mem > 0 and Xmem is not None and len(indices) > 0:
+                z_sub = jnp.mean(Xmem[:, :, list(indices)], axis=1)
+            else:
+                z_sub = jnp.zeros((N, 0))
+            z = jnp.concatenate([jnp.ones((N, 1)), z_sub], axis=1)
+            logits.append(z @ gamma)
+        logits_full = jnp.concatenate(
+            [jnp.zeros((N, 1))] + [v[:, None] for v in logits], axis=1
+        )
+    else:
+        # Basic main_hpc layout: C - 1 class-shift logits.
+        K_base = int(pindex.get("K_base", pindex["total_params"] // C))
+        raw = jnp.asarray(params[C * K_base:C * K_base + (C - 1)])
+        raw = jnp.broadcast_to(raw.reshape(1, C - 1), (N, C - 1))
+        logits_full = jnp.concatenate(
+            [jnp.zeros((N, 1)), raw], axis=1
+        )
+
+    return jax.nn.softmax(logits_full, axis=1)
+
+
+def _prediction_has_one_sided_mixing(spec):
+    """True when a random coefficient has a lognormal-type right/left tail."""
+    distributions = (
+        list(getattr(spec, "random_ind_dists", ()) or ())
+        + list(getattr(spec, "random_cor_dists", ()) or ())
+        + list(getattr(spec, "grouped_dists", ()) or ())
+    )
+    return any(
+        str(distribution).lower()
+        in {"lognormal", "neglognormal", "negative_lognormal"}
+        for distribution in distributions
+    )
+
+
+def _prediction_unstable_mean_terms(spec, data):
+    """Terms whose one-sided random coefficient makes E[Y] infinite.
+
+    If ``beta = exp(mu + sigma z)`` multiplies a positive covariate x, then
+    ``E[exp(x beta)]`` diverges: the lognormal moment generating function
+    does not exist for a positive argument.  The same happens for a
+    neglognormal coefficient on a negative covariate.  The likelihood is
+    finite, but the *mean* prediction is not; only medians/quantiles are
+    stable.  This helper finds those terms so prediction can warn instead of
+    returning a number dominated by a handful of enormous draws.
+    """
+    problems = []
+
+    def _check(names, distributions, design, kind):
+        if design is None:
+            return
+        names = list(names or ())
+        distributions = list(distributions or ())
+        if not names or not distributions:
+            return
+        values = np.asarray(design)
+        if values.ndim != 3 or values.shape[-1] == 0:
+            return
+        for k, (name, distribution) in enumerate(
+            zip(names, distributions)
+        ):
+            if k >= values.shape[-1]:
+                break
+            distribution = str(distribution).lower()
+            column = values[..., k]
+            if distribution == "lognormal" and np.any(column > 0):
+                problems.append((kind, name, distribution))
+            elif distribution in {"neglognormal", "negative_lognormal"} and np.any(
+                column < 0
+            ):
+                problems.append((kind, name, distribution))
+
+    _check(
+        getattr(spec, "random_ind_names", ()),
+        getattr(spec, "random_ind_dists", ()),
+        data.get("Xr_ind"),
+        "random_ind",
+    )
+    _check(
+        getattr(spec, "random_cor_names", ()),
+        getattr(spec, "random_cor_dists", ()),
+        data.get("Xr_cor"),
+        "random_cor",
+    )
+    _check(
+        getattr(spec, "grouped_names", ()),
+        getattr(spec, "grouped_dists", ()),
+        data.get("Xg"),
+        "grouped",
+    )
+    return problems
+
+
+def _prediction_resample_draws(data, spec, n_draws, seed):
+    """Replace the fitting draws with a larger/smaller prediction draw set."""
+    data = dict(data)
+    N = int(data["Xf"].shape[0])
+    if int(getattr(spec, "Kr_ind", 0)) > 0:
+        data["draws_ind"] = jnp.asarray(
+            generate_halton_normal(N, int(spec.Kr_ind), n_draws, seed=seed)
+        )
+    if int(getattr(spec, "Kr_cor", 0)) > 0:
+        data["draws_cor"] = jnp.asarray(
+            generate_halton_normal(N, int(spec.Kr_cor), n_draws, seed=seed + 1)
+        )
+    if int(getattr(spec, "Kg", 0)) > 0:
+        G = int(data["draws_g"].shape[0]) if jnp.ndim(data["draws_g"]) == 3 else 0
+        if G <= 0:
+            G = int(jnp.max(data["group_ids"])) + 1
+        data["draws_g"] = jnp.asarray(
+            generate_halton_normal(G, int(spec.Kg), n_draws, seed=seed + 2)
+        )
+    return data
+
+
+def _prediction_pool_draws(class_draws, weights, seed=0, n_draws=None):
+    """Sample a class for each draw, producing one mixture-predictive sample.
+
+    ``class_draws`` is (C, N, P, R).  The returned array is (N, P, R_eff); the
+    class label is independent across draws and distributed according to
+    ``weights``.  This is what makes quantiles of the predictive distribution
+    reflect both random-parameter and latent-class uncertainty.
+
+    When the model has no random-parameter blocks (R = 1) but class
+    uncertainty is present, ``n_draws`` tiles the single outcome draw before
+    sampling class labels.  That keeps class-mixture quantiles meaningful
+    without pretending to add random-parameter information.
+    """
+    C, N, P, R = class_draws.shape
+    if C == 1:
+        return np.asarray(class_draws[0])
+
+    class_draws_np = np.asarray(class_draws)
+    if n_draws is not None and int(n_draws) > R:
+        n_draws = int(n_draws)
+        repeats = int(np.ceil(n_draws / R))
+        class_draws_np = np.tile(class_draws_np, (1, 1, 1, repeats))[..., :n_draws]
+        R = n_draws
+
+    weights_np = np.asarray(weights, dtype=float)
+    weights_np = weights_np / np.clip(
+        weights_np.sum(axis=1, keepdims=True), 1e-12, None
+    )
+    cumulative = np.cumsum(weights_np, axis=1)
+    u = np.random.default_rng(seed).random((N, R))
+    class_index = (u[:, None, :] >= cumulative[:, :, None]).sum(axis=1)
+    class_index = np.clip(class_index, 0, C - 1)
+
+    one_hot = (class_index[..., None] == np.arange(C)).astype(float)
+    pooled = np.einsum("nrc,cnpr->npr", one_hot, class_draws_np)
+    return pooled
+
+
+def predict_model(
+    params,
+    data,
+    spec,
+    *,
+    level="population",
+    n_draws=None,
+    seed=0,
+    quantiles=None,
+    class_probabilities=None,
+):
+    """Predict at an explicit level of the model hierarchy.
+
+    Parameters
+    ----------
+    level : {"population", "median", "draws", "predictive", "components"}
+        ``"population"`` (default) returns E[Y | X], integrating over the
+        random-parameter draws and, for latent-class models, over the prior
+        class distribution.  ``"median"`` returns the median of the outcome
+        predictive distribution; use it for lognormal/neglognormal random
+        coefficients whose mean does not exist (see Notes).  ``"draws"``
+        returns the conditional mean E[Y | X, beta_r] for each
+        random-parameter draw (N, P, R), useful for seeing how much of the
+        dispersion comes from the mixing distribution.  ``"predictive"``
+        samples actual outcomes Y, including the Poisson/NB/lognormal/Tobit
+        observation noise; use this for quantiles and prediction intervals.
+        ``"components"`` returns the per-class means and class weights.
+    n_draws : int, optional
+        Resample the random-parameter draws for prediction.  Use a larger
+        number than the fitting R when a lognormal/neglognormal parameter is
+        present: the Monte-Carlo error of E[exp(beta)] is
+        ``sqrt((exp(sigma^2) - 1) / R)``, so R = 10 can be very noisy even
+        when the fit itself is stable.
+    quantiles : sequence of float, optional
+        When supplied with ``level="population"``, return a dict containing
+        the mean and the requested quantiles of the *outcome* predictive
+        distribution instead of only the mean.  Quantiles include random
+        parameters, latent classes, zero inflation and observation noise.
+    class_probabilities : array-like, optional
+        (N, C) class weights to use instead of the model's prior class
+        probabilities.  Pass posterior weights from ``compute_lc_posteriors``
+        for in-sample conditional predictions.
+
+    Returns
+    -------
+    (N, P) ndarray for the default level; otherwise a dict with the requested
+    components.  All arrays are NumPy so they can be written to CSV/JSON.
+
+    Notes
+    -----
+    For ``beta = exp(mu + sigma z)`` (lognormal), ``E[exp(x beta)]`` diverges
+    whenever ``x > 0``; for a neglognormal coefficient it diverges whenever
+    ``x < 0``.  The likelihood remains finite, but the mean prediction does
+    not.  In that case ``predict_model`` emits a ``RuntimeWarning``; use
+    ``level="median"`` or ``quantiles=[...]`` for a finite target.
+    """
+    level = str(level).lower()
+    if level not in {
+        "population", "mean", "median", "draws", "predictive", "components"
+    }:
+        raise ValueError(
+            "level must be one of 'population', 'median', 'draws', "
+            f"'predictive', or 'components'; got {level!r}."
+        )
+
+    median_only = level == "median"
+    if median_only:
+        level = "population"
+        quantiles = [0.5]
+
+    current_draws = 0
+    if int(getattr(spec, "Kr_ind", 0)) > 0:
+        current_draws = max(current_draws, int(data["draws_ind"].shape[-1]))
+    if int(getattr(spec, "Kr_cor", 0)) > 0:
+        current_draws = max(current_draws, int(data["draws_cor"].shape[-1]))
+    if int(getattr(spec, "Kg", 0)) > 0:
+        current_draws = max(current_draws, int(data["draws_g"].shape[-1]))
+
+    # Quantiles and outcome sampling are meaningless with a handful of
+    # draws, especially for one-sided mixing distributions.  A lognormal /
+    # neglognormal random coefficient also makes the *mean* prediction itself
+    # noisy: the relative Monte-Carlo error of E[exp(beta)] is
+    # sqrt((exp(sigma^2) - 1) / R), which is 41% at sigma = 1 and R = 10.
+    # Upgrade automatically; callers can still override n_draws explicitly.
+    needs_outcome_draws = level == "predictive" or quantiles is not None
+    if n_draws is None and (
+        needs_outcome_draws or _prediction_has_one_sided_mixing(spec)
+    ):
+        n_draws = max(current_draws, 200)
+
+    if n_draws is not None:
+        n_draws = int(n_draws)
+        if n_draws <= 0:
+            raise ValueError("n_draws must be a positive integer.")
+        if current_draws and current_draws != n_draws:
+            data = _prediction_resample_draws(data, spec, n_draws, seed)
+
+    C = max(1, int(getattr(spec, "latent_classes", 1)))
+    layout, models = _prediction_class_layout(spec)
+    base_spec = replace(spec, latent_classes=1) if C > 1 else spec
+
+    if level in {"population", "mean"} and not median_only:
+        count_like = any(
+            str(model).lower() in {"poisson", "nb", "nb1", "lognormal"}
+            for model in models
+        )
+        unstable = _prediction_unstable_mean_terms(spec, data) if count_like else []
+        if unstable:
+            import warnings
+
+            terms = ", ".join(
+                f"{kind}:{name} ({distribution})"
+                for kind, name, distribution in unstable
+            )
+            warnings.warn(
+                "E[Y] does not exist for one-sided random coefficient(s) "
+                f"{terms}: the design values put the lognormal/neglognormal "
+                "tail on the unbounded side. Use level='median' or "
+                "quantiles=[...] for a finite prediction, or re-specify the "
+                "distribution/sign.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+
+    class_mu = []       # marginal conditional mean (includes 1 - pi)
+    class_eta = []      # pre-link linear predictor, for outcome sampling
+    class_pi = []       # zero-inflation probability or None
+    class_theta = []
+    class_spec = []
+    for c, ((offset, length), model_c) in enumerate(zip(layout, models)):
+        theta = params[offset:offset + length]
+        data_c, kf = _prediction_class_data(data, spec, c)
+        spec_c = replace(base_spec, model=model_c, Kf=kf)
+        eta = build_eta(theta, data_c, spec_c)
         if eta.ndim == 2:
             eta = eta[..., None]
-        mu = jnp.exp(eta)
-        return mu
+        mu = _prediction_conditional_mean(eta, theta, spec_c)
+        pi = _prediction_zero_inflation(theta, data_c, spec_c)
+        if pi is not None:
+            mu = (1.0 - pi) * mu
+        class_mu.append(mu)
+        class_eta.append(eta)
+        class_pi.append(pi)
+        class_theta.append(theta)
+        class_spec.append(spec_c)
+
+    class_mu = jnp.stack(class_mu, axis=0)          # (C, N, P, R)
+    weights = _prediction_class_weights(
+        params, data, spec, class_probabilities=class_probabilities
+    )
+    class_mean = jnp.mean(class_mu, axis=-1)        # (C, N, P)
+    mean = jnp.einsum("cnp,nc->np", class_mean, weights)
+
+    if level in {"population", "mean"} and quantiles is None:
+        return np.asarray(mean)
+
+    if needs_outcome_draws:
+        class_y = []
+        for c in range(C):
+            eta_c = class_eta[c]
+            pi_c = class_pi[c]
+            if n_draws is not None and eta_c.shape[-1] < n_draws:
+                # No random-parameter block (R = 1) but the caller asked for
+                # an outcome distribution.  Repeating eta is correct: it
+                # gives independent observation draws at the same conditional
+                # mean instead of duplicating one already-sampled outcome.
+                repeats = int(np.ceil(n_draws / eta_c.shape[-1]))
+                eta_c = jnp.tile(eta_c, (1, 1, repeats))[..., :n_draws]
+                if pi_c is not None:
+                    pi_c = jnp.tile(pi_c, (1, 1, repeats))[..., :n_draws]
+            class_y.append(
+                _prediction_outcome_draws(
+                    eta_c, class_theta[c], class_spec[c],
+                    pi_c, seed=seed + 100 + c,
+                )
+            )
+        class_y = np.stack(class_y, axis=0)
+        pooled = _prediction_pool_draws(
+            class_y, weights, seed=seed, n_draws=n_draws
+        )
+        if level in {"population", "mean"}:
+            q = np.asarray(quantiles, dtype=float)
+            q_values = np.quantile(pooled, q, axis=-1)  # (Q, N, P)
+            q_values = np.moveaxis(q_values, 0, -1)     # (N, P, Q)
+            if median_only:
+                return q_values[..., 0]
+            return {
+                "mean": np.asarray(mean),
+                "quantiles": q_values,
+                "q": q,
+            }
+        return {
+            "draws": pooled,
+            "mean": np.asarray(mean),
+            "class_weight": np.asarray(weights),
+        }
+
+    if level == "draws":
+        pooled = _prediction_pool_draws(
+            class_mu, weights, seed=seed, n_draws=n_draws
+        )
+        return {
+            "draws": pooled,
+            "mean": np.asarray(mean),
+            "class_weight": np.asarray(weights),
+        }
+
+    return {
+        "mean": np.asarray(mean),
+        "class_mean": np.asarray(class_mean),
+        "class_weight": np.asarray(weights),
+    }
+
+
+def compute_predictions(params, data, spec):
+    """Draw-level predictions (N, P, R), integrating over latent classes.
+
+    Kept as the low-level hook used by ``evaluate_predictions``.  For a
+    single-class model this is the old behaviour; for a latent-class model
+    the draws now come from the class mixture instead of the reference class.
+    """
+    return predict_model(params, data, spec, level="draws")["draws"]
 
     
 def compute_standard_errors(params, objective, return_diagnostics=False):
@@ -2039,14 +2683,29 @@ def compute_regularized_estimates(
     parte_result : regularization.ParteResult for the fixed-effect block,
                    or None when fewer than 2 fixed effects exist
     """
-    from regularization import (
-        compute_regularized_estimates_jax,
-        compute_regularized_estimates as _compute_np,
-        multicollinearity_diagnostics,
-        condition_number_jax,
-        ParteResult,
-        apply_parte_to_fixed_effects,
-    )
+    # ``regularization`` lives inside this package, so the flat import only
+    # resolved when the package directory itself happened to be on sys.path;
+    # otherwise it raised ModuleNotFoundError here and the caller swallowed
+    # it, silently skipping PARTE for every fit.  Import relative to the
+    # package, keeping the flat fallback for a top-level ``import main_hpc``.
+    try:
+        from .regularization import (
+            compute_regularized_estimates_jax,
+            compute_regularized_estimates as _compute_np,
+            multicollinearity_diagnostics,
+            condition_number_jax,
+            ParteResult,
+            apply_parte_to_fixed_effects,
+        )
+    except ImportError:
+        from regularization import (
+            compute_regularized_estimates_jax,
+            compute_regularized_estimates as _compute_np,
+            multicollinearity_diagnostics,
+            condition_number_jax,
+            ParteResult,
+            apply_parte_to_fixed_effects,
+        )
 
     params_jax = jnp.asarray(params, dtype=float)
     # Hessian of the negative log-likelihood at the MLE — the Fisher
@@ -3628,6 +4287,7 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
     parte_applied = False
     params_raw    = params_mle      # default: show MLE params
     corrected_ll  = None
+    se_diagnostics = None
 
     if objective is not None and param_index is not None and se is None:
         try:
@@ -3646,10 +4306,10 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
     if not parte_applied:
         params_raw = params_mle
         if se is None:
-            se_raw = np.asarray(
-                compute_standard_errors(result.params, objective),
-                dtype=np.float64,
+            se_raw_j, se_diagnostics = compute_standard_errors(
+                result.params, objective, return_diagnostics=True
             )
+            se_raw = np.asarray(se_raw_j, dtype=np.float64)
         else:
             se_raw = se
 
@@ -3776,14 +4436,16 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
     if _scaler:
         df = unstandardize_summary_df(df, _scaler, spec)
 
-    # Recompute z and p (after possible back-transformation)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        df["z-value"] = np.where(
-            df["Std.Err"] > 1e-15,
-            df["Estimate"] / df["Std.Err"],
-            0.0,
-        )
-    df["p-value"] = 2 * (1 - stats.norm.cdf(np.abs(df["z-value"])))
+    # Recompute z and p (after possible back-transformation).  A NaN SE
+    # means the parameter is not identified in this fit; leave z and p as
+    # NaN instead of reporting the misleading p=1.0 produced by z=0.
+    _est = pd.to_numeric(df["Estimate"], errors="coerce").to_numpy(dtype=float)
+    _se = pd.to_numeric(df["Std.Err"], errors="coerce").to_numpy(dtype=float)
+    _z = np.full(_est.shape, np.nan, dtype=float)
+    _identified = np.isfinite(_se) & (_se > 1e-15)
+    _z[_identified] = _est[_identified] / _se[_identified]
+    df["z-value"] = _z
+    df["p-value"] = 2 * (1 - stats.norm.cdf(np.abs(_z)))
     # ==========================================================
     # CLEAN DISPLAY (remove raw columns)
     # ==========================================================
@@ -3819,10 +4481,14 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
         chol_rows = df[df["Parameter"].isin(chol_names)]
 
         idx = 0
+        # When PARTE shrinkage is applied the table column has been renamed
+        # from "Estimate" to "Estimate (PARTE)"; using the old name here
+        # raised KeyError: 'Estimate' from deep inside refit_and_print().
+        est_col = "Estimate (PARTE)" if parte_applied else "Estimate"
         for i in range(K):
             for j in range(i + 1):
                 row = chol_rows.iloc[idx]
-                L[i, j] = row["Estimate"]   # already transformed
+                L[i, j] = row[est_col]   # already transformed
                 idx += 1
 
         Sigma = L @ L.T
@@ -3859,6 +4525,33 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
         eval_ll = corrected_ll if (parte_applied and corrected_ll is not None) else mle_ll
         aic = 2*k - 2*eval_ll
         bic = k * np.log(n) - 2*eval_ll
+
+        # Keep the fit statistics attached to the named DataFrame.  This is
+        # what ExperimentBuilder.fit_manual_model() promotes into
+        # fit["summary"], so callers can reject non-identified fits instead
+        # of treating NaN SEs as p=1.0.
+        fit_stats = {
+            "loglik": mle_ll,
+            "num_parm": k,
+            "n_obs": n,
+            "aic": 2 * k - 2 * mle_ll,
+            "bic": k * np.log(n) - 2 * mle_ll,
+        }
+        if eval_ll != mle_ll:
+            fit_stats["loglik_parte"] = eval_ll
+            fit_stats["aic_parte"] = aic
+            fit_stats["bic_parte"] = bic
+        if se_diagnostics is not None:
+            _diag = dict(se_diagnostics)
+            _unreliable = list(_diag.get("unreliable_indices", []))
+            _diag["unreliable_parameters"] = [
+                names[i] for i in _unreliable if 0 <= i < len(names)
+            ]
+            fit_stats["se_reliable"] = not bool(_unreliable)
+            fit_stats["n_unreliable_se"] = len(_unreliable)
+            fit_stats["se_diagnostics"] = _diag
+            df.attrs["se_diagnostics"] = _diag
+        df.attrs["fit_stats"] = fit_stats
 
         print("\n------------------------------------------------")
         print(f"Log-Likelihood (MLE):              {mle_ll:>14.4f}")
@@ -4122,6 +4815,65 @@ def _random_mean_scale_pairs(spec, param_index):
     return pairs
 
 
+def run_lbfgs_with_trace(solver, init_params, *, label="LBFGS"):
+    """Run an L-BFGS solver while recording the objective at every iteration.
+
+    ``jaxopt.LBFGS.run`` compiles the update loop and returns only the final
+    state, so the optimizer does not otherwise expose a loss trajectory.  This
+    helper applies the same ``update`` calls and stopping rule as
+    ``LBFGS._run``, but keeps the state values in a Python list.  The trace is
+    therefore the actual objective used by the fit, not a post-hoc refit from
+    the optimum.
+
+    Returns
+    -------
+    (result, trace)
+        ``result`` is a ``jaxopt.OptStep`` with the final parameters/state;
+        ``trace`` is a list of ``{iteration, objective, gradient_norm}``
+        dictionaries.  The loop is wrapped in ``run_with_oom_recovery`` so
+        GPU OOM handling remains unchanged.
+    """
+    maxiter = int(solver.maxiter)
+
+    def _run():
+        state = solver.init_state(init_params)
+        trace = [{
+            "iteration": int(state.iter_num),
+            "objective": float(state.value),
+            "gradient_norm": float(state.error),
+        }]
+
+        if maxiter == 0:
+            return OptStep(params=init_params, state=state), trace
+
+        # LBFGS._run always performs the first update, even when the initial
+        # gradient already satisfies the tolerance.  Mirror that behaviour so
+        # the traced fit is numerically identical to solver.run(init).
+        step = solver.update(init_params, state)
+        trace.append({
+            "iteration": int(step.state.iter_num),
+            "objective": float(step.state.value),
+            "gradient_norm": float(step.state.error),
+        })
+
+        for _ in range(maxiter - 1):
+            state = step.state
+            keep_going = bool(state.error > solver.tol)
+            if solver.stop_if_linesearch_fails:
+                keep_going = keep_going and not bool(state.failed_linesearch)
+            if not keep_going:
+                break
+            step = solver.update(step.params, state)
+            trace.append({
+                "iteration": int(step.state.iter_num),
+                "objective": float(step.state.value),
+                "gradient_norm": float(step.state.error),
+            })
+        return step, trace
+
+    return run_with_oom_recovery(_run, label=label)
+
+
 def random_parameter_convergence_diagnostics(
     params,
     objective,
@@ -4197,6 +4949,24 @@ def random_parameter_convergence_diagnostics(
             + ", ".join(report["boundary_parameters"])
         )
 
+    # A random coefficient whose mean drifts far outside a plausible scale
+    # is the other common boundary/degeneracy failure for GSE fits: the
+    # random scale and the mean compensate each other and the likelihood is
+    # flat in that direction.  Report these means explicitly instead of
+    # letting a finite log-likelihood hide the non-identification.
+    report["means"] = {}
+    report["divergent_mean_parameters"] = []
+    for pair in pairs:
+        mean_value = float(params_np[pair["mean_index"]])
+        report["means"][pair["label"]] = mean_value
+        if not np.isfinite(mean_value) or abs(mean_value) > 10.0:
+            report["divergent_mean_parameters"].append(pair["label"])
+    if report["divergent_mean_parameters"]:
+        report["warnings"].append(
+            "random-parameter mean diverged: "
+            + ", ".join(report["divergent_mean_parameters"])
+        )
+
     if not include_hessian:
         return report
 
@@ -4250,6 +5020,52 @@ def random_parameter_convergence_diagnostics(
     return report
 
 
+def random_parameter_identification_status(report):
+    """Return whether a random-parameter fit is identified and why not.
+
+    A finite log-likelihood is not sufficient evidence that a random-effect
+    model is estimable.  A boundary variance, a runaway random mean, a
+    near-singular random-parameter Hessian, or strong mean/scale coupling
+    means the random-effect block is not identified and must not be
+    presented as a clean fit.
+    """
+    if not report or not report.get("has_random_parameters"):
+        return True, ""
+
+    reasons = []
+    boundary = list(report.get("boundary_parameters") or [])
+    if boundary:
+        reasons.append(
+            "random SD at boundary: " + ", ".join(map(str, boundary))
+        )
+    divergent = list(report.get("divergent_mean_parameters") or [])
+    if divergent:
+        reasons.append(
+            "random mean diverged: " + ", ".join(map(str, divergent))
+        )
+
+    coupling = report.get("max_mean_scale_coupling")
+    try:
+        coupling = float(coupling)
+    except (TypeError, ValueError):
+        coupling = np.nan
+    if np.isfinite(coupling) and coupling >= 0.99:
+        reasons.append(f"random mean/log-SD coupling={coupling:.3f}")
+
+    condition = report.get("random_hessian_condition")
+    try:
+        condition = float(condition)
+    except (TypeError, ValueError):
+        condition = np.nan
+    if np.isfinite(condition) and condition >= 1e14:
+        reasons.append(f"random Hessian condition={condition:.1e}")
+
+    if not bool(report.get("stationary", False)):
+        reasons.append("random-parameter gradient is not stationary")
+
+    return (not reasons), "; ".join(reasons)
+
+
 class CountModel:
 
     def __init__(self, spec, data):
@@ -4260,6 +5076,7 @@ class CountModel:
         self.last_de_report = None
         self.last_rp_diagnostics = None
         self.last_multistart_report = None
+        self.last_optimization_trace = None
 
     def objective(self, params):
         return _call_loglik(params, self.data, self.spec)
@@ -4412,13 +5229,16 @@ class CountModel:
     '''
     def fit(
         self,
-        use_prefit=False,
+        use_prefit=True,
         use_continuous_de=False,
         de_maxiter=12,
         de_popsize=8,
         de_rel_span=1.5,
         de_abs_span=1.0,
         de_seed=0,
+        lbfgs_maxiter=2000,
+        lbfgs_tol=1e-6,
+        lbfgs_history_size=20,
     ):
 
         n_params = self.param_index["total_params"]
@@ -4514,13 +5334,30 @@ class CountModel:
             solver = jaxopt.ScipyMinimize(
                 fun=self.objective, method="SLSQP", maxiter=3000, tol=1e-8
             )
+            # SLSQP does not expose the L-BFGS state loop; keep convergence
+            # diagnostics but leave the iteration trace unavailable.
+            result = run_with_oom_recovery(
+                solver.run, init, label="CountModel.fit"
+            )
+            self.last_optimization_trace = None
         else:
-            solver = LBFGS(fun=self.objective)
-        # OOM-aware: on a GPU out-of-memory the call is retried after cache
-        # clears and finally falls back to the CPU device instead of crashing.
-        result = run_with_oom_recovery(
-            solver.run, init, label="CountModel.fit"
-        )
+            # The previous default (500 iterations, tol=1e-3) could stop
+            # while the GSE random-parameter block was still moving and leave
+            # every random SD at the variance floor.  Use the longer settings
+            # already documented in this module: 2,000 iterations, tighter
+            # gradient tolerance, and a 20-step L-BFGS history.
+            solver = LBFGS(
+                fun=self.objective,
+                maxiter=int(lbfgs_maxiter),
+                tol=float(lbfgs_tol),
+                history_size=int(lbfgs_history_size),
+            )
+            # OOM-aware: on a GPU out-of-memory the call is retried after
+            # cache clears and finally falls back to CPU.  The trace is the
+            # actual objective sequence from the successful L-BFGS run.
+            result, self.last_optimization_trace = run_lbfgs_with_trace(
+                solver, init, label="CountModel.fit"
+            )
 
         try:
             self.last_de_report["final_obj"] = float(self.objective(result.params))
@@ -4539,21 +5376,48 @@ class CountModel:
         k = len(self.params)
         return -2*self.loglik() + k*np.log(n)
 
-    def predict(self):
-        eta = np.asarray(_build_eta_jit(self.params, self.data, self.spec))
-        if self.spec.model == "gaussian":
-            return eta.mean(axis=-1)
-        if self.spec.model == "tobit":
-            # E[Y_obs | X] = Phi(z)*eta + sigma*phi(z),  z = eta/sigma
-            # Eq. (11) in Chand & Dixit (2018)
-            blocks = unpack_params(self.params, self.spec)
-            sigma  = float(np.logaddexp(0.0, np.asarray(blocks["sigma"])))
-            eta_m  = eta.mean(axis=-1)                  # (N, P)
-            z      = eta_m / sigma
-            phi_z  = np.exp(-0.5 * z ** 2) / np.sqrt(2.0 * np.pi)
-            return stats.norm.cdf(z) * eta_m + sigma * phi_z
-        mu = np.exp(eta)
-        return mu.mean(axis=-1)
+    def predict(
+        self,
+        level="population",
+        *,
+        n_draws=None,
+        seed=0,
+        quantiles=None,
+        class_probabilities=None,
+    ):
+        """Predict at an explicit level of the fitted model hierarchy.
+
+        The default (``level="population"``) is the unconditional mean
+        E[Y | X], integrating over random parameters and latent classes.  It
+        now:
+          * averages one-sided random parameters in outcome space (the old
+            code already did this for counts, but not for lognormal
+            durations or Tobit outcomes);
+          * applies the zero-inflation factor (1 - pi);
+          * mixes latent classes instead of using the reference class only;
+          * honours heterogeneity in means for every draw.
+
+        Pass ``level="median"`` for a finite prediction when a one-sided
+        random coefficient makes E[Y] infinite, ``level="draws"`` for the
+        conditional mean at each random-parameter draw,
+        ``level="predictive"`` for actual outcome draws (including
+        Poisson/NB/lognormal/Tobit observation noise), or
+        ``level="components"`` for per-class means and weights.  For
+        lognormal/neglognormal random parameters, ``n_draws`` is raised to
+        at least 200 automatically because the Monte-Carlo error of
+        E[exp(beta)] is ``sqrt((exp(sigma^2) - 1) / R)`` and is large in the
+        right tail; set it explicitly for tail quantiles.
+        """
+        return predict_model(
+            self.params,
+            self.data,
+            self.spec,
+            level=level,
+            n_draws=n_draws,
+            seed=seed,
+            quantiles=quantiles,
+            class_probabilities=class_probabilities,
+        )
 
     def scipy_trust(self, seed=0):
 
@@ -5836,6 +6700,26 @@ def run_stepwise(evaluator, seed):
     }
 
 #def run_nsga(evaluator, operator_class, seed, pop_size=30, max_iter=40):
+def structure_dimension(evaluator) -> int:
+    """Decision-vector length for an evaluator's structural search.
+
+    Single-class: roles + distributions + dispersion.
+    Latent-class:  add the LC gene and the per-class outcome masks.
+    Membership roles 7/8 also need the per-class membership-mask block
+    (4D+2); without it the solver could choose a membership variable but not
+    which class(es) it enters.
+    """
+    D = len(evaluator.vars)
+    max_lc = int(getattr(evaluator, "max_latent_classes", 1) or 1)
+    if max_lc <= 1:
+        return 2 * D + 1
+    has_membership = any(
+        7 in roles or 8 in roles
+        for roles in getattr(evaluator, "allowed_roles", {}).values()
+    )
+    return (4 * D + 2) if has_membership else (3 * D + 2)
+
+
 def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
 
     np.random.seed(seed)
@@ -5843,7 +6727,7 @@ def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
     engine = NSGA2Engine(
     evaluator=evaluator,
     operator=operator,
-    dimension=2 * len(evaluator.vars)+1,
+    dimension=structure_dimension(evaluator),
     pop_size=pop_size,
     max_iter=max_iter,
     n_jobs=n_jobs,
@@ -7949,9 +8833,6 @@ if __name__ == "__main__":
 '''
     
    
-
-
-
 
 
 

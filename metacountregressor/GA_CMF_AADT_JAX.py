@@ -343,8 +343,40 @@ def get_cached_draws(n, R, n_rand, use_halton=True, seed=42,
     return _DRAW_CACHE[key][:, :, :n_rand]
 
 
+_GROUP_DRAW_CACHE = {}
+
+
+def get_group_draws(n_groups, R, n_rand, seed=42, dtype=None, max_cache=3):
+    """Draws for a pooling factor: i.i.d. across groups, one per group.
+
+    ``get_cached_draws`` fills the unit axis with a single stratified (Halton)
+    sequence.  That is right for per-row integration, where only each row's
+    marginal has to be standard normal, but wrong for a random effect: within
+    one replication the group values of a Halton block are nearly evenly spaced,
+    so their population sd is 0.10 rather than 1 and every group gets close to
+    the same draw.  A between-group variance cannot be represented that way at
+    any sigma -- the fitted likelihood rises monotonically in sigma while the
+    pooled and unpooled fits stay indistinguishable -- so a planted group sd is
+    never recovered.  Here the groups are i.i.d. standard normal, so their
+    sample sd is ~1 by construction and sigma is the between-group sd the model
+    claims.
+    """
+    if n_rand == 0:
+        return None
+    dim = max(_DRAW_MASTER_DIM, n_rand)
+    key = (int(n_groups), R, seed, dim, str(dtype))
+    if key not in _GROUP_DRAW_CACHE:
+        if len(_GROUP_DRAW_CACHE) >= max_cache:
+            _GROUP_DRAW_CACHE.pop(next(iter(_GROUP_DRAW_CACHE)))
+        rng = np.random.default_rng(seed)
+        m = rng.standard_normal((R, int(n_groups), dim))
+        _GROUP_DRAW_CACHE[key] = m.astype(dtype) if dtype is not None else m
+    return _GROUP_DRAW_CACHE[key][:, :, :n_rand]
+
+
 def clear_draw_cache():
     _DRAW_CACHE.clear()
+    _GROUP_DRAW_CACHE.clear()
 
 
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -871,7 +903,7 @@ def identification_report(result, y_jax, AADT_jax, baseline_jax, locals_jax,
                           selected_baseline, selected_local,
                           rand_baseline, rand_local, draws, model,
                           offset=None, integration='halton', ghq_points=7,
-                          cond_limit=1e8, eig_tol=1e-6, grad_tol=1e-3):
+                          cond_limit=1e8, eig_tol=1e-6, gain_tol=1e-6):
     """Local identification check from the exact Hessian at the optimum.
 
     Works on the correlation-scaled information matrix so units do not matter.
@@ -880,11 +912,19 @@ def identification_report(result, y_jax, AADT_jax, baseline_jax, locals_jax,
     it.  Sigmas that cannot be separated from zero — collapsed onto the mean,
     or no larger than their own standard error — are reported separately.
 
-    Convergence is checked rather than assumed: ``gradient_inf_norm`` is the
-    largest absolute derivative of the log-likelihood at the reported estimate
-    and ``converged`` is that against ``grad_tol``.  ``identified`` requires a
-    converged point as well as a positive-definite, well-conditioned Hessian,
-    because a singular or non-stationary optimum cannot identify anything.
+    Convergence is checked rather than assumed, on the Newton decrement:
+    ``stationarity_gain`` is half the quadratic form g' H^-1 g at the reported
+    estimate -- the log-likelihood a full Newton step could still buy -- and
+    ``converged`` is ``|stationarity_gain| <= gain_tol``.  The magnitude is what
+    has to vanish: a decrement far below zero is an indefinite information
+    matrix rather than a point with room to improve, and only a value small
+    enough to be rounding at a real optimum sits on either side of zero.  The
+    raw ``gradient_inf_norm`` is reported beside it but not tested: it is in
+    parameter units, so a coefficient measured in the hundreds carries a
+    gradient of ~1e-2 at a point that is the optimum to 1e-7 nats.
+    ``identified`` requires a converged point as well as a positive-definite,
+    well-conditioned Hessian, because a singular or non-stationary optimum
+    cannot identify anything.
     """
     rb, rl = tuple(rand_baseline), tuple(rand_local)
     simulate = any(rb) or any(rl)
@@ -921,10 +961,22 @@ def identification_report(result, y_jax, AADT_jax, baseline_jax, locals_jax,
         weak.append(idx)
     p_arr = np.asarray(p_star)
     # Stationarity at the reported point: a fit that stopped short of the
-    # optimum has an uninverted, and falsely "precise", Hessian.
+    # optimum has an uninverted, and falsely "precise", Hessian.  The test is
+    # the Newton decrement, not |grad|: with qld's beta[MCV] = 2.8e-4 on a
+    # covariate reaching 1732, the information entry is 1.3e9, so a gradient of
+    # 7.3e-3 is three orders of magnitude below the 1e-3 cutoff in *scaled*
+    # units and the Newton step it asks for buys 5.7e-8 nats -- invisible to
+    # the fit, which is why continuing the optimiser gains nothing.  g' H^-1 g
+    # is invariant to rescaling the parameters, so unlike |grad| it carries no
+    # dependence on the units a covariate happens to be measured in.
     grad = np.asarray(jax.grad(fn)(p_star), dtype=float)
     grad_inf = float(np.max(np.abs(grad))) if grad.size else 0.0
-    converged = bool(np.isfinite(grad_inf) and grad_inf <= grad_tol)
+    g_scaled = grad / d
+    try:
+        gain = 0.5 * float(g_scaled @ np.linalg.pinv(Hs, hermitian=True) @ g_scaled)
+    except np.linalg.LinAlgError:                      # pragma: no cover
+        gain = float("inf")
+    converged = bool(abs(gain) <= gain_tol)
     # Standard errors come from the same information matrix, rescaled from the
     # correlation-scaled form back to parameter units (SE_i = sqrt((Hs^-1)_ii)
     # / d_i), so "indistinguishable from zero" can be judged against sigma's
@@ -944,6 +996,7 @@ def identification_report(result, y_jax, AADT_jax, baseline_jax, locals_jax,
         "flat_sigmas": flat_sigmas,
         "sigma_se": sigma_se,
         "gradient_inf_norm": grad_inf,
+        "stationarity_gain": gain,
         "converged": converged,
         "hessian_positive_definite": bool(lam_min > 0),
         "identified": bool(converged and lam_min > 0 and cond < cond_limit
@@ -1163,6 +1216,30 @@ def sigma_is_flat(sigma, se, z=SIGMA_FLAT_Z):
     return bool(sigma / se < z)
 
 
+def group_rows(data, group_col):
+    """Row -> group index, and the number of groups a draw is shared over.
+
+    Returns ``(None, None)`` when no grouping factor is declared: each row then
+    gets its own draw, which is unobserved heterogeneity rather than pooling ---n
+    the mixing scale describes a spread across single observations and nothing
+    is borrowed between them.
+
+    With a group, one draw is drawn per group and every row in the group repeats
+    it.  The coefficient is then constant within a group and random across
+    groups, so ``sigma`` is the between-group standard deviation: group-specific
+    estimates shrink toward the population mean by the usual factor, and a
+    partial-pooling claim has a group to be about.
+    """
+    if group_col is None:
+        return None, None
+    if group_col not in data.columns:
+        raise KeyError(
+            f"pooling group {group_col!r} is not a column of the frame; the "
+            f"random coefficients cannot be drawn over a group that is absent")
+    uniques, codes = np.unique(np.asarray(data[group_col]), return_inverse=True)
+    return np.asarray(codes, dtype=int), int(len(uniques))
+
+
 def shape_draws(draws, dists=None, rho=0.0):
     """Impose a mixing distribution and an equicorrelation on standard draws.
 
@@ -1220,6 +1297,95 @@ def _draw_dist_names(dists_all, baseline_mask, local_mask,
     return names
 
 
+EXPOSURE_OFFSET_MODES = ("log_length", "none", "point")
+
+# The covariate that carries the exposure exponent when the unit offset is
+# dropped.  The engine and the search share one name, because the two offset
+# paths have to agree on which column is the exposure term.
+EXPOSURE_LOG_VAR = "LOGL"
+
+
+def exposure_offset(data, mode="log_length", require_length=False):
+    """Exposure offset for the count models, or None when there is none.
+
+    ``log_length`` is the historical behaviour: log(LENGTH) enters as an offset,
+    which fixes the length exponent at exactly one.
+
+    A frame with no LENGTH column gets no offset and no error, because not every
+    caller fits segment-length exposure: site-level totals and simulations that
+    set LENGTH = 1 pass through here too.  Pass ``require_length=True`` where a
+    missing column would silently mean the exponent was fitted as zero; the CMF
+    search and the share bundle do.
+
+    ``none`` returns None.  The offset is dropped and a log-length covariate
+    (``EXPOSURE_LOG_VAR``) carries the whole exponent, so that covariate's own
+    coefficient is the exponent rather than one plus it; use
+    ``check_exposure_terms`` to confirm a specification is wired that way.
+
+    Any other string raises, so a typo cannot silently restore the fixed
+    exponent that these fits are meant to free.
+    """
+    if mode not in EXPOSURE_OFFSET_MODES:
+        raise ValueError(f"offset_mode must be one of {EXPOSURE_OFFSET_MODES}, "
+                         f"not {mode!r}")
+    if mode == "none":
+        return None
+    if mode == "point":
+        # Point facilities have no length to normalise: the unit
+        # offset leaves AADT as the only exposure term, with its
+        # exponent estimated like any other coefficient.
+        return None
+    if "LENGTH" not in data.columns:
+        if require_length:
+            raise ValueError(
+                "offset_mode='log_length' needs a LENGTH column to form the "
+                "offset; pass offset_mode='none' with an "
+                f"{EXPOSURE_LOG_VAR} covariate to estimate the exponent "
+                "instead, or supply the length column")
+        return None
+    return np.log(np.asarray(data["LENGTH"], dtype=np.float64))
+
+
+def check_exposure_terms(upper, lower, mode):
+    """Raise unless a specification's covariates and the offset mode agree.
+
+    Only two wirings are self-consistent, and each puts log(length) in exactly
+    one place:
+
+    ``log_length``  the unit offset supplies log(length), so the specification
+                    must carry no log-length covariate;
+    ``none``        the offset is dropped, so the specification must carry
+                    ``EXPOSURE_LOG_VAR`` in its upper tier.
+
+    Anything else either counts exposure twice -- offset and covariate, with
+    the fitted coefficient silently becoming the exponent minus one -- or not
+    at all.  The rule lives next to the offset it guards so that every fit path
+    is held to it: the search, the final refit, and scripts that call
+    ``fit_final_model`` directly.
+    """
+    in_upper = EXPOSURE_LOG_VAR in {str(v) for v in upper}
+    in_lower = EXPOSURE_LOG_VAR in {str(v) for v in lower}
+    if in_lower:
+        raise ValueError(
+            f"{EXPOSURE_LOG_VAR} in the lower (AADT-dependent) tier would "
+            "multiply AADT; a length term belongs in the upper tier")
+    if mode == "log_length" and in_upper:
+        raise ValueError(
+            f"{EXPOSURE_LOG_VAR} is a covariate while the unit log(LENGTH) "
+            "offset is applied, so exposure enters twice and the coefficient "
+            "would be the exponent minus one; use offset_mode='none' or drop "
+            "the covariate")
+    if mode == "point" and in_upper:
+        raise ValueError(
+            f"{EXPOSURE_LOG_VAR} is a length term, but "
+            "offset_mode='point' uses AADT as the exposure")
+    if mode == "none" and not in_upper:
+        raise ValueError(
+            "offset_mode='none' drops the unit exposure offset, so "
+            f"{EXPOSURE_LOG_VAR} must be an upper-tier covariate; without it "
+            "the length exponent would be fitted as zero")
+
+
 def evaluate_model(solution,
                    data,
                    baseline_vars,
@@ -1234,7 +1400,9 @@ def evaluate_model(solution,
                    n_hops=3,
                    hop_step=0.5,
                    dists_all=None,
-                   rho=0.0):
+                   rho=0.0,
+                   offset_mode='log_length',
+                   group_col=None):
 
     k_base = len(baseline_vars)
     k_loc  = len(local_vars)
@@ -1244,6 +1412,11 @@ def evaluate_model(solution,
 
     active_baseline = [v for v, m in zip(baseline_vars, baseline_mask) if m]
     active_local    = [v for v, m in zip(local_vars,    local_mask)    if m]
+
+    # The exposure term and the offset mode must agree before anything is
+    # fitted: a layout that puts log(length) in both places (or neither) is not
+    # a model of the data, so it raises here rather than returning a number.
+    check_exposure_terms(active_baseline, active_local, offset_mode)
 
     if rand_baseline_all is None:
         rand_baseline_all = [False] * k_base
@@ -1260,11 +1433,10 @@ def evaluate_model(solution,
 
     y_np    = np.asarray(data["FREQ"],  dtype=np.float64)
     AADT_np = np.asarray(data["AADT"],  dtype=np.float64)
-    # Exposure offset: log(segment length) — matches paper's offset formulation
-    if "LENGTH" in data.columns:
-        offset_np = np.log(np.asarray(data["LENGTH"], dtype=np.float64))
-    else:
-        offset_np = None
+    # Exposure offset: log(segment length) by default, which fixes the length
+    # exponent at one.  offset_mode='none' drops it so a log-length covariate
+    # carries the exponent and the fit estimates it.
+    offset_np = exposure_offset(data, offset_mode)
     N       = len(y_np)
 
     # Standardise continuous predictors (non-binary) to mean=0, sd=1.
@@ -1289,10 +1461,23 @@ def evaluate_model(solution,
     elif integration == 'ghq' and n_rand > 0:
         draws, log_w = _ghq_draws(N, n_rand, ghq_points)
     else:
-        draws, log_w = get_cached_draws(N, R, n_rand, use_halton), None
-        draws = shape_draws(draws, _draw_dist_names(
-            dists_all, baseline_mask, local_mask,
-            rand_baseline_all, rand_local_all), rho)
+        # One draw per group when a pooling factor is declared, then the rows
+        # of each group share it; without one, a draw per row.  A group draw is
+        # a random effect, so it is drawn i.i.d. across groups: a stratified
+        # Halton block would put nearly the same number in every group.
+        gidx, n_groups = group_rows(data, group_col)
+        draws = (get_cached_draws(N, R, n_rand, use_halton) if gidx is None
+                 else get_group_draws(n_groups, R, n_rand))
+        log_w = None
+        # A fixed specification has nothing to draw (either helper returns
+        # None), and a pooling group then has nothing to expand over its rows.
+        # Guarding here is what lets a grouped, fixed-effect search fit run.
+        if draws is not None:
+            draws = shape_draws(draws, _draw_dist_names(
+                dists_all, baseline_mask, local_mask,
+                rand_baseline_all, rand_local_all), rho)
+            if gidx is not None:
+                draws = draws[:, jnp.asarray(gidx), :]
 
     n_params = count_params(rand_baseline, rand_local, model)
     p0       = np.zeros(n_params)
@@ -1356,6 +1541,25 @@ def evaluate_model(solution,
     se_approx = np.array(jnp.sqrt(jnp.maximum(1.0 / (jnp.abs(diag_hess) + 1e-30), 0.0)))
 
     params    = np.array(params)
+    # Site-specific AADT elasticity B_i = beta0 + sum_k beta_k z_ik.  The
+    # search may constrain the spread of B_i; the coefficients here are in
+    # standardised covariate space, but the spread across sites is invariant
+    # to that standardisation (it shifts beta0 by a constant only).
+    labels = _param_labels(active_baseline, active_local,
+                           rand_baseline, rand_local, model)
+    p = dict(zip(labels, params))
+    if k_loc_act:
+        elasticity = p["beta0"] + lmat_np @ np.asarray(
+            [p[f"beta[{v}]"] for v in active_local], dtype=float)
+    else:
+        elasticity = np.full(N, p["beta0"], dtype=float)
+    e05, e95 = np.quantile(elasticity, [0.05, 0.95])
+    std_info["elasticity"] = elasticity
+    std_info["elasticity_p05"] = float(e05)
+    std_info["elasticity_p95"] = float(e95)
+    std_info["elasticity_spread"] = float(e95 - e05)
+    std_info["elasticity_range"] = float(np.ptp(elasticity))
+
     z         = np.where(se_approx > 1e-12, params / se_approx, 0.0)
     p_vals    = 2 * (1 - norm.cdf(np.abs(z)))
     # exclude sigma and log_theta from significance test
@@ -1365,6 +1569,24 @@ def evaluate_model(solution,
     ])
     n_insig   = (p_vals[sig_mask] > 0.05).sum()
     penalty   = 5.0 * n_insig
+
+    # Expose the significance screen to the search objective.  The returned
+    # BIC already includes the soft penalty above; the extra fields let a
+    # caller impose a hard gate (max_insig) without refitting the candidate.
+    std_info["p_values"] = {str(lbl): float(pv)
+                            for lbl, pv in zip(labels, p_vals)}
+    # The fitted coefficients on the fitted (standardised) scale, keyed by
+    # parameter label.  A free-length fit's exposure exponent is its log-length
+    # coefficient, so a caller that scores a candidate has to be able to read
+    # the exponent the fit actually estimated: BIC cannot distinguish gamma
+    # from the old 1 + gamma convention, because both describe one likelihood.
+    std_info["coefficients"] = {str(lbl): float(val)
+                                for lbl, val in zip(labels, params)}
+    std_info["n_insig"] = int(n_insig)
+    std_info["insig_labels"] = [
+        str(lbl) for lbl, keep, pv in zip(labels, sig_mask, p_vals)
+        if keep and pv > 0.05
+    ]
 
     fmt_b = [f"{v}({'R' if r else 'F'})" for v, r in zip(active_baseline, rand_baseline)]
     fmt_l = [f"{v}({'R' if r else 'F'})" for v, r in zip(active_local,    rand_local)]
@@ -1715,7 +1937,8 @@ def fit_final_model(data,
                     rand_baseline, rand_local,
                     model='poisson', use_halton=True, R=500,
                     integration='halton', ghq_points=7, seed=42,
-                    dists=None, rho=0.0):
+                    dists=None, rho=0.0, offset_mode='log_length',
+                    start_params=None, group_col=None):
     """
     Re-estimates the GA-selected model at higher R for final inference.
 
@@ -1724,6 +1947,23 @@ def fit_final_model(data,
         the rule used by SAS PROC NLMIXED; nodes are centred/scaled at each
         observation's conditional mode).  For quadrature the node count is
         ghq_points ** n_random.
+
+    offset_mode: 'log_length' (default) applies the unit log(LENGTH) offset;
+        'none' drops it so an ``EXPOSURE_LOG_VAR`` covariate estimates the
+        exponent.  The mode is checked against the specification
+        (``check_exposure_terms``), so a fit cannot count exposure twice.
+
+    start_params: parameter vector in the original predictor space, ordered by
+        ``_param_labels``, to seed the refit with instead of the informed
+        start -- used to re-report a recorded fit.  The vector is polished to a
+        stationary point by the usual sequence.
+
+    group_col: the column naming the pooling group.  With it, the random
+        coefficients are drawn once per group and shared within it, so their
+        scale is a between-group variance; without it, draws are independent per
+        row and the mixture is heterogeneity rather than partial pooling.
+        Quadrature integration is unaffected: it evaluates every row against the
+        same node grid, so it cannot represent a group-level draw.
 
     Returns (result, y_jax, AADT_jax, baseline_jax, locals_jax, draws,
              std_info, offset_jax).
@@ -1734,6 +1974,8 @@ def fit_final_model(data,
 
     k_base = len(selected_baseline)
     k_loc  = len(selected_local)
+
+    check_exposure_terms(selected_baseline, selected_local, offset_mode)
 
     # ── Stage 1: fit on the standardised design ───────────────────────────
     # The search fits in standardised space for numerical stability, so the
@@ -1749,11 +1991,9 @@ def fit_final_model(data,
     lmat_raw = (data[selected_local].values.astype(np.float64)
                 if k_loc  > 0 else np.zeros((N, 0)))
 
-    # Exposure offset
-    if "LENGTH" in data.columns:
-        offset_np = np.log(np.asarray(data["LENGTH"], dtype=np.float64))
-    else:
-        offset_np = None
+    # Exposure offset; offset_mode='none' frees the length exponent, which a
+    # log-length covariate in the specification then carries.
+    offset_np = exposure_offset(data, offset_mode)
 
     y_jax        = jnp.array(y_np)
     AADT_jax     = jnp.array(AADT_np)
@@ -1765,8 +2005,23 @@ def fit_final_model(data,
     elif integration == 'ghq' and n_rand > 0:
         draws, log_w = _ghq_draws(N, n_rand, ghq_points)
     else:
-        draws, log_w = get_cached_draws(N, R, n_rand, use_halton, seed=seed), None
-        draws = shape_draws(draws, dists, rho)
+        # The pooling group, when the specification names one: draws are shared
+        # by the rows of a group, so sigma is a between-group standard
+        # deviation and the group estimates are shrunk toward the mean.
+        gidx, n_groups = group_rows(data, group_col)
+        # i.i.d. across groups for a pooling factor (see get_group_draws); the
+        # stratified block is for per-row integration only.
+        draws = (get_cached_draws(N, R, n_rand, use_halton, seed=seed)
+                 if gidx is None else
+                 get_group_draws(n_groups, R, n_rand, seed=seed))
+        log_w = None
+        # A fixed specification has nothing to draw: get_cached_draws returns
+        # None, and a pooling group then has nothing to expand over its rows.
+        # Guarding here is what lets a grouped, fixed-effect fit run at all.
+        if draws is not None:
+            draws = shape_draws(draws, dists, rho)
+            if gidx is not None:
+                draws = draws[:, jnp.asarray(gidx), :]
 
     n_params = count_params(rand_baseline, rand_local, model)
     _labels  = _param_labels(selected_baseline, selected_local,
@@ -1776,20 +2031,28 @@ def fit_final_model(data,
                           rand_baseline, rand_local, model)
 
     print("  Compiling JAX kernel (first call) …")
-    obj_std = make_objective(y_jax, AADT_jax, jnp.array(bmat_s), jnp.array(lmat_s),
-                             rand_baseline, rand_local, draws, R, model, offset_jax,
-                             log_w, integration, ghq_points)
-    res_std = run_optimizer_bounded(obj_std, p_start, _bnds,
-                                    method="SLSQP", maxiter=2000)
+    res_std = None
+    if start_params is None:
+        obj_std = make_objective(y_jax, AADT_jax, jnp.array(bmat_s),
+                                 jnp.array(lmat_s), rand_baseline, rand_local,
+                                 draws, R, model, offset_jax, log_w,
+                                 integration, ghq_points)
+        res_std = run_optimizer_bounded(obj_std, p_start, _bnds,
+                                        method="SLSQP", maxiter=2000)
 
     # ── Stage 2: refit in ORIGINAL predictor space ────────────────────────
     # Reporting and inference are on the interpretable scale (CMF per unit,
     # elasticity per original covariate).  The standardised solution is only
     # used to initialise, so the optimum is unchanged but the parameterisation
     # no longer distorts continuous-variable coefficients.
-    p0_orig = _unstandardise_params(
-        np.asarray(res_std.params), selected_baseline, selected_local,
-        rand_baseline, rand_local, model, b_means, b_stds, l_means, l_stds)
+    if res_std is None:
+        # A recorded fit is re-reported from where it was reported: the
+        # standardised stage only initialises, so it is skipped.
+        p0_orig = np.asarray(start_params, dtype=np.float64)
+    else:
+        p0_orig = _unstandardise_params(
+            np.asarray(res_std.params), selected_baseline, selected_local,
+            rand_baseline, rand_local, model, b_means, b_stds, l_means, l_stds)
 
     baseline_jax = jnp.array(bmat_raw)
     locals_jax   = jnp.array(lmat_raw)
@@ -1800,12 +2063,21 @@ def fit_final_model(data,
     # Refit from the warm start; also try a zero start and keep the better
     # optimum, since the warm start came from a slightly different
     # (reparameterised) surface and can occasionally settle in a poor basin.
-    res = run_optimizer_bounded(objective, p0_orig, _bnds,
-                                method="SLSQP", maxiter=2000)
-    res0 = run_optimizer_bounded(objective, p_start, _bnds,
-                                 method="SLSQP", maxiter=2000)
-    if float(objective(jnp.array(res0.params))) < float(objective(jnp.array(res.params))):
-        res = res0
+    # Each start is also tried with every sigma negated: the sign of sigma is
+    # not identified, and because a fixed finite draw set is not exactly
+    # symmetric the stationary point an optimiser reaches depends on the sign
+    # it was seeded with, so both signs are seeded and the better kept.
+    _is_sigma = np.array([lbl.startswith('sigma_') for lbl in _labels])
+    _starts = [p0_orig, p_start]
+    if _is_sigma.any():
+        _starts += [np.where(_is_sigma, -s, s) for s in _starts]
+    res = None
+    for _s in _starts:
+        _r = run_optimizer_bounded(objective, _s, _bnds,
+                                   method="SLSQP", maxiter=2000)
+        if res is None or (float(objective(jnp.array(_r.params)))
+                           < float(objective(jnp.array(res.params)))):
+            res = _r
     res, _ = _basin_hop(objective, res, float(objective(jnp.array(res.params))),
                         _bnds, n_hops=3, step=0.3)
     _xp, _fp = _newton_polish(objective, np.asarray(res.params), _bnds)

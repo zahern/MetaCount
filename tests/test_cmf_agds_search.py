@@ -11,7 +11,10 @@ def _data(n=1500, seed=1):
     aadt = rng.uniform(1000, 20000, n)
     x, z, w = rng.normal(size=(3, n))
     mu = np.exp(-8.0 + 0.3 * x + (0.9 + 0.2 * z) * np.log(aadt))
+    # the CMF search fits segment-length exposure, so the fixture carries the
+    # LENGTH column its contract requires
     return pd.DataFrame({"FREQ": rng.poisson(mu), "AADT": aadt,
+                         "LENGTH": rng.uniform(0.1, 2.0, n),
                          "X": x, "Z": z, "W": w})
 
 

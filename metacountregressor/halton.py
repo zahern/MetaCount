@@ -75,7 +75,7 @@ def generate_sobol_draws(
         elif dist in ("triangular", "triang"):
             sample[:, i] = triang.ppf(u, c=0.5)
         elif dist == "uniform":
-            sample[:, i] = 2.0 * u - 1.0          # maps [0,1] â†’ [-1, 1]
+            sample[:, i] = 2.0 * u - 1.0          # maps [0,1] → [-1, 1]
         else:
             warnings.warn(
                 f"Unknown distribution '{dist}' at dim {i}; keeping uniform [0,1].",

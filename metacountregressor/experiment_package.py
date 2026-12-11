@@ -423,7 +423,7 @@ from scipy.optimize import (
     differential_evolution as scipy_differential_evolution,
     minimize as scipy_minimize,
 )
-from typing import Optional, Dict, List, Union, Any
+from typing import Optional, Dict, List, Union, Any, Sequence
 from pathlib import Path
 
 try:
@@ -464,6 +464,8 @@ try:
         run_with_oom_recovery,
         _to_f64,
         random_parameter_convergence_diagnostics,
+        random_parameter_identification_status,
+        structure_dimension,
     )
     from .main_hpc_lc_patch import (
         ModelSpec,
@@ -508,6 +510,8 @@ except ImportError:
         run_with_oom_recovery,
         _to_f64,
         random_parameter_convergence_diagnostics,
+        random_parameter_identification_status,
+        structure_dimension,
     )
     from main_hpc_lc_patch import (
         ModelSpec,
@@ -606,6 +610,155 @@ LATENT CLASSES
 # StructureEvaluatorLC
 # ═══════════════════════════════════════════════════════════════════════
 
+
+class _AGDSEvaluatorObjective:
+    """Expose a ``StructureEvaluatorLC`` through the objective protocol that
+    :class:`~metacountregressor.metaheuristics.SparseEA_AGDS` expects.
+
+    ``SparseEA_AGDS`` was written against the legacy ``ObjectiveFunction``
+    (``_discrete_values``, ``get_num_parameters``, ``get_fitness`` ...).  The
+    structure evaluator speaks a different language: a decision vector of
+    ``[roles | distributions | dispersion | (latent classes)]`` scored by
+    ``fitness()`` and decoded by ``build_spec()``.  This adapter translates
+    between the two so ``ExperimentBuilder.run(algo='agds')`` searches the same
+    space as ``sa``/``de``/``hs`` instead of raising.
+
+    Gene domains come from the evaluator's own ``allowed_roles`` map, so a
+    constraint (``no_random``, ``force_fixed`` ...) also restricts what the
+    sparse representation may switch on instead of being scored as a penalty.
+    """
+
+    is_multi = False
+    maximize = False
+    algorithm = "agds"
+
+    def __init__(self, evaluator, instance_name: str = "run_agds"):
+        self.evaluator = evaluator
+        self._obj_1 = "bic"
+        self._obj_2 = None
+        self.instance_name = instance_name
+        self.Last_Sol = None
+        self.cache = {}
+
+        allowed = getattr(evaluator, "allowed_roles", {}) or {}
+        forced = getattr(evaluator, "_force_included_vars", set()) or set()
+        role_domains = []
+        for var in evaluator.vars:
+            roles = sorted({int(r) for r in allowed.get(var, list(range(10)))})
+            # A force_include variable has no 'excluded' role: leaving 0 in the
+            # domain would make the search propose an infeasible structure on
+            # almost every generation and stall on penalties.
+            if var in forced:
+                roles = [r for r in roles if r != 0] or roles
+            role_domains.append(roles)
+        # Positions that must never decode to "Excluded" (role 0).  The
+        # evaluator enforces force_include when it decodes a structure, not
+        # when it scores one, so a search that only ever sees scores would
+        # happily report an intercept-only model as its winner.
+        self._forced_idx = {i for i, v in enumerate(evaluator.vars) if v in forced}
+
+        n_vars = len(evaluator.vars)
+        # distributions: 0 = none, 1..4 = normal/lognormal/triangular/uniform
+        dist_domain = [0, 1, 2, 3, 4]
+        self._discrete_values = (
+            role_domains
+            + [list(dist_domain) for _ in range(n_vars)]
+            + [[0, 1]]                                   # dispersion (Poisson/NB)
+        )
+        max_lc = int(getattr(evaluator, "max_latent_classes", 1) or 1)
+        if max_lc > 1:
+            self._discrete_values.append(list(range(max_lc)))
+
+
+    # --- remaining legacy-objective accessors used by SparseEA_AGDS ---- #
+    def use_random_seed(self):
+        return False
+
+    def set_random_seed(self):
+        return None
+
+    def get_max_imp(self):
+        return 5
+
+    def get_max_time(self):
+        return 1.0e9
+
+    def get_hmcr(self):
+        return 0.9
+
+    def get_par(self):
+        return 0.3
+
+    def get_termination_iter(self):
+        return 200
+
+    def modify_initial_fit(self, data):
+        return data
+
+    def reconstruct_vector(self, data):
+        return data
+
+    # --- protocol used by SparseEA_AGDS ---------------------------------- #
+    def _get_obj1(self):
+        return self._obj_1
+
+    def _get_obj2(self):
+        return self._obj_2
+
+    def get_num_parameters(self):
+        return len(self._discrete_values)
+
+    def is_discrete(self, i):
+        return True
+
+    def get_value(self, i, j=None):
+        vals = self._discrete_values[i]
+        if j is None:
+            return int(vals[int(np.random.randint(len(vals)))])
+        return int(vals[int(j) % len(vals)])
+
+    def get_fitness(self, layout, multi=False, max_routine=2):
+        key = tuple(int(round(v)) for v in layout)
+        if any(key[i] == 0 for i in self._forced_idx):
+            return {"layout": list(key), self._obj_1: 1e9}
+        if key in self.cache:
+            return {"layout": list(key), self._obj_1: self.cache[key]}
+        try:
+            score = float(self.evaluator.fitness(np.asarray(key, dtype=float)))
+        except Exception:
+            score = 1e9
+        if not np.isfinite(score):
+            score = 1e9
+        self.cache[key] = score
+        self.Last_Sol = list(key)
+        return {"layout": list(key), self._obj_1: score}
+
+
+def _normalize_strong_heredity(strong_heredity, variables):
+    """Validate and normalise a child -> parents map for a search."""
+    if not strong_heredity:
+        return {}
+    known = set(variables)
+    normalised: dict[str, tuple[str, ...]] = {}
+    for child, parents in strong_heredity.items():
+        child = str(child)
+        if isinstance(parents, str):
+            parents = (parents,)
+        parents = tuple(str(parent) for parent in parents)
+        if not parents:
+            raise ValueError(f"strong heredity child {child!r} has no parents")
+        if child in parents:
+            raise ValueError(f"strong heredity child {child!r} is its own parent")
+        unknown = [name for name in (child, *parents) if name not in known]
+        if unknown:
+            raise ValueError(
+                "strong heredity names are not in the search variables: "
+                + ", ".join(unknown)
+            )
+        normalised[child] = parents
+    return normalised
+
+
 class StructureEvaluatorLC(StructureEvaluator):
     """
     Extends StructureEvaluator with:
@@ -615,10 +768,13 @@ class StructureEvaluatorLC(StructureEvaluator):
     """
 
     def __init__(self, *args, max_latent_classes: int = 3, mutual_exclusion=None,
-                 event_col: Optional[str] = None, **kwargs):
+                 strong_heredity=None, event_col: Optional[str] = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.max_latent_classes = max(1, int(max_latent_classes))
         self.mutual_exclusion = mutual_exclusion or []
+        self.strong_heredity = _normalize_strong_heredity(
+            strong_heredity, self.vars
+        )
         # Survival/hazard: column holding the 0/1 right-censoring flag.
         # None for every other family, in which case data["event"] is all
         # ones and the count/duration likelihoods ignore it.
@@ -757,6 +913,22 @@ class StructureEvaluatorLC(StructureEvaluator):
                             )
                             return None  # more than one active → invalid
 
+        if self.strong_heredity:
+            var_index = {var: i for i, var in enumerate(self.vars)}
+            for child, parents in self.strong_heredity.items():
+                if int(roles[var_index[child]]) == 0:
+                    continue
+                missing = [
+                    parent for parent in parents
+                    if int(roles[var_index[parent]]) == 0
+                ]
+                if missing:
+                    self.last_rejection_reason = (
+                        f"strong heredity violated: {child!r} needs "
+                        f"{', '.join(missing)}"
+                    )
+                    return None
+
         for i, var in enumerate(self.vars):
             role = int(roles[i])
             if role not in self.allowed_roles.get(var, [0]):
@@ -776,6 +948,13 @@ class StructureEvaluatorLC(StructureEvaluator):
 
             cm = class_mask[i] if struct_lc > 1 else 0
             mm = membership_mask[i] if struct_lc > 1 and len(membership_mask) > i else 0
+            if struct_lc > 1:
+                # Membership masks index the non-reference classes:
+                # 0 = all of them, 1 = class 2, ..., C-1 = class C.
+                # Solvers may emit values up to C; clamp so every generated
+                # mask maps to a real class instead of silently entering no
+                # class equation.
+                mm = min(max(int(mm), 0), struct_lc - 1)
             # Map class_mask to per-class inclusion (outcome equation)
             # 0 = all classes, 1 = class 1 only, 2 = class 2 only, ..., C = class C only
             in_class = []
@@ -828,16 +1007,17 @@ class StructureEvaluatorLC(StructureEvaluator):
             elif role == 7:
                 if struct_lc > 1:
                     membership.append(var)
-                    # Per-class membership: mm=0 → all non-reference classes; mm=c+1 → class c+1 only
+                    # Per-class membership: mm=0 → all non-reference
+                    # classes; mm=c → class c+1 only (1 => class 2, ...).
                     for _c in range(struct_lc - 1):
-                        if mm == 0 or mm == _c + 2:  # _c=0 → class 2, etc.
+                        if mm == 0 or mm == _c + 1:
                             class_membership[_c].append(var)
 
             elif role == 8:
                 if struct_lc > 1:
                     membership.append(var)
                     for _c in range(struct_lc - 1):
-                        if mm == 0 or mm == _c + 2:
+                        if mm == 0 or mm == _c + 1:
                             class_membership[_c].append(var)
                 fixed.append(var)
                 for c, inc in enumerate(in_class):
@@ -861,11 +1041,32 @@ class StructureEvaluatorLC(StructureEvaluator):
                 and v not in self._unidentifiable
             ]
             if not eligible_mem:
+                # Fallback: choose a variable that is *not* already carrying
+                # an outcome role.  The old fallback could pick a random
+                # parameter and also append it to fixed_terms, producing
+                # "appears under multiple roles (fixed, rdm)" failures.
+                occupied = set()
+                for terms in (rdm_ind, rdm_cor, grouped, hetero, zi, hetero_var):
+                    for term in terms:
+                        occupied.add(str(term).split(":")[0].strip())
                 eligible_mem = [
                     v for v in self.vars
-                    if self.allowed_roles.get(v, [0]) != [0]
+                    if v not in occupied
+                    and v not in fixed
+                    and (
+                        7 in self.allowed_roles.get(v, [])
+                        or 8 in self.allowed_roles.get(v, [])
+                    )
                     and v not in self._unidentifiable
                 ]
+                if eligible_mem:
+                    seed = abs(hash(tuple(int(x) for x in decision))) % (2 ** 32)
+                    rng = np.random.default_rng(seed)
+                    mem_var = eligible_mem[int(rng.integers(len(eligible_mem)))]
+                    membership.append(mem_var)
+                    for _c in range(struct_lc - 1):
+                        class_membership[_c].append(mem_var)
+                    eligible_mem = []  # already handled; skip the fixed branch
             if eligible_mem:
                 seed = abs(hash(tuple(int(x) for x in decision))) % (2 ** 32)
                 rng = np.random.default_rng(seed)
@@ -1210,15 +1411,22 @@ class StructureEvaluatorLC(StructureEvaluator):
                     "data":   data_train,
                     "bic":    float(bic),
                 }
-                # Export SPF report after successful fit
-                try:
-                    spf_results = export_spf_report(
-                        self._last_fit_cache, self.df, 
-                        output_dir="spf_exports", class_col="FC"
-                    )
-                    print(f"  [SPF Export] Generated SPF report for {len(spf_results)} classes")
-                except Exception as e:
-                    print(f"  [SPF Export] Warning: {e}")
+                # Export SPF report after successful fit.  This is a
+                # reporting step, not part of the objective, and the
+                # evaluator only holds a dataframe when the caller supplied
+                # one; without it every evaluation used to raise and print
+                # the same warning.
+                if getattr(self, "df", None) is not None:
+                    try:
+                        spf_results = export_spf_report(
+                            self._last_fit_cache, self.df,
+                            output_dir="spf_exports", class_col="FC"
+                        )
+                        print(f"  [SPF Export] Generated SPF report for {len(spf_results)} classes")
+                    except Exception as e:
+                        if not getattr(self, "_spf_export_warned", False):
+                            self._spf_export_warned = True
+                            print(f"  [SPF Export] Warning: {e}")
                 self._update_role_memory_from_fit(
                     params   = self._last_fit_cache["params"],
                     spec     = spec,
@@ -1305,15 +1513,22 @@ class StructureEvaluatorLC(StructureEvaluator):
                     "data":   data_train,
                     "bic":    float(bic),
                 }
-                # Export SPF report after successful fit
-                try:
-                    spf_results = export_spf_report(
-                        self._last_fit_cache, self.df, 
-                        output_dir="spf_exports", class_col="FC"
-                    )
-                    print(f"  [SPF Export] Generated SPF report for {len(spf_results)} classes")
-                except Exception as e:
-                    print(f"  [SPF Export] Warning: {e}")
+                # Export SPF report after successful fit.  This is a
+                # reporting step, not part of the objective, and the
+                # evaluator only holds a dataframe when the caller supplied
+                # one; without it every evaluation used to raise and print
+                # the same warning.
+                if getattr(self, "df", None) is not None:
+                    try:
+                        spf_results = export_spf_report(
+                            self._last_fit_cache, self.df,
+                            output_dir="spf_exports", class_col="FC"
+                        )
+                        print(f"  [SPF Export] Generated SPF report for {len(spf_results)} classes")
+                    except Exception as e:
+                        if not getattr(self, "_spf_export_warned", False):
+                            self._spf_export_warned = True
+                            print(f"  [SPF Export] Warning: {e}")
                 # Adaptive guard on the LC params (per-class fixed effects)
                 self._update_role_memory_from_fit(
                     params   = params_c,
@@ -1489,11 +1704,18 @@ class ForcedModelStructureEvaluatorLC(StructureEvaluatorLC):
         spec["model"] = self.forced_model
         if self.forced_model in {"lognormal", "gaussian", "tobit"}:
             spec["dispersion"] = 0
+            # Zero inflation is a count-model mechanism.  Carrying role-6
+            # terms into a Gaussian/lognormal/Tobit likelihood made
+            # mixed_model_loglik evaluate the NB zero mass for continuous
+            # outcomes (or fail), so strip the block structurally.
+            spec["zi_terms"] = []
+            spec["zero_inflated"] = False
         # Survival families carry a scale/shape parameter, not a
         # Poisson/NB dispersion bit, and have no zero-inflation block.
         if _survival_family_for(self.forced_model) is not None:
             spec["dispersion"] = 0
             spec["zi_terms"] = []
+            spec["zero_inflated"] = False
         return spec
 
 
@@ -1521,6 +1743,7 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
       - Random exploration : 0.15   (current behaviour)
     """
     D = self.dim_core
+    min_active = max(1, min(int(min_active), D))
     roles = solution[:D].astype(int)
 
     if T is not None and self.T0 is not None:
@@ -1696,6 +1919,7 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
         # ── RANDOM EXPLORATION (classic behavior) ─────────────────
         else:
             n_changes = np.random.randint(self.min_changes, self.max_changes + 1)
+            n_changes = max(1, min(int(n_changes), int(self.dim)))
             indices   = list(np.random.choice(self.dim, size=n_changes, replace=False))
 
             # Force at least one class_mask mutation when LC is enabled
@@ -1809,6 +2033,11 @@ def _survival_family_for(model: Optional[str]) -> Optional[str]:
         except ImportError:
             return None
     return model if model in ALL_SURVIVAL_FAMILIES else None
+
+
+def _evaluator_is_survival(evaluator) -> bool:
+    """True when an evaluator's forced_model is a survival/hazard family."""
+    return _survival_family_for(getattr(evaluator, "forced_model", None)) is not None
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2284,6 +2513,10 @@ class ExperimentBuilder:
         }
 
         df_fit = self.df if df is None else df
+        # build_model_from_manual_spec reads the group column from the spec,
+        # not the builder; copy it in unless the spec sets one.
+        if self.group_id_col is not None and "group_id_col" not in manual_spec:
+            manual_spec = {**manual_spec, "group_id_col": self.group_id_col}
         data, spec = build_model_from_manual_spec(
             df=df_fit,
             manual_spec=manual_spec,
@@ -2356,6 +2589,9 @@ class ExperimentBuilder:
                     else "time_ratio"
                 ),
                 "random_parameter_diagnostics": {},
+                "random_parameter_identified": True,
+                "random_parameter_identification_reason": "",
+                "optimization_trace": None,
                 "_summary_text": summary_text,
             })
 
@@ -2727,6 +2963,10 @@ class ExperimentBuilder:
             spec,
             param_index,
         )
+        (
+            random_parameter_identified,
+            random_parameter_identification_reason,
+        ) = random_parameter_identification_status(random_parameter_diagnostics)
 
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -2766,6 +3006,14 @@ class ExperimentBuilder:
         summary_text = buf.getvalue()
         if print_report:
             print(summary_text, end="")
+
+        if isinstance(summary, dict):
+            summary["random_parameter_identified"] = bool(
+                random_parameter_identified
+            )
+            summary["random_parameter_identification_reason"] = (
+                random_parameter_identification_reason
+            )
 
         # Named estimates/SEs/p-values so callers never have to scrape
         # summary_text.  print_summary returns the fit-stats dict unless
@@ -2833,6 +3081,11 @@ class ExperimentBuilder:
                 else "time_ratio"
             ) if _surv_family is not None else None,
             "random_parameter_diagnostics": random_parameter_diagnostics,
+            "random_parameter_identified": bool(random_parameter_identified),
+            "random_parameter_identification_reason": (
+                random_parameter_identification_reason
+            ),
+            "optimization_trace": getattr(fitted, "last_optimization_trace", None),
             "_summary_text": summary_text,
         })
 
@@ -3694,6 +3947,7 @@ class ExperimentBuilder:
         membership_override: Optional[Dict[str, list]] = None,
         exclude:             Optional[List[str]]       = None,
         mutual_exclusion:    Optional[List[List[str]]] = None,
+        strong_heredity:     Optional[Dict[str, Sequence[str]]] = None,
         mode:                str                       = "single",
         max_latent_classes:  int                       = 1,
         R:                   int                       = 200,
@@ -3721,6 +3975,12 @@ class ExperimentBuilder:
             or membership-only.
         exclude
             Columns to always exclude from the search.
+        mutual_exclusion
+            Groups of variables where at most one may be active.
+        strong_heredity
+            {child: [parent, ...]}: an active child needs every parent
+            active.  The search can drop the child, but never keeps an
+            orphan interaction.
         mode
             "single" (BIC) or "multi" (BIC + test RMSE).
         max_latent_classes
@@ -3755,23 +4015,11 @@ class ExperimentBuilder:
         if engine in {"numba", "numba-rp"} and model_family != "count":
             raise ValueError("engine='numba' is implemented for count models only")
 
-        if model_family != "count":
-            return self.build_search(
-                model_family=model_family,
-                variables=variables,
-                exclude=exclude,
-                mode=mode,
-                max_latent_classes=max_latent_classes,
-                R=R,
-                default_roles=default_roles,
-                fixed_override=fixed_override,
-                membership_override=membership_override,
-                engine=engine,
-                **family_kwargs,
-            )
-
         # Merge ModelConstraints (if supplied) with explicit override kwargs.
-        # Explicit kwargs always win over constraint-derived defaults.
+        # Explicit kwargs always win over constraint-derived defaults.  This
+        # must happen *before* delegating non-count families to build_search,
+        # otherwise constraints passed to build_evaluator(model_family="linear"
+        # | "duration" | "tobit" | "survival") were silently dropped.
         if constraints is not None:
             _ckw = constraints.to_evaluator_kwargs()
             fixed_override = {
@@ -3788,6 +4036,12 @@ class ExperimentBuilder:
             _c_mutex = _ckw.get("mutual_exclusion", [])
             if _c_mutex:
                 mutual_exclusion = (_c_mutex + (mutual_exclusion or [])) if mutual_exclusion else _c_mutex
+            _c_requires = _ckw.get("strong_heredity", {})
+            if _c_requires:
+                strong_heredity = {
+                    **_c_requires,
+                    **(strong_heredity or {}),
+                }
             # Distribution overrides from constraints (merged, explicit wins)
             if "dist_override" in _ckw:
                 family_kwargs.setdefault("dist_override", {})
@@ -3795,6 +4049,32 @@ class ExperimentBuilder:
                     **_ckw["dist_override"],
                     **family_kwargs["dist_override"],
                 }
+
+        if model_family != "count":
+            delegate = dict(
+                model_family=model_family,
+                variables=variables,
+                exclude=exclude,
+                mode=mode,
+                max_latent_classes=max_latent_classes,
+                R=R,
+                default_roles=default_roles,
+                fixed_override=fixed_override,
+                membership_override=membership_override,
+                engine=engine,
+                strong_heredity=strong_heredity,
+            )
+            if model_family == "cmf":
+                # CMFExperimentBuilder.build_jax_count_evaluator() accepts
+                # ModelConstraints directly and has no mutual-exclusion or
+                # distribution-override keyword.  Passing the converted
+                # overrides through build_search() made every CMF constraint
+                # call fail with "Unexpected arguments ... mutual_exclusion".
+                family_kwargs.pop("dist_override", None)
+                delegate["constraints"] = constraints
+            else:
+                delegate["mutual_exclusion"] = mutual_exclusion
+            return self.build_search(**delegate, **family_kwargs)
 
         variables = self._normalize_variables(variables, exclude)
         fixed_override = self._normalize_override_map(fixed_override, "fixed_override")
@@ -3841,6 +4121,10 @@ class ExperimentBuilder:
         allowed_dists = populate_allowed_distributions(variables, None)
 
         if engine == "numba":
+            if strong_heredity:
+                raise ValueError(
+                    "strong heredity is enforced by the JAX search; use engine='jax'"
+                )
             from .numba_count import NumbaFixedCountEvaluator
             self._evaluator = NumbaFixedCountEvaluator(
                 df                  = self.df,
@@ -3864,6 +4148,10 @@ class ExperimentBuilder:
             return self._evaluator
 
         if engine == "numba-rp":
+            if strong_heredity:
+                raise ValueError(
+                    "strong heredity is enforced by the JAX search; use engine='jax'"
+                )
             try:
                 from .numba_rp import NumbaRandomCountEvaluator
             except ImportError:
@@ -3898,6 +4186,7 @@ class ExperimentBuilder:
             allowed_roles         = allowed_roles,
             allowed_distributions = allowed_dists,
             mutual_exclusion      = mutual_exclusion,
+            strong_heredity       = strong_heredity,
             group_id_col          = self.group_id_col,
             mode                  = mode,
             R                     = R,
@@ -3934,6 +4223,7 @@ class ExperimentBuilder:
         model_family = (model_family or self.default_model_family).lower()
         engine = (engine or self.default_engine).lower()
         explicit_variables = variables
+        strong_heredity = kwargs.pop("strong_heredity", None)
 
         if engine not in {"jax", "numba", "numba-rp"}:
             raise ValueError("engine must be 'jax', 'numba' or 'numba-rp' for count models")
@@ -3948,6 +4238,7 @@ class ExperimentBuilder:
                 exclude=exclude,
                 model_family="count",
                 engine=engine,
+                strong_heredity=strong_heredity,
                 **kwargs,
             )
 
@@ -3959,10 +4250,17 @@ class ExperimentBuilder:
                 max_latent_classes = kwargs.pop("max_latent_classes", 2)
                 R = kwargs.pop("R", 200)
                 default_roles = kwargs.pop("default_roles", None)
+                mutual_exclusion = kwargs.pop("mutual_exclusion", None)
+                dist_override = kwargs.pop("dist_override", None)
                 fixed_override = self._normalize_override_map(kwargs.pop("fixed_override", None), "fixed_override")
                 membership_override = self._normalize_override_map(kwargs.pop("membership_override", None), "membership_override")
                 if default_roles is None:
-                    default_roles = [0, 1, 2, 3, 4, 5, 6]
+                    # Linear/Gaussian models have no count zero-inflation
+                    # block; grouped effects need a group id.  Keeping those
+                    # roles in the catalogue produced wasted infeasible fits.
+                    default_roles = [0, 1, 2, 3, 5]
+                    if self.group_id_col is not None:
+                        default_roles.append(4)
                     if max_latent_classes > 1:
                         default_roles.extend([7, 8])
                 evaluator = ForcedModelStructureEvaluatorLC(
@@ -3972,13 +4270,15 @@ class ExperimentBuilder:
                     offset_col=self.offset_col,
                     all_variables=variables,
                     allowed_roles=populate_allowed_roles(variables, {**fixed_override, **membership_override}, default_roles=default_roles),
-                    allowed_distributions=populate_allowed_distributions(variables, None),
+                    allowed_distributions=populate_allowed_distributions(variables, dist_override),
                     group_id_col=self.group_id_col,
                     mode=mode,
                     R=R,
                     max_latent_classes=max_latent_classes,
                     forced_model="gaussian",
                     event_col=self.event_col,
+                    mutual_exclusion=mutual_exclusion,
+                    strong_heredity=strong_heredity,
                 )
                 self._raise_on_unused_kwargs(kwargs, "linear search")
                 return LinearSearchProblem(
@@ -4004,11 +4304,15 @@ class ExperimentBuilder:
                 max_latent_classes = kwargs.pop("max_latent_classes", 2)
                 R = kwargs.pop("R", 200)
                 default_roles = kwargs.pop("default_roles", None)
+                mutual_exclusion = kwargs.pop("mutual_exclusion", None)
+                dist_override = kwargs.pop("dist_override", None)
                 fixed_override = self._normalize_override_map(kwargs.pop("fixed_override", None), "fixed_override")
                 membership_override = self._normalize_override_map(kwargs.pop("membership_override", None), "membership_override")
                 duration_variables = list(dict.fromkeys([*variables, budget_col]))
                 if default_roles is None:
-                    default_roles = [0, 1, 2, 3, 4, 5, 6]
+                    default_roles = [0, 1, 2, 3, 5]
+                    if self.group_id_col is not None:
+                        default_roles.append(4)
                     if max_latent_classes > 1:
                         default_roles.extend([7, 8])
                 evaluator = ForcedModelStructureEvaluatorLC(
@@ -4018,12 +4322,14 @@ class ExperimentBuilder:
                     offset_col=self.offset_col,
                     all_variables=duration_variables,
                     allowed_roles=populate_allowed_roles(duration_variables, {**fixed_override, **membership_override}, default_roles=default_roles),
-                    allowed_distributions=populate_allowed_distributions(duration_variables, None),
+                    allowed_distributions=populate_allowed_distributions(duration_variables, dist_override),
                     group_id_col=self.group_id_col,
                     mode=mode,
                     R=R,
                     max_latent_classes=max_latent_classes,
                     forced_model="lognormal",
+                    mutual_exclusion=mutual_exclusion,
+                    strong_heredity=strong_heredity,
                 )
                 self._raise_on_unused_kwargs(kwargs, "duration search")
                 return DurationSearchProblem(
@@ -4047,12 +4353,16 @@ class ExperimentBuilder:
             max_latent_classes = kwargs.pop("max_latent_classes", 2)
             R                  = kwargs.pop("R", 200)
             default_roles      = kwargs.pop("default_roles", None)
+            mutual_exclusion   = kwargs.pop("mutual_exclusion", None)
+            dist_override      = kwargs.pop("dist_override", None)
             fixed_override     = self._normalize_override_map(
                 kwargs.pop("fixed_override", None), "fixed_override")
             membership_override = self._normalize_override_map(
                 kwargs.pop("membership_override", None), "membership_override")
             if default_roles is None:
-                default_roles = [0, 1, 2, 3, 4, 5, 6]
+                default_roles = [0, 1, 2, 3, 5]
+                if self.group_id_col is not None:
+                    default_roles.append(4)
                 if max_latent_classes > 1:
                     default_roles.extend([7, 8])
             evaluator = ForcedModelStructureEvaluatorLC(
@@ -4066,20 +4376,24 @@ class ExperimentBuilder:
                     {**fixed_override, **membership_override},
                     default_roles=default_roles,
                 ),
-                allowed_distributions=populate_allowed_distributions(variables, None),
+                allowed_distributions=populate_allowed_distributions(variables, dist_override),
                 group_id_col=self.group_id_col,
                 mode=mode,
                 R=R,
                 max_latent_classes=max_latent_classes,
                 forced_model="tobit",
+                mutual_exclusion=mutual_exclusion,
+                strong_heredity=strong_heredity,
             )
             self._raise_on_unused_kwargs(kwargs, "tobit search")
             # Re-use LinearSearchProblem as the search wrapper (same SA driver)
             return LinearSearchProblem(
                 builder=self,
                 evaluator=evaluator,
+                family="tobit",
                 metadata={
                     "model": "tobit",
+                    "family": "tobit",
                     "variables": variables,
                     "max_latent_classes": max_latent_classes,
                 },
@@ -4125,6 +4439,10 @@ class ExperimentBuilder:
             mode = "single"
             R = kwargs.pop("R", 200)
             default_roles = kwargs.pop("default_roles", None) or [0, 1, 2, 3, 4, 5]
+            if self.group_id_col is None:
+                default_roles = [r for r in default_roles if r != 4]
+            mutual_exclusion = kwargs.pop("mutual_exclusion", None)
+            dist_override = kwargs.pop("dist_override", None)
             fixed_override = self._normalize_override_map(
                 kwargs.pop("fixed_override", None), "fixed_override")
             membership_override = self._normalize_override_map(
@@ -4155,13 +4473,15 @@ class ExperimentBuilder:
                 offset_col=self.offset_col,
                 all_variables=variables,
                 allowed_roles=allowed_roles,
-                allowed_distributions=populate_allowed_distributions(variables, None),
+                allowed_distributions=populate_allowed_distributions(variables, dist_override),
                 group_id_col=self.group_id_col,
                 mode=mode,
                 R=R,
                 max_latent_classes=max_latent_classes,
                 forced_model=surv_family,
                 event_col=self.event_col,
+                mutual_exclusion=mutual_exclusion,
+                strong_heredity=strong_heredity,
             )
             self._raise_on_unused_kwargs(kwargs, "survival search")
             # LinearSearchProblem is the generic "builder + evaluator" SA
@@ -4181,6 +4501,10 @@ class ExperimentBuilder:
             )
 
         if model_family == "cmf":
+            if strong_heredity:
+                raise ValueError(
+                    "strong heredity is not supported by the CMF search"
+                )
             try:
                 from .cmf_package import CMFExperimentBuilder
             except ImportError:
@@ -4201,6 +4525,17 @@ class ExperimentBuilder:
                 baseline_vars=baseline_vars,
                 local_vars=local_vars,
             )
+            cmf_constraints = kwargs.pop("constraints", None)
+            if cmf_constraints is not None:
+                cmf_kwargs = (
+                    cmf_constraints.to_evaluator_kwargs()
+                    if hasattr(cmf_constraints, "to_evaluator_kwargs")
+                    else cmf_constraints
+                )
+                if isinstance(cmf_kwargs, dict) and cmf_kwargs.get("strong_heredity"):
+                    raise ValueError(
+                        "strong heredity is not supported by the CMF search"
+                    )
             if cmf_driver in {"jax", "jax_count", "count", "main"}:
                 general_builder, evaluator, metadata = cmf_builder.build_jax_count_evaluator(
                     id_col=self.id_col,
@@ -4214,6 +4549,7 @@ class ExperimentBuilder:
                     max_latent_classes=kwargs.pop("max_latent_classes", 1),
                     R=kwargs.pop("R", 200),
                     default_roles=kwargs.pop("default_roles", None),
+                    constraints=cmf_constraints,
                 )
                 self._raise_on_unused_kwargs(kwargs, "cmf search")
                 return UnifiedCMFSearchProblem(
@@ -4417,7 +4753,7 @@ class ExperimentBuilder:
         # The LC gene (index 2*D+1) is only present when max_latent_classes > 1.
         # Without it the SA never generates valid LC solutions (IndexError in build_spec).
         has_lc = getattr(evaluator, "max_latent_classes", 1) > 1
-        dim    = 3 * D + 2 if has_lc else 2 * D + 1
+        dim    = structure_dimension(evaluator)
 
         print(f"\n  Running {algo.upper()} | dim={dim} | max_iter={max_iter} | seed={seed}")
 
@@ -4449,7 +4785,7 @@ class ExperimentBuilder:
             warm_start = defaults.pop("warm_start_cache", True)
             if warm_start and "init_solutions" not in defaults:
                 D_ = len(evaluator.vars)
-                want = 3 * D_ + 2 if has_lc else 2 * D_ + 1
+                want = dim
                 best_k, best_v = None, None
                 for k, v in getattr(evaluator, "cache", {}).items():
                     if isinstance(k, (tuple, list)) and len(k) == want:
@@ -4525,26 +4861,15 @@ class ExperimentBuilder:
             print(f"  Membership-only vars  : {n_mem_7}  (role 7)")
             print(f"  Membership+fixed vars : {n_mem_8}  (role 8)")
 
-            if refit:
-                _best_spec = None
-                try:
-                    _best_spec = evaluator.build_spec(best_solution)
-                except Exception:
-                    _best_spec = None
-                _surv = (_survival_family_for(_best_spec.get("model"))
-                         if isinstance(_best_spec, dict) else None)
-                if _surv is not None:
-                    # refit_and_print is wired to the count likelihood and
-                    # raised "Unknown model: weibull_ph" for every survival
-                    # search; refit survival winners on their own likelihood.
-                    _fit = self.fit_manual_model(
-                        manual_spec=_best_spec, model=_best_spec["model"],
-                        R=getattr(evaluator, "R", 200))
-                    print(_fit.get("_summary_text", ""), end="")
-                else:
-                    refit_and_print(evaluator, best_solution)
-                    save_run_summary_to_txt(evaluator, best_solution,
-                                            algo, seed, config_id)
+            if refit and not _evaluator_is_survival(evaluator):
+                refit_and_print(evaluator, best_solution)
+                save_run_summary_to_txt(evaluator, best_solution,
+                                        algo, seed, config_id)
+            elif refit:
+                # The survival evaluator already fitted SurvivalModel; the
+                # count-model refit below would crash on model='weibull_ph'
+                # ("Unknown model" from mixed_model_loglik).
+                print("  [refit] survival/hazard model: using evaluator fit")
             else:
                 print("  [refit] skipped (refit=False)")
 
@@ -4660,26 +4985,14 @@ class ExperimentBuilder:
             print(f"  Membership-only vars  : {n_mem_7}  (role 7)")
             print(f"  Membership+fixed vars : {n_mem_8}  (role 8)")
 
-            if refit:
-                _best_spec = None
-                try:
-                    _best_spec = evaluator.build_spec(best_solution)
-                except Exception:
-                    _best_spec = None
-                _surv = (_survival_family_for(_best_spec.get("model"))
-                         if isinstance(_best_spec, dict) else None)
-                if _surv is not None:
-                    # refit_and_print is wired to the count likelihood and
-                    # raised "Unknown model: weibull_ph" for every survival
-                    # search; refit survival winners on their own likelihood.
-                    _fit = self.fit_manual_model(
-                        manual_spec=_best_spec, model=_best_spec["model"],
-                        R=getattr(evaluator, "R", 200))
-                    print(_fit.get("_summary_text", ""), end="")
-                else:
-                    refit_and_print(evaluator, best_solution)
-                    save_run_summary_to_txt(evaluator, best_solution,
-                                            algo, seed, config_id)
+            if refit and not _evaluator_is_survival(evaluator):
+                refit_and_print(evaluator, best_solution)
+                save_run_summary_to_txt(evaluator, best_solution,
+                                        algo, seed, config_id)
+            elif refit:
+                print("  [refit] survival/hazard model: using evaluator fit")
+            else:
+                print("  [refit] skipped (refit=False)")
 
             metadata["elapsed_seconds"] = _time.time() - _t0
             result = {
@@ -4771,10 +5084,12 @@ class ExperimentBuilder:
                 decode_best_solution(best_solution, evaluator)
                 print(f"  Best BIC              : {best_score:.4f}")
 
-                if refit:
+                if refit and not _evaluator_is_survival(evaluator):
                     refit_and_print(evaluator, best_solution)
                     save_run_summary_to_txt(evaluator, best_solution,
                                             algo, seed, config_id)
+                elif refit:
+                    print("  [refit] survival/hazard model: using evaluator fit")
                 else:
                     print("  [refit] skipped (refit=False)")
             else:
@@ -4786,8 +5101,98 @@ class ExperimentBuilder:
                 result["saved_to"] = str(save_search_result(result, output_config, family="count", algorithm=algo, metadata=metadata))
             return result
 
+        elif algo == "agds":
+            # SparseEA-AGDS (Wang et al. 2025): sparse mask/decision
+            # representation with an adaptive genetic operator and dynamic
+            # scoring, then NSGA-III reference-point selection.  Same decision
+            # vector as the other engines; only the population machinery
+            # differs, so an existing specification search can swap 'sa' for
+            # 'agds'.
+            import warnings as _warnings
+            with _warnings.catch_warnings():
+                # metaheuristics is the legacy home of the engine; importing it
+                # warns that the module is going away, which is not useful to a
+                # caller who asked for this algorithm explicitly.
+                _warnings.simplefilter("ignore", FutureWarning)
+                from .metaheuristics import SparseEA_AGDS
+
+            agds_def = dict(pop_size=20, pc0=0.9, pm0=0.03, ref_divisions=12)
+            agds_def.update(algo_kwargs)
+            obj = _AGDSEvaluatorObjective(evaluator)
+            solver = SparseEA_AGDS(
+                obj,
+                _pop_size=int(agds_def["pop_size"]),
+                _max_iter=int(max_iter),
+                _pc0=agds_def["pc0"],
+                _pm0=agds_def["pm0"],
+                _ref_divisions=int(agds_def["ref_divisions"]),
+                verbose=bool(agds_def.get("verbose", False)),
+            )
+            run_out = solver.run()
+            best_solution = np.asarray(run_out[0], dtype=int)
+            best_score = float(run_out[1])
+            if not np.isfinite(best_score) or best_score >= 1e9:
+                raise RuntimeError(
+                    "AGDS found no feasible structure: every evaluated candidate "
+                    "was infeasible (score >= 1e9). Check the constraints and the "
+                    "offset column.")
+
+            metadata = {
+                "variables": [str(v) for v in evaluator.vars],
+                "n_variables": len(evaluator.vars),
+                "algorithm": algo,
+                "max_iter": max_iter,
+                "seed": seed,
+                "hyperparameters": agds_def,
+                "objective": "bic",
+                "n_evaluated": len(obj.cache),
+                "max_time": None if max_time is None else float(max_time),
+                "refit": bool(refit),
+            }
+
+            model_spec = evaluator.build_spec(best_solution)
+            if model_spec is not None and getattr(evaluator, "cmf_metadata", None):
+                model_spec = {
+                    **model_spec,
+                    "family": "cmf",
+                    "metadata": dict(evaluator.cmf_metadata),
+                }
+
+            print("\n  Best structure:")
+            decode_best_solution(best_solution, evaluator)
+            print(f"  Best BIC              : {best_score:.4f}")
+
+            result = {
+                "solutions":     np.array([best_solution]),
+                "scores":        np.array([best_score]),
+                "best_solution": best_solution,
+                "best_score":    best_score,
+                "model_spec":    model_spec,
+                "search_stats":  [None],
+                "stats_csv":     [None],
+                "n_evaluated":   len(obj.cache),
+            }
+
+            if refit and not _evaluator_is_survival(evaluator):
+                refit_and_print(evaluator, best_solution)
+                save_run_summary_to_txt(evaluator, best_solution,
+                                        algo, seed, config_id)
+            elif refit:
+                print("  [refit] survival/hazard model: using survival evaluator fit")
+            else:
+                print("  [refit] skipped (refit=False)")
+
+            metadata["elapsed_seconds"] = _time.time() - _t0
+            if output_config is not None:
+                result["saved_to"] = str(save_search_result(
+                    result, output_config, family="count", algorithm=algo,
+                    metadata=metadata))
+            return result
+
         else:
-            raise ValueError(f"Unknown algo '{algo}'. Choose: sa, hc, de, hs")
+            raise ValueError(
+                f"Unknown algo '{algo}'. Choose: sa, hc, de, hs, ga, agds")
+
 
     def run_search(self, search_problem=None, **kwargs):
         output_config = kwargs.pop("output_config", None)

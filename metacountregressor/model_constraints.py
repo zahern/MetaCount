@@ -76,6 +76,8 @@ class ModelConstraints:
         self._excluded: list[str] = []
         # mutual-exclusion groups: list of frozensets of variable names
         self._mutual_exclusion: list[frozenset[str]] = []
+        # child -> parent terms: child may be active only when all parents are
+        self._strong_heredity: dict[str, set[str]] = {}
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -242,6 +244,34 @@ class ModelConstraints:
             self._mutual_exclusion.append(frozenset(group))
         return self
 
+    def strong_heredity(self, *pairs: Sequence[str]) -> "ModelConstraints":
+        """Declare child -> parent terms for strong heredity.
+
+        Each argument is a sequence ``(child, parent1, parent2, ...)``.  The
+        child may be active only when every parent is active.  The search can
+        still drop the child; it cannot keep an orphan interaction.
+
+        Example
+        -------
+        >>> c.strong_heredity(
+        ...     ("phase_during__x__segment_B", "phase_during", "segment_B"),
+        ... )
+        """
+        for pair in pairs:
+            if len(pair) < 2:
+                raise ValueError(
+                    "strong_heredity needs (child, parent1, ...), got "
+                    f"{pair!r}"
+                )
+            child = str(pair[0])
+            parents = tuple(str(parent) for parent in pair[1:])
+            if child in parents:
+                raise ValueError(
+                    f"strong_heredity child {child!r} cannot be its own parent"
+                )
+            self._strong_heredity.setdefault(child, set()).update(parents)
+        return self
+
     def set_roles(self, variable: str, roles: list[int]) -> "ModelConstraints":
         """
         Directly set the allowed role codes for *variable*.
@@ -327,6 +357,11 @@ class ModelConstraints:
             result["dist_override"] = dict(self._dists)
         if self._mutual_exclusion:
             result["mutual_exclusion"] = [sorted(g) for g in self._mutual_exclusion]
+        if self._strong_heredity:
+            result["strong_heredity"] = {
+                child: sorted(parents)
+                for child, parents in self._strong_heredity.items()
+            }
         return result
 
     # ------------------------------------------------------------------
@@ -353,6 +388,11 @@ class ModelConstraints:
             lines.append(f"  {var!r}: [{role_str}]{dist_str}")
         if self._mutual_exclusion:
             lines.append(f"  mutual_exclusion={[sorted(g) for g in self._mutual_exclusion]}")
+        if self._strong_heredity:
+            lines.append(
+                "  strong_heredity="
+                f"{ {c: sorted(p) for c, p in self._strong_heredity.items()} }"
+            )
         lines.append(")")
         return "\n".join(lines)
 

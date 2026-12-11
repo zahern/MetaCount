@@ -128,6 +128,16 @@ def _norm_cdf(x: np.ndarray) -> np.ndarray:
     return 0.5 * (1.0 + _erf(x / np.sqrt(2.0)))
 
 
+def _triangular_inv_cdf(u: np.ndarray) -> np.ndarray:
+    """Inverse CDF of the symmetric triangular distribution on [-1, 1]."""
+    u = np.clip(np.asarray(u, dtype=float), 1e-12, 1.0 - 1e-12)
+    return np.where(
+        u < 0.5,
+        -1.0 + np.sqrt(2.0 * u),
+        1.0 - np.sqrt(2.0 * (1.0 - u)),
+    )
+
+
 def rp_draws_independent(
     mean: np.ndarray,
     logsd: np.ndarray,
@@ -167,10 +177,10 @@ def rp_draws_independent(
             out[:, k, :] = -np.exp(m + s * z)
         elif code == 2:  # triangular
             u = _norm_cdf(z)
-            out[:, k, :] = m + s * (2.0 * u - 1.0)
+            out[:, k, :] = m + s * _triangular_inv_cdf(u)
         elif code == 3:  # uniform
-            u = _norm_cdf(z) * 2.0 - 1.0
-            out[:, k, :] = m + s * u
+            u = _norm_cdf(z)
+            out[:, k, :] = m + s * (2.0 * u - 1.0)
         else:  # normal
             out[:, k, :] = m + s * z
     return out
@@ -193,36 +203,43 @@ def rp_draws_correlated(
     v = np.asarray(draws, dtype=float)
     K = L.shape[0]
     diag = np.diag_indices(K)
-    L[diag] = np.exp(np.diag(L))
+    marginal_scale = np.exp(np.diag(L))
+    L[diag] = marginal_scale
     zcorr = np.einsum("ij,njr->nir", L, v)
     if mean.ndim == 1:
         mu = np.broadcast_to(mean.reshape(1, K, 1), zcorr.shape).copy()
     else:
         mu = np.broadcast_to(mean[:, :, None], zcorr.shape).copy()
-    return _correlated_via_independent(mu, v, zcorr, dists)
+    return _correlated_transform(mu, zcorr, marginal_scale, dists)
 
 
-def _correlated_via_independent(mu, v, zcorr, dists):
-    # Correlated path embeds the Cholesky in zcorr; the distribution transform
-    # must not apply a second scale.  The engine passes a zero dummy scale,
-    # which is a unit scale under the canonical exponential convention.
+def _correlated_transform(mu, zcorr, marginal_scale, dists):
+    """Transform correlated normal draws without double-scaling.
+
+    The correlated normal already carries the Cholesky scale.  Normal and
+    lognormal branches therefore use it directly; the bounded
+    triangular/uniform branches standardise by the marginal SD so their
+    support is ``mu +/- marginal_scale``, matching the independent path.
+    """
     import numpy as _np
     N, K, R = zcorr.shape
+    scale = _np.asarray(marginal_scale, dtype=float).reshape(1, K, 1)
     codes = [DIST_CODES[str(d).lower()] for d in dists]
     out = _np.empty_like(zcorr)
     for k, code in enumerate(codes):
         m = mu[:, k, :]
         z = zcorr[:, k, :]
+        s = scale[:, k, :]
+        z_std = z / _np.clip(s, 1e-12, None)
+        u = _norm_cdf(z_std)
         if code == 1:
             out[:, k, :] = _np.exp(m + z)
         elif code == 4:  # neglognormal (strictly negative)
             out[:, k, :] = -_np.exp(m + z)
         elif code == 2:
-            u = _norm_cdf(z)
-            out[:, k, :] = m + (2.0 * u - 1.0)
+            out[:, k, :] = m + s * _triangular_inv_cdf(u)
         elif code == 3:
-            u = _norm_cdf(z) * 2.0 - 1.0
-            out[:, k, :] = m + u
+            out[:, k, :] = m + s * (2.0 * u - 1.0)
         else:
             out[:, k, :] = m + z
     return out

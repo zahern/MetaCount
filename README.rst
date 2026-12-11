@@ -21,7 +21,7 @@ For an Application Setup Download the following GUI
 ===================================================
 
 `Download
-Application <https://github.com/zahern/MetaCount/tree/master/metacountregressor/application_gui/dist/meta_app>`__
+Application <https://github.com/zahern/MetaCount/tree/main/metacountregressor/application_gui/dist/meta_app>`__
 
 The application involves setting up a problem instance to run the
 models.
@@ -33,10 +33,8 @@ Steps
 ^^^^^
 
 1. Clone Project
-2. Navigate to “metacountregressor/application_gui/dist/meta_app”
+2. Navigate to "metacountregressor/application_gui/dist/meta_app"
 3. Run meta_app.exe
-4. Navigate to metacountregressor/app_main.py
-5. Run app_main.py
 
 Setup For Python Package Approach
 ---------------------------------
@@ -109,7 +107,7 @@ Arguments to feed into the Objective Function:
 Note: Please Consider the main arguments to change.
 
 -  ``algorithm``: This parameter has multiple choices for the algorithm,
-   such as ‘hs’, ‘sa’, and ‘de’. Only one choice should be defined as a
+   such as 'hs', 'sa', and 'de'. Only one choice should be defined as a
    string value.
 -  ``test_percentage``: This parameter represents the percentage of data
    used for in-sample prediction of the model. The value 0.15
@@ -124,27 +122,27 @@ Note: Please Consider the main arguments to change.
 -  ``instance_number``: This parameter is used to give a name to the
    outputs.
 -  ``_obj_1``: This parameter has multiple choices for obj_1, such as
-   ‘bic’, ‘aic’, and ‘hqic’. Only one choice should be defined as a
+   'bic', 'aic', and 'hqic'. Only one choice should be defined as a
    string value.
 -  ``_obj_2``: This parameter has multiple choices for objective 2, such
-   as ‘RMSE_TEST’, ‘MSE_TEST’, and ‘MAE_TEST’.
+   as 'RMSE_TEST', 'MSE_TEST', and 'MAE_TEST'.
 -  ``_max_time``: This parameter specifies the maximum number of seconds
    for the total estimation before stopping.
 -  ``distribution``: This parameter is a list of distributions to
    consider. Please select all of the available options and put them
    into a list of valid options if you want to to consider the
    distribution type for use when modellign with random parameters. The
-   valid options include: ‘Normal’, ‘LnNormal’, ‘Triangular’, and
-   ‘Uniform’.
+   valid options include: 'Normal', 'LnNormal', 'Triangular', and
+   'Uniform'.
 -  ``transformations``: This parameters is a list of transformations to
    consider. Plesee select all of the available options and put them
    into a list of valid options if you want to consider the
-   transformation type. The valid options include ‘Normal’, ‘LnNormal’,
-   ‘Triangular’, ‘Uniform’.
+   transformation type. The valid options include 'Normal', 'LnNormal',
+   'Triangular', 'Uniform'.
 -  ``method_ll``: This is a specificication on the type of solvers are
    avilable to solve the lower level maximum likilihood objective. The
-   valid options include: ‘Normal’, ‘LnNormal’, ‘Triangular’, and
-   ‘Uniform’.
+   valid options include: 'Normal', 'LnNormal', 'Triangular', and
+   'Uniform'.
 
 Example of changing the arguments:
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -343,12 +341,12 @@ considered. Example code will be provided later in this guide.
 2. **``distributions``**: This argument accepts a list of strings where
    each string corresponds to a distribution. Valid options include:
 
-   -  “Normal”
-   -  “Uniform”
-   -  “LogNormal”
-   -  “Triangular”
-   -  “TruncatedNormal”
-   -  Any of the above, concatenated with “:” (e.g., “Normal:grouped”;
+   -  "Normal"
+   -  "Uniform"
+   -  "LogNormal"
+   -  "Triangular"
+   -  "TruncatedNormal"
+   -  Any of the above, concatenated with ":" (e.g., "Normal:grouped";
       requires a grouping term defined in the model)
 
 3. **``Model``**: This argument specifies the model form. It can be a
@@ -361,11 +359,11 @@ considered. Example code will be provided later in this guide.
    representing available transformations within the framework. Valid
    options include:
 
-   -  “no”
-   -  “square-root”
-   -  “logarithmic”
-   -  “archsinh”
-   -  “nil”
+   -  "no"
+   -  "square-root"
+   -  "logarithmic"
+   -  "archsinh"
+   -  "nil"
 
 5. **``is_multi``**: This argument accepts an integer indicating whether
    single or multiple objectives are to be tested (0 for single, 1 for
@@ -387,7 +385,7 @@ considered. Example code will be provided later in this guide.
 Example: Assistance by Harmony Search
 -------------------------------------
 
-Let’s begin by fitting very simple models and use the structure of these
+Let's begin by fitting very simple models and use the structure of these
 models to define our objectives. Then, we can conduct a more extensive
 search on the variables that are more frequently identified. For
 instance, in the case below, the complexity is level 3, indicating that
@@ -461,7 +459,7 @@ Comparing to statsmodels
 ------------------------
 
 The following example illustrates how the output compares to well-known
-packages, including Statsmodels.”
+packages, including Statsmodels."
 
 .. code:: ipython3
 
@@ -589,6 +587,6 @@ software]. https://pypi.org/project/metacounregressor/
 Or using BibTex as follows:
 
 \```bibtex @misc{Ahern2024Meta, author = {Zeke Ahern, Paul Corry and
-Alexander Paz}, journal = {PyPi}, title = {metacountregressor Â· PyPI},
+Alexander Paz}, journal = {PyPi}, title = {metacountregressor - PyPI},
 url = {https://pypi.org/project/metacountregressor/0.1.80/}, year =
 {2024}, }

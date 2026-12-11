@@ -78,84 +78,140 @@ def _build_covariate_design(Xc, names, form, lam_vec, active_mask,
                           gp_callable=gp_callable)
 
 
-def _neg_log_likelihood(params, family, t, event, Xd):
+def _neg_log_likelihood(params, family, t, event, Xd, group_codes=None):
     """Negative log-likelihood for one parametric family.
 
     params layout:
-        [h0_or_logscale, (p or g if applicable), beta...]
-    Xd : (n, q) covariate design (already transformed by the form)
+        [h0_or_logscale, (p or g if applicable), beta..., (log_theta)]
+    ``log_theta`` is present only when ``group_codes`` is supplied: the
+    per-segment gamma frailty variance.  Xd is (n, q) and is already
+    transformed by the functional form.
     """
     n, q = Xd.shape
     # Clip the linear predictor to avoid exp() overflow / NaN during MLE.
     def _lin(beta):
         return np.clip(Xd @ beta, -30.0, 30.0)
     if family == "exponential":
-        h0 = np.exp(np.clip(params[0], -30.0, 30.0))
-        beta = params[1:]
+        log_h0 = np.clip(params[0], -30.0, 30.0)
+        beta = params[1:1 + q]
         lin = _lin(beta)
-        h = h0 * np.exp(lin)
-        ll = np.sum(event * np.log(h + 1e-12) - h * t)
+        t_safe = np.clip(t, 1e-12, None)
+        log_h = log_h0 + lin
+        log_cum = log_h0 + np.log(t_safe) + lin
+        H = np.exp(np.clip(log_cum, -700.0, 700.0))
     elif family == "weibull":
         log_scale = params[0]
         p = np.exp(np.clip(params[1], -10.0, 10.0))   # shape > 0
-        beta = params[2:]
+        beta = params[2:2 + q]
         scale = np.exp(np.clip(log_scale, -10.0, 10.0))
         lin = _lin(beta)
-        z = np.clip(t / scale, 1e-9, 1e9)
-        # Log-space evaluation: h and S are computed from log terms so large
-        # p / z combinations cannot overflow intermediate powers.
-        # h = dH/dt with H = z**p * exp(lin), z = t/scale
-        #   = (p/scale) * z**(p-1) * exp(lin)
-        log_h = (np.log(p) - np.log(scale)
-                 + (p - 1.0) * np.log(z) + lin)
+        t_safe = np.clip(t, 1e-12, None)
+        # h(t) = (p / scale) (t / scale)^(p-1) exp(x'beta)
+        # log h  = log p + (p - 1) log t - p log scale + x'beta.
+        log_h = (np.log(p) + (p - 1.0) * np.log(t_safe)
+                 - p * np.log(scale) + lin)
         log_h = np.clip(log_h, -700.0, 700.0)
-        h = np.exp(log_h)
-        log_cum = np.clip(p * np.log(z) + lin, -30.0, 30.0)
-        logS = -np.exp(log_cum)
-        ll = np.sum(event * np.log(h + 1e-12) + logS)
+        log_cum = np.clip(p * (np.log(t_safe) - np.log(scale)) + lin,
+                          -700.0, 700.0)
+        H = np.exp(log_cum)
     elif family == "gompertz":
-        h0 = np.exp(np.clip(params[0], -30.0, 30.0))
+        log_h0 = np.clip(params[0], -30.0, 30.0)
         g = np.clip(params[1], -10.0, 10.0)
-        beta = params[2:]
+        beta = params[2:2 + q]
         lin = _lin(beta)
-        h = h0 * np.exp(g * t) * np.exp(lin)
+        t_safe = np.clip(t, 1e-12, None)
+        log_h = np.clip(log_h0 + g * t_safe + lin, -700.0, 700.0)
         if abs(g) > 1e-6:
-            logS = -np.clip((h0 / g) * (np.exp(g * t) - 1.0) * np.exp(lin), -30.0, 30.0)
+            g_t = np.clip(g * t_safe, -700.0, 700.0)
+            if g > 0:
+                log_expm1 = np.where(
+                    g_t > 50.0,
+                    g_t,
+                    np.log(np.expm1(np.clip(g_t, 1e-12, 50.0))),
+                )
+            else:
+                log_expm1 = np.log(
+                    -np.expm1(np.clip(g_t, -700.0, -1e-12))
+                )
+            log_cum = np.clip(
+                log_h0 - np.log(abs(g)) + lin + log_expm1,
+                -700.0, 700.0,
+            )
         else:
-            logS = -np.clip(h0 * t * np.exp(lin), -30.0, 30.0)
-        ll = np.sum(event * np.log(h + 1e-12) + logS)
+            log_cum = np.clip(
+                log_h0 + np.log(t_safe) + lin, -700.0, 700.0
+            )
+        H = np.exp(log_cum)
     elif family == "loglogistic":
         log_scale = params[0]
-        p = np.exp(params[1])
-        beta = params[2:]
+        p = np.exp(np.clip(params[1], -10.0, 10.0))
+        beta = params[2:2 + q]
         scale = np.exp(np.clip(log_scale, -10.0, 10.0))
         lin = np.clip(Xd @ beta, -30.0, 30.0)
-        z = np.clip(t / scale, 1e-9, 1e9)
-        # H = log(1 + z**p e^lin)  =>  h = (p/scale) z**(p-1) e^lin / (1 + z**p e^lin)
-        h = (p / scale) * z ** (p - 1) * np.exp(lin) / (1.0 + z ** p * np.exp(lin))
-        logS = -np.clip(np.log1p(z ** p * np.exp(lin)), -30.0, 30.0)
-        ll = np.sum(event * np.log(h + 1e-12) + logS)
+        t_safe = np.clip(t, 1e-12, None)
+        log_z = np.log(t_safe) - np.log(scale)
+        # Proportional-odds log-logistic:
+        #   S(t) = 1 / (1 + z^p exp(x'beta))
+        #   h(t) = (p/scale) z^(p-1) exp(x'beta) / (1 + z^p exp(x'beta))
+        log_cum = np.clip(p * log_z + lin, -700.0, 700.0)
+        log_denom = np.logaddexp(0.0, log_cum)
+        log_h = (np.log(p) - np.log(scale) + (p - 1.0) * log_z
+                 + lin - log_denom)
+        log_h = np.clip(log_h, -700.0, 700.0)
+        H = log_denom
     else:
         raise ValueError(family)
+
+    if group_codes is None:
+        return -np.sum(event * log_h - H)
+
+    # Gamma frailty shared within a segment:
+    #   u_i ~ Gamma(1/theta, 1/theta), E[u]=1, Var[u]=theta.
+    # Conditional on u, rows within the segment are independent PH events.
+    from scipy.special import gammaln
+    log_theta = np.clip(params[-1], -12.0, 12.0)
+    theta = float(np.exp(log_theta))
+    if theta < 1e-8:
+        return -np.sum(event * log_h - H)
+    inv_theta = 1.0 / theta
+    group_codes = np.asarray(group_codes)
+    ll = 0.0
+    for group in np.unique(group_codes):
+        mask = group_codes == group
+        d = float(np.sum(event[mask]))
+        Hsum = float(np.sum(H[mask]))
+        lh = float(np.sum(event[mask] * log_h[mask]))
+        # ∫ u^d exp(-u Hsum) Gamma(u; 1/theta, 1/theta) du, closed form.
+        ll += (
+            lh
+            + gammaln(inv_theta + d)
+            - gammaln(inv_theta)
+            - inv_theta * np.log(theta)
+            - (inv_theta + d) * np.log(inv_theta + Hsum)
+        )
     return -ll
 
 
 def fit_hazard(Xc, names, form, lam_vec, t, event,
                family="weibull", cat_dummies=None, shape=None,
-               active_mask=None, gp_callable=None):
+               active_mask=None, group_ids=None, frailty=None,
+               gp_callable=None):
     """Fit a parametric hazard model for one cluster.
 
     Parameters
     ----------
     Xc : (n, p) raw continuous covariates (segment-year rows)
-    t  : (n,) time (e.g. age or years-since-last-treatment)
+    t  : (n,) time (e.g. age or gap since last treatment)
     event : (n,) 1 if a treatment/failure occurred in that interval
     active_mask : (p,) which continuous vars enter the hazard link
+    group_ids : optional (n,) segment ids.  When supplied, a shared gamma
+        frailty is estimated within each segment (recurrent-event correlation).
+    frailty : optional bool.  Defaults to True when group_ids is supplied.
 
     Returns
     -------
     dict(hazard_model, beta, n_params, loglik, bic, family,
-         hazard_fn, survival_fn)
+         hazard_fn, survival_fn, frailty_theta)
     """
     Xc = np.asarray(Xc, float); t = np.asarray(t, float); event = np.asarray(event, int)
     p = len(names)
@@ -169,22 +225,35 @@ def fit_hazard(Xc, names, form, lam_vec, t, event,
     # Xd is the covariate design only (no intercept column); the baseline /
     # shape parameter is params[0] (and params[1] for shape families).
     q = Xd.shape[1]
-    n_params = q + (2 if family in ("weibull", "loglogistic", "gompertz") else 1)
+    use_frailty = (group_ids is not None) if frailty is None else bool(frailty)
+    if use_frailty and group_ids is None:
+        raise ValueError("gamma frailty requires group_ids")
+    shape_params = 2 if family in ("weibull", "loglogistic", "gompertz") else 1
+    n_base = q + shape_params
+    n_params = n_base + (1 if use_frailty else 0)
+    group_codes = np.asarray(group_ids) if use_frailty else None
 
     beta0 = np.zeros(q)
-    if family in ("weibull", "loglogistic", "gompertz"):
+    if shape_params == 2:
         x0 = np.concatenate([[np.log(t.mean()), 0.0], beta0])
     else:
         x0 = np.concatenate([[0.0], beta0])
+    if use_frailty:
+        # log(theta); 0 -> theta=1 (moderate overdispersion)
+        x0 = np.concatenate([x0, [0.0]])
 
     res = minimize(_neg_log_likelihood, x0,
-                   args=(family, t, event, Xd),
+                   args=(family, t, event, Xd, group_codes),
                    method="Nelder-Mead",
                    options={"maxiter": 5000, "xatol": 1e-6, "fatol": 1e-6})
     params = res.x
     ll = -res.fun
     n = len(t)
     bic = -2.0 * ll + n_params * np.log(n)
+    theta = (
+        float(np.exp(np.clip(params[-1], -12.0, 12.0)))
+        if use_frailty else None
+    )
 
     def hazard_fn(tt, Xnew):
         Xnew = np.atleast_2d(np.asarray(Xnew, float))
@@ -192,8 +261,10 @@ def fit_hazard(Xc, names, form, lam_vec, t, event,
         tt = np.asarray(tt, float)
         out = np.empty((len(tt), m))
         for ti, tval in enumerate(tt):
-            out[ti] = _hazard_from(params, family,
-                                  np.full(m, tval), Xnew)
+            out[ti] = _hazard_from(
+                params, family, np.full(m, tval), Xnew,
+                frailty_theta=theta,
+            )
         return out
 
     def survival_fn(tt, Xnew):
@@ -202,52 +273,143 @@ def fit_hazard(Xc, names, form, lam_vec, t, event,
         tt = np.asarray(tt, float)
         out = np.empty((len(tt), m))
         for ti, tval in enumerate(tt):
-            out[ti] = _survival_from(params, family,
-                                    np.full(m, tval), Xnew)
+            out[ti] = _survival_from(
+                params, family, np.full(m, tval), Xnew,
+                frailty_theta=theta,
+            )
         return out
 
+    # For shape families [log_scale, shape_transformed, beta...] carry a
+    # leading scale/shape pair; the old code returned params[1:], which
+    # included the shape parameter in the reported covariate-effect vector.
+    beta_start = 2 if family in ("weibull", "loglogistic", "gompertz") else 1
     return {
         "family": family,
         "params": params,
         "n_params": int(n_params),
         "loglik": float(ll),
         "bic": float(bic),
-        # covariate coefficients only (shape families carry 2 baseline params)
-        "beta": params[2:] if family in ("weibull", "loglogistic", "gompertz")
-        else params[1:],
+        "beta": params[beta_start:beta_start + q],
+        "frailty_theta": theta,
         "hazard_fn": hazard_fn,
         "survival_fn": survival_fn,
     }
 
 
-def _hazard_from(params, family, t, Xd):
+def _hazard_from(params, family, t, Xd, frailty_theta=None):
+    t_safe = np.clip(np.asarray(t, float), 1e-12, None)
+    q = Xd.shape[1]
     if family == "exponential":
-        return np.exp(params[0]) * np.exp(Xd @ params[1:])
-    if family == "weibull":
-        p = np.exp(params[1]); scale = np.exp(params[0])
-        z = t / scale
-        return (p / scale) * z ** (p - 1) * np.exp(Xd @ params[2:])
-    if family == "gompertz":
-        return np.exp(params[0]) * np.exp(params[1] * t) * np.exp(Xd @ params[2:])
-    if family == "loglogistic":
-        p = np.exp(params[1]); scale = np.exp(params[0]); z = t / scale
-        e = np.exp(Xd @ params[2:])
-        return (p / scale) * z ** (p - 1) * e / (1.0 + z ** p * e)
+        lin = Xd @ params[1:1 + q]
+        log_h = np.clip(params[0] + lin, -700.0, 700.0)
+        log_cum = np.clip(params[0] + np.log(t_safe) + lin, -700.0, 700.0)
+        h_cond = np.exp(log_h)
+        H = np.exp(log_cum)
+    elif family == "weibull":
+        p = np.exp(np.clip(params[1], -10.0, 10.0))
+        scale = np.exp(np.clip(params[0], -10.0, 10.0))
+        z = t_safe / scale
+        lin = Xd @ params[2:2 + q]
+        log_h = np.clip(
+            np.log(p) + (p - 1.0) * np.log(t_safe)
+            - p * np.log(scale) + lin,
+            -700.0, 700.0,
+        )
+        h_cond = np.exp(log_h)
+        H = np.exp(np.clip(p * np.log(z) + lin, -700.0, 700.0))
+    elif family == "gompertz":
+        lin = Xd @ params[2:2 + q]
+        log_h = np.clip(params[0] + params[1] * t_safe + lin,
+                        -700.0, 700.0)
+        h_cond = np.exp(log_h)
+        g = np.clip(params[1], -10.0, 10.0)
+        if abs(g) > 1e-6:
+            g_t = np.clip(g * t_safe, -700.0, 700.0)
+            log_expm1 = (
+                np.where(g_t > 50.0, g_t,
+                         np.log(np.expm1(np.clip(g_t, 1e-12, 50.0))))
+                if g > 0 else
+                np.log(-np.expm1(np.clip(g_t, -700.0, -1e-12)))
+            )
+            log_cum = np.clip(
+                params[0] - np.log(abs(g)) + lin + log_expm1,
+                -700.0, 700.0,
+            )
+        else:
+            log_cum = np.clip(params[0] + np.log(t_safe) + lin,
+                              -700.0, 700.0)
+        H = np.exp(log_cum)
+    elif family == "loglogistic":
+        p = np.exp(np.clip(params[1], -10.0, 10.0))
+        scale = np.exp(np.clip(params[0], -10.0, 10.0))
+        z = t_safe / scale
+        lin = Xd @ params[2:2 + q]
+        log_cum = p * np.log(z) + lin
+        log_denom = np.logaddexp(0.0, np.clip(log_cum, -700.0, 700.0))
+        log_h = np.clip(
+            np.log(p) - np.log(scale) + (p - 1.0) * np.log(z)
+            + lin - log_denom,
+            -700.0, 700.0,
+        )
+        h_cond = np.exp(log_h)
+        H = log_denom
+    else:
+        raise ValueError(family)
+
+    if frailty_theta is None or frailty_theta <= 1e-8:
+        return h_cond
+    inv_theta = 1.0 / float(frailty_theta)
+    return h_cond * np.power(
+        1.0 + float(frailty_theta) * H, -inv_theta - 1.0
+    )
 
 
-def _survival_from(params, family, t, Xd):
+def _survival_from(params, family, t, Xd, frailty_theta=None):
+    t_safe = np.clip(np.asarray(t, float), 1e-12, None)
+    q = Xd.shape[1]
     if family == "exponential":
-        return np.exp(-np.exp(params[0]) * t * np.exp(Xd @ params[1:]))
-    if family == "weibull":
-        p = np.exp(params[1]); scale = np.exp(params[0]); z = t / scale
-        return np.exp(-(z ** p) * np.exp(Xd @ params[2:]))
-    if family == "gompertz":
-        g = params[1]; h0 = np.exp(params[0]); lin = Xd @ params[2:]
-        return np.exp(-(h0 / g) * (np.exp(g * t) - 1.0) * np.exp(lin)) if abs(g) > 1e-6 \
-            else np.exp(-h0 * t * np.exp(lin))
-    if family == "loglogistic":
-        p = np.exp(params[1]); scale = np.exp(params[0]); z = t / scale
-        return 1.0 / (1.0 + z ** p * np.exp(Xd @ params[2:]))
+        log_cum = params[0] + np.log(t_safe) + Xd @ params[1:1 + q]
+        H = np.exp(np.clip(log_cum, -700.0, 700.0))
+    elif family == "weibull":
+        p = np.exp(np.clip(params[1], -10.0, 10.0))
+        scale = np.exp(np.clip(params[0], -10.0, 10.0))
+        z = t_safe / scale
+        log_cum = p * np.log(z) + Xd @ params[2:2 + q]
+        H = np.exp(np.clip(log_cum, -700.0, 700.0))
+    elif family == "gompertz":
+        log_h0 = np.clip(params[0], -30.0, 30.0)
+        g = np.clip(params[1], -10.0, 10.0)
+        lin = Xd @ params[2:2 + q]
+        if abs(g) > 1e-6:
+            g_t = np.clip(g * t_safe, -700.0, 700.0)
+            log_expm1 = (
+                np.where(g_t > 50.0, g_t,
+                         np.log(np.expm1(np.clip(g_t, 1e-12, 50.0))))
+                if g > 0 else
+                np.log(-np.expm1(np.clip(g_t, -700.0, -1e-12)))
+            )
+            log_cum = np.clip(
+                log_h0 - np.log(abs(g)) + lin + log_expm1,
+                -700.0, 700.0,
+            )
+        else:
+            log_cum = np.clip(
+                log_h0 + np.log(t_safe) + lin, -700.0, 700.0
+            )
+        H = np.exp(log_cum)
+    elif family == "loglogistic":
+        p = np.exp(np.clip(params[1], -10.0, 10.0))
+        scale = np.exp(np.clip(params[0], -10.0, 10.0))
+        z = t_safe / scale
+        log_cum = p * np.log(z) + Xd @ params[2:2 + q]
+        H = np.logaddexp(0.0, np.clip(log_cum, -700.0, 700.0))
+    else:
+        raise ValueError(family)
+
+    if frailty_theta is None or frailty_theta <= 1e-8:
+        return np.exp(-H)
+    inv_theta = 1.0 / float(frailty_theta)
+    return np.power(1.0 + float(frailty_theta) * H, -inv_theta)
 
 
 class HazardModel:

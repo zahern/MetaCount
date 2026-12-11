@@ -12,7 +12,7 @@ The tutorial provides more extensive examples on how to run the code and perform
 
 
 # For an Application Setup Download the following GUI
-[Download Application](https://github.com/zahern/MetaCount/tree/master/metacountregressor/application_gui/dist/meta_app)
+[Download Application](https://github.com/zahern/MetaCount/tree/main/metacountregressor/application_gui/dist/meta_app)
 
 The application involves setting up a problem instance to run the models.
 
@@ -21,8 +21,6 @@ The application involves setting up a problem instance to run the models.
 1. Clone Project
 2. Navigate to "metacountregressor/application_gui/dist/meta_app"
 3. Run meta_app.exe
-4. Navigate to metacountregressor/app_main.py
-5. Run app_main.py
 
 
 ## Setup For Python Package Approach

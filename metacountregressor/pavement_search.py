@@ -77,9 +77,9 @@ _BIG = 1e12
 def _genome_high(mo):
     # GP form (11) needs an expression tree the GA does not carry -> exclude
     hi = np.empty(mo.dimension, dtype=int)
-    hi[mo.form_slice] = len(mo.form_choices) - 1
+    hi[mo.form_slice] = mo.form_high
     hi[mo.mask_slice] = 1
-    hi[mo.markov_slice] = 1
+    hi[mo.markov_slice] = 1 if mo.enable_markov else 0
     hi[mo.haz_idx] = len(mo.hazard_families) - 1
     if mo.enable_temporal and mo.temporal_slice.stop > mo.temporal_slice.start:
         hi[mo.temporal_slice] = len(mo.temporal_models) - 1
@@ -94,22 +94,33 @@ class PavementMultiObjectiveEvaluator:
                  constraints: Optional[Constraints] = None, test_df=None,
                  time_col: str = "age", treatment_col: Optional[str] = None,
                  hazard_default: str = "weibull",
+                 hazard_time_mode: str = "recurrent",
+                 hazard_frailty: bool = True,
                  enable_markov: bool = False, enable_hazard: bool = False,
                  enable_temporal: bool = True,
                  temporal_candidates=None):
-        self.enable_markov = bool(enable_markov)
-        self.enable_hazard = bool(enable_hazard)
-        self.enable_temporal = bool(enable_temporal)
-        self.temporal_models = (tuple(temporal_candidates)
-                                if temporal_candidates is not None
-                                else tuple(TEMPORAL_MODELS))
+        constraints = constraints or Constraints()
+        self.constraints = constraints
+        self.enable_markov = bool(enable_markov and constraints.allow_markov)
+        self.enable_hazard = bool(enable_hazard and constraints.allow_hazard)
+        self.enable_temporal = bool(enable_temporal and constraints.allow_temporal)
+
+        allowed_temporal = (
+            tuple(temporal_candidates) if temporal_candidates is not None
+            else tuple(TEMPORAL_MODELS)
+        )
+        self.temporal_models = tuple(
+            m for m in allowed_temporal if m in constraints.allowed_temporal
+        )
         if self.enable_temporal and not self.temporal_models:
-            raise ValueError("temporal_candidates must be non-empty when "
-                             "enable_temporal is True")
+            raise ValueError("temporal_candidates must contain at least one "
+                             "model allowed by Constraints.allowed_temporal")
         self.base = PavementDeteriorationEvaluator(
             df, id_col, psi_col, cont_vars, cat_vars,
-            constraints or Constraints(),
-            time_col=time_col, treatment_col=treatment_col)
+            constraints,
+            time_col=time_col, treatment_col=treatment_col,
+            hazard_time_mode=hazard_time_mode,
+            hazard_frailty=hazard_frailty)
         self.test_df = test_df
         # Form gene -> allowed form ids (honours Constraints.no_form /
         # allow_form; GP form 11 is excluded because the genome carries no
@@ -120,8 +131,30 @@ class PavementMultiObjectiveEvaluator:
             raise ValueError("Constraints leave no searchable functional form")
         self.membership = np.asarray(membership, int)
         self.K = int(self.membership.max()) + 1
+        if self.K > int(constraints.max_clusters):
+            raise ValueError(
+                f"membership has {self.K} clusters but Constraints.max_clusters="
+                f"{constraints.max_clusters}"
+            )
         self.p = len(cont_vars)
-        self.hazard_families = list(FAMILIES)
+
+        # The search genome only carries an index into this list, so the
+        # Constraints.allowed_forms / allowed_hazard_families filters must be
+        # applied here.  Previously they were accepted but ignored.
+        self.form_codes = [
+            int(f) for f in constraints.allowed_forms
+            if 0 <= int(f) < N_FORMS and int(f) != 11
+        ]
+        if not self.form_codes:
+            raise ValueError("Constraints.allowed_forms leaves no searchable form")
+        self.form_high = len(self.form_codes) - 1
+        self.hazard_families = [
+            f for f in FAMILIES if f in constraints.allowed_hazard_families
+        ]
+        if not self.hazard_families:
+            raise ValueError(
+                "Constraints.allowed_hazard_families leaves no hazard family"
+            )
         if hazard_default in self.hazard_families:
             self.hazard_families.remove(hazard_default)
             self.hazard_families.insert(0, hazard_default)
@@ -166,8 +199,13 @@ class PavementMultiObjectiveEvaluator:
             "K": self.K,
             "membership": self.membership,
             "var_mask": v[self.mask_slice].reshape(self.K, self.p).astype(bool),
-            "form": np.array([self.form_choices[int(g) % len(self.form_choices)]
-                              for g in v[self.form_slice]], dtype=int),
+            "form": np.array(
+                [
+                    self.form_codes[int(g) % len(self.form_codes)]
+                    for g in v[self.form_slice]
+                ],
+                dtype=int,
+            ),
             "lam": np.ones((self.K, self.p)),
             "shape": [None] * self.K,
             "R": 4,
@@ -200,16 +238,18 @@ class PavementMultiObjectiveEvaluator:
         except Exception as exc:
             self.last_eval_error = f"{type(exc).__name__}: {exc}"
             res = None
-        # Objective-1 is the REGRESSION-LAYER BIC only: unlike the composite
-        # criterion it stays on one scale no matter which optional layers
-        # (Markov / hazard) a structure enables, so frontier points remain
-        # comparable with single-layer tables elsewhere in the paper.
-        invalid = (res is None or not np.isfinite(res.bic_reg)
-                   or abs(res.bic_reg) >= _BIG)
+        # Objective-1 is the COMPOSITE BIC (regression + optional Markov +
+        # optional hazard).  It equals the regression BIC when both optional
+        # layers are disabled, so legacy runs are unchanged.  Using only the
+        # regression layer when hazard/Markov are enabled would make the
+        # hazard-family gene a free parameter with no selection pressure.
+        invalid = (res is None or not np.isfinite(res.bic_tot)
+                   or abs(res.bic_tot) >= _BIG)
         if invalid:
             obj = np.array([_BIG, _BIG])
         else:
             self._aux[key] = {
+                "bic_composite": float(res.bic_tot),
                 "bic_regression": float(res.bic_reg),
                 "bic_markov": (float(res.bic_mk)
                                if self.enable_markov else None),
@@ -218,7 +258,7 @@ class PavementMultiObjectiveEvaluator:
                 "n_params": int(sum(f.get("n_params", 0)
                                     for f in res.fits.values())),
             }
-            obj1 = float(res.bic_reg)
+            obj1 = float(res.bic_tot)
             if self.test_df is not None:
                 obj2 = self._holdout_logrmse(st, res)
                 obj2 = obj2 if np.isfinite(obj2) else _BIG
@@ -311,7 +351,8 @@ class PavementMultiObjectiveEvaluator:
                    for k in range(self.K)]
             rows.append({
                 "genome": "|".join(map(str, key)),
-                "bic_regression": float(o[0]),
+                "bic_composite": float(o[0]),
+                "bic_regression": a.get("bic_regression"),
                 "log_holdout_rmse": float(o[1]),
                 "bic_markov": a.get("bic_markov"),
                 "bic_hazard": a.get("bic_hazard"),
@@ -351,11 +392,15 @@ class PavementMultiObjectiveEvaluator:
             try:
                 if model == "ols":
                     X_tr, X_te, y_tr = self._designs(st_k, fit_k, k, d_te)
-                    # intercept, exactly as in the training fit (_ols_fit)
+                    # The hold-out metric is on log(PSI) and the regression
+                    # includes an intercept.  The old code fitted raw PSI with
+                    # no intercept and compared the result with log(PSI).
                     X_tr = np.hstack([np.ones((len(X_tr), 1)), X_tr])
                     X_te = np.hstack([np.ones((len(X_te), 1)), X_te])
-                    beta, *_ = np.linalg.lstsq(X_tr, y_tr, rcond=None)
-                    pred = X_te @ beta
+                    y_tr_log = np.log(np.clip(np.asarray(y_tr, float),
+                                              1e-3, None))
+                    beta, *_ = np.linalg.lstsq(X_tr, y_tr_log, rcond=None)
+                    pred = np.clip(X_te @ beta, -30.0, 30.0)
                 else:
                     pred = self._temporal_holdout_predict(
                         st_k, k, d_te, model, temporal_fits.get(k))
@@ -363,9 +408,10 @@ class PavementMultiObjectiveEvaluator:
                 # (``psi_col`` as supplied -- pass log-PSI for a log-scale
                 # RMSE). Comparing level-scale predictions against log(PSI)
                 # made this objective meaningless.
-                y_obs = d_te[self.base.psi_col].to_numpy(float)
-                sq_err += float(np.sum((pred - y_obs) ** 2))
-                n_all += len(y_obs)
+                y_log = np.log(np.clip(d_te[self.base.psi_col]
+                                       .to_numpy(float), 1e-3, None))
+                sq_err += float(np.sum((pred - y_log) ** 2))
+                n_all += len(y_log)
                 if dbg:
                     print(f"    [holdout] K{k} model={model} "
                           f"pred=[{pred.min():.2f},{pred.max():.2f}]")
@@ -579,6 +625,7 @@ def run_pavement_sparse_agds(
     test_df=None, constraints=None,
     generations: int = 20, seed: int = 0, max_time_s: Optional[float] = None,
     time_col: str = "age", treatment_col: Optional[str] = None,
+    hazard_time_mode: str = "recurrent", hazard_frailty: bool = True,
     enable_markov: bool = False, enable_hazard: bool = False,
     enable_temporal: bool = True, temporal_candidates=None,
 ):
@@ -586,6 +633,7 @@ def run_pavement_sparse_agds(
         df, id_col, psi_col, cont_vars, cat_vars, membership,
         constraints=constraints, test_df=test_df,
         time_col=time_col, treatment_col=treatment_col,
+        hazard_time_mode=hazard_time_mode,
         enable_markov=enable_markov, enable_hazard=enable_hazard,
         enable_temporal=enable_temporal,
         temporal_candidates=temporal_candidates)
@@ -611,6 +659,7 @@ def run_pavement_multiobjective_search(
     test_df=None, constraints=None,
     pop_size: int = 24, generations: int = 20, seed: int = 0,
     time_col: str = "age", treatment_col: Optional[str] = None,
+    hazard_time_mode: str = "recurrent", hazard_frailty: bool = True,
     engine: str = "agds", max_time_s: Optional[float] = None,
     enable_markov: bool = False, enable_hazard: bool = False,
     enable_temporal: bool = True, temporal_candidates=None,
@@ -627,6 +676,8 @@ def run_pavement_multiobjective_search(
             test_df=test_df, constraints=constraints,
             generations=generations, seed=seed, max_time_s=max_time_s,
             time_col=time_col, treatment_col=treatment_col,
+            hazard_time_mode=hazard_time_mode,
+            hazard_frailty=hazard_frailty,
             enable_markov=enable_markov, enable_hazard=enable_hazard,
             enable_temporal=enable_temporal,
             temporal_candidates=temporal_candidates)
@@ -635,6 +686,8 @@ def run_pavement_multiobjective_search(
         df, id_col, psi_col, cont_vars, cat_vars, membership,
         constraints=constraints, test_df=test_df,
         time_col=time_col, treatment_col=treatment_col,
+        hazard_time_mode=hazard_time_mode,
+        hazard_frailty=hazard_frailty,
         enable_markov=enable_markov, enable_hazard=enable_hazard,
         enable_temporal=enable_temporal,
         temporal_candidates=temporal_candidates)

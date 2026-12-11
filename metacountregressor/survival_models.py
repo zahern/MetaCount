@@ -6,11 +6,11 @@ random parameters.  Borrows build_eta, build_jax_data, ModelSpec, Halton draws
 and the Cholesky-correlated random-effect machinery directly from main_hpc so
 that every feature available to count models is also available here:
 
-  â€¢ Fixed parameters
-  â€¢ Independent normal random parameters    (Kr_ind)
-  â€¢ Correlated normal random parameters     (Kr_cor, Cholesky factorisation)
-  â€¢ Heterogeneity in means                  (Kh)
-  â€¢ Latent-class survival (via LC wrapper)  â€“ C > 1 supported
+  • Fixed parameters
+  • Independent normal random parameters    (Kr_ind)
+  • Correlated normal random parameters     (Kr_cor, Cholesky factorisation)
+  • Heterogeneity in means                  (Kh)
+  • Latent-class survival (via LC wrapper)  – C > 1 supported
 
 Distributional families
 -----------------------
@@ -35,7 +35,7 @@ Public API
   WeibullRandomEffectsAFTFitter
   LogLogisticRandomEffectsAFTFitter
 
-  SurvivalSearchProblem   â€“ fits all three families, returns BIC-ranked table
+  SurvivalSearchProblem   – fits all three families, returns BIC-ranked table
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ except ImportError:  # flat import (script run from inside the package dir)
     from _jax_config import configure_jax
 configure_jax()
 
-# â”€â”€ Import infrastructure from main_hpc â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Import infrastructure from main_hpc ──────────────────────────────────────
 try:
     from .main_hpc import (
         build_base_index,
@@ -112,24 +112,24 @@ PH_FAMILIES = frozenset(_PH_FAMILIES)
 ALL_SURVIVAL_FAMILIES = frozenset(_ALL_SURVIVAL_FAMILIES)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 # 1.  Per-family AFT log-likelihoods
 #
 #     All functions receive arrays of shape (N, P, R):
-#       y         â€“ observed duration  (always > 0)
-#       event     â€“ 1 = observed, 0 = right-censored
-#       eta       â€“ linear predictor  (same shape as y after broadcast)
-#       sigma_raw â€“ raw scale param (scalar); transformed via softplus
+#       y         – observed duration  (always > 0)
+#       event     – 1 = observed, 0 = right-censored
+#       eta       – linear predictor  (same shape as y after broadcast)
+#       sigma_raw – raw scale param (scalar); transformed via softplus
 #
 #     Return:  ll of shape (N, P, R)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _aft_lognormal_ll(y, event, eta, sigma_raw):
     """
     log T = Î· + ÏƒÎµ,  Îµ ~ N(0,1)
-    f(t)  = Ï†(z)/(tÏƒ)       log f = logpdf(z) âˆ’ log t âˆ’ log Ïƒ
-    S(t)  = Î¦(âˆ’z)           log S = log_ndtr(âˆ’z)
-    where z = (log t âˆ’ Î·)/Ïƒ
+    f(t)  = Ï†(z)/(tÏƒ)       log f = logpdf(z) − log t − log Ïƒ
+    S(t)  = Î¦(−z)           log S = log_ndtr(−z)
+    where z = (log t − Î·)/Ïƒ
     """
     sigma   = jax.nn.softplus(sigma_raw)
     log_y   = jnp.log(jnp.clip(y, 1e-12, None))
@@ -147,9 +147,9 @@ def _aft_lognormal_ll(y, event, eta, sigma_raw):
 def _aft_weibull_ll(y, event, eta, sigma_raw):
     """
     log T = Î· + ÏƒÎµ,  Îµ ~ Gumbel min (extreme value type I for minima)
-    f(t)  : gumbel pdf   log f = z âˆ’ exp(z) âˆ’ log t âˆ’ log Ïƒ
-    S(t)  : exp(âˆ’exp(z)) log S = âˆ’exp(z)
-    where z = (log t âˆ’ Î·)/Ïƒ
+    f(t)  : gumbel pdf   log f = z − exp(z) − log t − log Ïƒ
+    S(t)  : exp(−exp(z)) log S = −exp(z)
+    where z = (log t − Î·)/Ïƒ
     """
     sigma   = jax.nn.softplus(sigma_raw)
     log_y   = jnp.log(jnp.clip(y, 1e-12, None))
@@ -162,9 +162,9 @@ def _aft_weibull_ll(y, event, eta, sigma_raw):
 def _aft_loglogistic_ll(y, event, eta, sigma_raw):
     """
     log T = Î· + ÏƒÎµ,  Îµ ~ Logistic(0,1)
-    f(t)  : logistic pdf  log f = z âˆ’ log t âˆ’ log Ïƒ âˆ’ 2 log(1+exp(z))
-    S(t)  : 1/(1+exp(z))  log S = âˆ’softplus(z)
-    where z = (log t âˆ’ Î·)/Ïƒ
+    f(t)  : logistic pdf  log f = z − log t − log Ïƒ − 2 log(1+exp(z))
+    S(t)  : 1/(1+exp(z))  log S = −softplus(z)
+    where z = (log t − Î·)/Ïƒ
     """
     sigma   = jax.nn.softplus(sigma_raw)
     log_y   = jnp.log(jnp.clip(y, 1e-12, None))
@@ -244,7 +244,7 @@ def ph_loglik(y, event, eta, shape_raw, family: str = "weibull_ph"):
 
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 # 2.  survival_mixed_model_loglik
 #
 #     Drop-in analogue of main_hpc.mixed_model_loglik for survival data.
@@ -254,7 +254,7 @@ def ph_loglik(y, event, eta, shape_raw, family: str = "weibull_ph"):
 #     Latent-class (C > 1) is supported via the same LC wrapper pattern as
 #     main_hpc_lc_patch: per-class theta_c slices are passed recursively with
 #     latent_classes=1.
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 @partial(jax.jit, static_argnames=("spec", "family", "indivi"))
 def survival_mixed_model_loglik(
@@ -270,7 +270,7 @@ def survival_mixed_model_loglik(
     Parameters
     ----------
     params   : 1-D JAX/numpy array of model parameters
-    data     : dict produced by build_jax_survival_data â€” must contain
+    data     : dict produced by build_jax_survival_data — must contain
                "y" (duration), "event" (0/1), plus all standard keys
                (Xf, Xr_ind, draws_ind, etc.)
     spec     : ModelSpec with model in {"lognormal","weibull","loglogistic"}
@@ -283,7 +283,7 @@ def survival_mixed_model_loglik(
     scalar  NLL  when indivi=False
     (N,)   ll_n  when indivi=True   (note: positive = higher likelihood)
     """
-    # â”€â”€ Latent-class wrapper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Latent-class wrapper ─────────────────────────────────────────────────
     if spec.latent_classes > 1:
         C         = spec.latent_classes
         base_spec = replace(spec, latent_classes=1)
@@ -323,7 +323,7 @@ def survival_mixed_model_loglik(
             return ll_ind
         return -jnp.sum(ll_ind)
 
-    # â”€â”€ Single-class branch â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Single-class branch ──────────────────────────────────────────────────
     blocks  = unpack_params(params, spec)
     sigma   = blocks["sigma"]                              # raw; softplus inside aft_loglik
 
@@ -353,11 +353,11 @@ def survival_mixed_model_loglik(
     return -jnp.sum(ll_ind)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 # 3.  build_jax_survival_data
 #
 #     Extends build_jax_data with an "event" key in the data dict.
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 def build_jax_survival_data(
     df: pd.DataFrame,
@@ -558,9 +558,9 @@ def _build_survival_data_simple(
     return data, spec
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-# 4.  Initialisation helper â€” OLS on log(duration) for uncensored observations
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
+# 4.  Initialisation helper — OLS on log(duration) for uncensored observations
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _survival_ols_init(data: dict, K_base: int) -> np.ndarray:
     """
@@ -601,9 +601,9 @@ def _survival_ols_init(data: dict, K_base: int) -> np.ndarray:
     return params
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-# 5.  SurvivalModel â€” fit / predict / diagnostics
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
+# 5.  SurvivalModel — fit / predict / diagnostics
+# ─────────────────────────────────────────────────────────────────────────────
 
 class SurvivalModel:
     """
@@ -751,9 +751,9 @@ class SurvivalModel:
     def predict_mean(self) -> np.ndarray:
         """
         Mean survival time (closed-form where available):
-          lognormal   : E[T] = exp(Î· + ÏƒÂ²/2)
-          weibull     : E[T] = exp(Î·) Â· Î“(1 + Ïƒ)
-          loglogistic : E[T] = exp(Î·) Â· Ï€Ïƒ / sin(Ï€Ïƒ)   [only for Ïƒ < 1]
+          lognormal   : E[T] = exp(Î· + Ïƒ²/2)
+          weibull     : E[T] = exp(Î·) · Î“(1 + Ïƒ)
+          loglogistic : E[T] = exp(Î·) · Ï€Ïƒ / sin(Ï€Ïƒ)   [only for Ïƒ < 1]
         Averaged over Halton draws.
         """
         if self.family in _PH_FAMILIES:
@@ -775,14 +775,14 @@ class SurvivalModel:
             if sigma < 1.0:
                 mean_draws = exp_eta * (math.pi * sigma / math.sin(math.pi * sigma))
             else:
-                mean_draws = exp_eta   # undefined for Ïƒâ‰¥1, fall back to median
+                mean_draws = exp_eta   # undefined for Ïƒ≥1, fall back to median
 
         return mean_draws.mean(axis=(-2, -1))   # (N,)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-# 6.  AFTFitter â€” high-level interface
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
+# 6.  AFTFitter — high-level interface
+# ─────────────────────────────────────────────────────────────────────────────
 
 class AFTFitter:
     """
@@ -840,7 +840,7 @@ class AFTFitter:
         self.params_:        pd.Series       = pd.Series(dtype=float)
         self.log_likelihood_: float          = float("nan")
 
-    # â”€â”€ fit â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── fit ──────────────────────────────────────────────────────────────────
 
     def fit(
         self,
@@ -980,14 +980,14 @@ class AFTFitter:
         self._bic = bic
         self._aic = aic
 
-    # â”€â”€ public accessors â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── public accessors ─────────────────────────────────────────────────────
 
     def summary_frame(self) -> pd.DataFrame:
         return self.summary_.copy()
 
     def print_summary(self) -> None:
         print(f"\n{'='*60}")
-        print(f"  AFT Model  â€”  family: {self.family}")
+        print(f"  AFT Model  —  family: {self.family}")
         print(f"  LL = {self.log_likelihood_:.4f}   "
               f"AIC = {self._aic:.2f}   BIC = {self._bic:.2f}")
         print(f"{'='*60}")
@@ -1077,9 +1077,9 @@ class AFTFitter:
         return pd.DataFrame(rows)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 # 7.  Backward-compatible aliases and search problem
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 class _FamilyFitter(AFTFitter):
     """Subclass that fixes the family at class definition time."""
@@ -1185,7 +1185,7 @@ class SurvivalSearchProblem:
                     "fitter":    fitter,
                 })
             except Exception as exc:
-                warnings.warn(f"SurvivalSearchProblem: {fam} failed â€” {exc}", RuntimeWarning)
+                warnings.warn(f"SurvivalSearchProblem: {fam} failed — {exc}", RuntimeWarning)
                 rows.append({
                     "family": fam, "LL": float("nan"), "k": None, "n": None,
                     "AIC": float("nan"), "BIC": float("nan"),

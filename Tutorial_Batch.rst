@@ -1358,7 +1358,7 @@ need to specify the panel column. The same applies to the offset
 termâ€”it must be declared if you intend to use it.
 
 All of these terms should be organized into a dictionary, where the keys
-represent the term names (e.g., ‘Y’, ‘grouped’, ‘panel’, ‘offset’), and
+represent the term names (e.g., â€˜Yâ€™, â€˜groupedâ€™, â€˜panelâ€™, â€˜offsetâ€™), and
 the values correspond to the column names in your DataFrame. If you are
 not planning to use a specific term, simply set its value to None.
 
@@ -1378,7 +1378,7 @@ Below is an example of how to implement this in code:
 Preparing the constraints: Variable Constraints
 ===============================================
 
-‘Metacountregressor’ is a package that will search for the best possible
+â€˜Metacountregressorâ€™ is a package that will search for the best possible
 model specifications. To reduce the burgeoning task of this process, an
 analyst should restrict the decision space as much as possible. In this
 case, follow the following code to control the freedom of each variable.
@@ -1513,7 +1513,7 @@ Arguments to feed into the Objective Function:
 Note: Please Consider the main arguments to change.
 
 -  ``algorithm``: This parameter has multiple choices for the algorithm,
-   such as ‘hs’, ‘sa’, and ‘de’. Only one choice should be defined as a
+   such as â€˜hsâ€™, â€˜saâ€™, and â€˜deâ€™. Only one choice should be defined as a
    string value.
 -  ``test_percentage``: This parameter represents the percentage of data
    used for in-sample prediction of the model. The value 0.15
@@ -1528,27 +1528,27 @@ Note: Please Consider the main arguments to change.
 -  ``instance_number``: This parameter is used to give a name to the
    outputs.
 -  ``_obj_1``: This parameter has multiple choices for obj_1, such as
-   ‘bic’, ‘aic’, and ‘hqic’. Only one choice should be defined as a
+   â€˜bicâ€™, â€˜aicâ€™, and â€˜hqicâ€™. Only one choice should be defined as a
    string value.
 -  ``_obj_2``: This parameter has multiple choices for objective 2, such
-   as ‘RMSE_TEST’, ‘MSE_TEST’, and ‘MAE_TEST’.
+   as â€˜RMSE_TESTâ€™, â€˜MSE_TESTâ€™, and â€˜MAE_TESTâ€™.
 -  ``_max_time``: This parameter specifies the maximum number of seconds
    for the total estimation before stopping.
 -  ``distribution``: This parameter is a list of distributions to
    consider. Please select all of the available options and put them
    into a list of valid options if you want to to consider the
    distribution type for use when modellign with random parameters. The
-   valid options include: ‘Normal’, ‘LnNormal’, ‘Triangular’, and
-   ‘Uniform’.
+   valid options include: â€˜Normalâ€™, â€˜LnNormalâ€™, â€˜Triangularâ€™, and
+   â€˜Uniformâ€™.
 -  ``transformations``: This parameters is a list of transformations to
    consider. Plesee select all of the available options and put them
    into a list of valid options if you want to consider the
-   transformation type. The valid options include ‘Normal’, ‘LnNormal’,
-   ‘Triangular’, ‘Uniform’.
+   transformation type. The valid options include â€˜Normalâ€™, â€˜LnNormalâ€™,
+   â€˜Triangularâ€™, â€˜Uniformâ€™.
 -  ``method_ll``: This is a specificication on the type of solvers are
    avilable to solve the lower level maximum likilihood objective. The
-   valid options include: ‘Normal’, ‘LnNormal’, ‘Triangular’, and
-   ‘Uniform’.
+   valid options include: â€˜Normalâ€™, â€˜LnNormalâ€™, â€˜Triangularâ€™, and
+   â€˜Uniformâ€™.
 
 Example of changing the arguments:
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -44923,14 +44923,14 @@ considered. Example code will be provided later in this guide.
 2. **``distributions``**: This argument accepts a list of strings where
    each string corresponds to a distribution. Valid options include:
 
-   -  “Normal”
-   -  “Lindley”
-   -  “Uniform”
-   -  “LogNormal”
-   -  “Triangular”
-   -  “Gamma”
-   -  “TruncatedNormal”
-   -  Any of the above, concatenated with “:” (e.g., “Normal:grouped”;
+   -  â€œNormalâ€
+   -  â€œLindleyâ€
+   -  â€œUniformâ€
+   -  â€œLogNormalâ€
+   -  â€œTriangularâ€
+   -  â€œGammaâ€
+   -  â€œTruncatedNormalâ€
+   -  Any of the above, concatenated with â€œ:â€ (e.g., â€œNormal:groupedâ€;
       requires a grouping term defined in the model)
 
 3. **``Model``**: This argument specifies the model form. It can be a
@@ -44944,11 +44944,11 @@ considered. Example code will be provided later in this guide.
    representing available transformations within the framework. Valid
    options include:
 
-   -  “no”
-   -  “square-root”
-   -  “logarithmic”
-   -  “archsinh”
-   -  “as_factor”
+   -  â€œnoâ€
+   -  â€œsquare-rootâ€
+   -  â€œlogarithmicâ€
+   -  â€œarchsinhâ€
+   -  â€œas_factorâ€
 
 5. **``is_multi``**: This argument accepts an integer indicating whether
    single or multiple objectives are to be tested (0 for single, 1 for
@@ -44970,7 +44970,7 @@ considered. Example code will be provided later in this guide.
 Example: Assistance by Harmony Search
 =====================================
 
-Let’s begin by fitting very simple models and use the structure of these
+Letâ€™s begin by fitting very simple models and use the structure of these
 models to define our objectives. Then, we can conduct a more extensive
 search on the variables that are more frequently identified. For
 instance, in the case below, the complexity is level 3, indicating that
@@ -45101,7 +45101,7 @@ Setting Up A Batch Script for Different Models
 ==============================================
 
 The below code is intended to be used with the HPC, we have provided the
-file ‘batch_sol.pbs’
+file â€˜batch_sol.pbsâ€™
 
 .. code:: ipython3
 

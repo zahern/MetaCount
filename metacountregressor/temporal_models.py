@@ -1,4 +1,8 @@
-"""Joint random-parameter and temporal dependence estimators."""
+"""Joint random-parameter and temporal dependence estimators.
+
+Design-side time forms (phase, time of day, harmonics, lags and
+interactions) live in :mod:`metacountregressor.temporal_forms`.
+"""
 
 from __future__ import annotations
 
