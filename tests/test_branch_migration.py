@@ -174,8 +174,15 @@ def test_workflows_target_main():
             assert branches == ["main"]
         assert "paths" not in config
         assert "paths-ignore" not in config
-    for name in ("tests/test_branch_migration.py", "tests/test_release_version.py"):
-        assert name in str(checks["jobs"]["cmf-tests"]["steps"]), name
+    runs = [step.get("run", "") for step in checks["jobs"]["cmf-tests"]["steps"]]
+    # The job must run the whole tests directory, not name files one by one:
+    # a hand-maintained list goes stale, and the two CMF test files added in
+    # #10 were missing from the old one and never ran. The release tests are
+    # under tests/ and are collected without editing this workflow.
+    assert any("python -m pytest tests" in run for run in runs), (
+        "cmf-tests must run the tests directory")
+    assert not any("tests/test_" in run for run in runs), (
+        "cmf-tests must not name test files individually")
 
 
 def test_prepare_release_opens_a_pr_without_pushing_main():

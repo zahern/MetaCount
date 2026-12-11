@@ -18,7 +18,9 @@ permissions:
 jobs:
   cmf-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The directory run includes the full-search tests (copilot, pavement,
+    # multivariate), which take minutes each; the old file list did not.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -50,27 +52,12 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
-      # The CMF suite: the sigma-flat rule, the catalogue and identification
-      # report it drives, random-parameter CMF reporting (mean vs median), the
-      # helper-conditional CMFunction for structural random terms, the
-      # stacked-CMF multiplication caveats, the SparseEA-AGDS search that
-      # selects the terms, the cross-family rule that decides which CMFs survive
-      # a change of count family (NB2 vs NB1 vs Poisson), and the exclusion of
-      # nested, duplicated or re-encoded candidate terms from the search.
-      # It also runs the release-workflow and version-policy contract tests.
-      - name: Run CMF tests
+      # The whole tests directory, not a hand-maintained file list. Collection
+      # is configured in pyproject.toml ([tool.pytest.ini_options]:
+      # testpaths = ["tests"], python_files = ["test_*.py", "*_test.py",
+      # "test.py"]), so a new test file is picked up here without editing this
+      # workflow. The list this replaced had already gone stale: the two CMF
+      # test files added in #10 were missing from it and never ran.
+      - name: Run tests
         run: |
-          python -m pytest \
-            tests/test_branch_migration.py \
-            tests/test_release_version.py \
-            tests/test_sigma_flat_rule.py \
-            tests/test_structure_diagnostics.py \
-            tests/test_random_parameter_cmf.py \
-            tests/test_conditional_cmf.py \
-            tests/test_cmf_combine.py \
-            tests/test_cmf_family_sensitivity.py \
-            tests/test_cmf_forbidden_pairs.py \
-            tests/test_cmf_tier_restriction.py \
-            tests/test_cmf_variation_screen.py \
-            tests/test_cmf_agds_search.py \
-            -q --durations=10
+          python -m pytest tests -q --durations=10
