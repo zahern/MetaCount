@@ -182,17 +182,19 @@ class GeneticAlgorithmSearch:
         self.on_iteration = on_iteration if callable(on_iteration) else None
         self.cache_clear_every = int(cache_clear_every or 0)
 
+        self.max_latent_classes = int(getattr(evaluator, "max_latent_classes", 1) or 1)
+        self.mutual_exclusion = getattr(evaluator, "mutual_exclusion", None)
+        self.strong_heredity = getattr(evaluator, "strong_heredity", None)
+        self._rng = np.random.default_rng(int(seed))
+
         # Warm-start incumbents, repaired to the feasible region up front so
-        # seeding cannot inject an unbuildable structure.
+        # seeding cannot inject an unbuildable structure.  The state above
+        # must exist before repair() runs.
         self.init_solutions: List[np.ndarray] = []
         for cand in init_solutions or []:
             arr = np.rint(np.asarray(cand, dtype=float)).reshape(-1).astype(int)
             if arr.size == self.dim:
                 self.init_solutions.append(self.repair(arr))
-
-        self.max_latent_classes = int(getattr(evaluator, "max_latent_classes", 1) or 1)
-        self.mutual_exclusion = getattr(evaluator, "mutual_exclusion", None)
-        self._rng = np.random.default_rng(int(seed))
 
         self.runtime: Optional[float] = None
         self.convergence: List[float] = []
@@ -308,6 +310,27 @@ class GeneticAlgorithmSearch:
                 roles[i] = 0
         return roles
 
+    def _repair_heredity(self, roles: np.ndarray) -> np.ndarray:
+        """Drop an active child when any of its parents is inactive."""
+        if not self.strong_heredity:
+            return roles
+        index = {var: i for i, var in enumerate(self.evaluator.vars)}
+        for _ in range(len(self.strong_heredity) + 1):
+            changed = False
+            for child, parents in self.strong_heredity.items():
+                child_index = index.get(child)
+                if child_index is None or int(roles[child_index]) == 0:
+                    continue
+                if any(
+                    parent not in index or int(roles[index[parent]]) == 0
+                    for parent in parents
+                ):
+                    roles[child_index] = 0
+                    changed = True
+            if not changed:
+                break
+        return roles
+
     def repair(self, individual: np.ndarray) -> np.ndarray:
         """Force an individual into the feasible region.
 
@@ -328,6 +351,7 @@ class GeneticAlgorithmSearch:
             roles = self._promote(roles, (2, 3, 4))
 
         roles = self._repair_mutex(roles)
+        roles = self._repair_heredity(roles)
         individual[self._role_slice()] = roles
 
         # Distribution codes only matter for variables that actually carry
