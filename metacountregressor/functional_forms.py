@@ -97,7 +97,7 @@ def apply_transform(values, name: str, hinge_knot: float | None = None,
 
     ``hinge_knot`` is required for the ``hinge`` form.  ``center`` and
     ``scale`` are applied *after* the transform.  When they are omitted, the
-    mean and standard deviation of the transformed values are used.
+    mean and standard deviation of the finite transformed values are used.
 
     ``missing`` controls non-finite values, including missing inputs:
 
@@ -147,11 +147,12 @@ def apply_transform(values, name: str, hinge_knot: float | None = None,
             raise ValueError(f"unknown transform {name!r}")
 
     finite = np.isfinite(f)
-    transformed_center = float(np.nanmean(f)) if finite.any() else 0.0
+    finite_values = f[finite]
+    transformed_center = float(finite_values.mean()) if finite_values.size else 0.0
     if center is None:
         center = transformed_center
     if scale is None:
-        sd = float(np.nanstd(f)) if finite.any() else 0.0
+        sd = float(finite_values.std()) if finite_values.size else 0.0
         scale = sd if sd > _EPS else 1.0
     out = (f - center) / scale
 
@@ -163,7 +164,7 @@ def apply_transform(values, name: str, hinge_knot: float | None = None,
             )
         return out
     if missing == "nan":
-        return out
+        return np.where(np.isfinite(out), out, np.nan)
     fill_value = (transformed_center - center) / scale
     return np.where(np.isfinite(out), out, fill_value)
 

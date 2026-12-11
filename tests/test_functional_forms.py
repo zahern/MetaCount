@@ -52,6 +52,18 @@ def test_missing_values_use_transformed_center_not_raw_mean():
     assert out[1] != float(np.mean(finite))
 
 
+def test_infinite_values_do_not_break_centering():
+    out = apply_transform([1.0, np.inf, 3.0], "square")
+    assert np.all(np.isfinite(out))
+    np.testing.assert_allclose(out, [-1.0, 0.0, 1.0])
+
+
+def test_infinite_values_can_stay_nan():
+    out = apply_transform([1.0, np.inf, 3.0], "square", missing="nan")
+    assert np.isnan(out[1])
+    assert np.all(np.isfinite(out[[0, 2]]))
+
+
 def test_missing_values_can_raise():
     with pytest.raises(ValueError, match="non-finite"):
         apply_transform([1.0, np.nan, 3.0], "square", missing="raise")
