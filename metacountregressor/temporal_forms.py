@@ -21,10 +21,12 @@ Supported forms
   products.  Strong heredity is recorded, and :meth:`TemporalDesign.with_heredity`
   restores parent terms after a search drops a child.
 * **Causal lags** - lagged outcomes or exposure and rolling summaries.  Only
-  past buckets are used.
+  past buckets are used, and a bucket after the forecast issue time is left
+  missing.  Without an issue time, the build is marked retrospective.
 * **Directed upstream lags** - neighbour values from an explicit directed map.
-  The default uses the previous bucket so a forecast cannot read a future
-  outcome.
+  The default uses the previous bucket, and values after the forecast issue
+  time are left missing.  Without an issue time, the build is marked
+  retrospective.
 
 No spline basis is created by this module.  Interaction blocks are bounded by
 ``max_interaction_levels`` and the rank check; the existing BIC-guided search
@@ -148,7 +150,14 @@ class TemporalFormsConfig:
     clock or relative time axis.  Set ``time_of_day_col`` when the time axis is
     not a clock axis (for example, when ``time_col`` is relative event time).
     Event phase is built only when ``event_start_col`` is set; relative-event
-    time requires it.
+    time requires it.  For causal lags, set ``lag_time_col`` and
+    ``lag_issue_time_col`` when ``issue_time_col`` is set.  For spatial
+    features, set ``spatial_time_col`` and ``spatial_issue_time_col``.  Each
+    pair must use the same time axis.  The build fails if either member of a
+    required pair is missing, so an unverified source axis cannot pass.  A
+    source issue time at or after the source bucket keeps the value; a later
+    source is missing.  Without ``issue_time_col``, a causal build is marked
+    retrospective.
     """
 
     time_col: str = "time_min"
@@ -181,11 +190,14 @@ class TemporalFormsConfig:
     lag_columns: tuple[str, ...] = ()
     lag_unit_col: Optional[str] = None
     lag_time_col: Optional[str] = None
+    lag_issue_time_col: Optional[str] = None
     lags: tuple[int, ...] = (1, 2, 3, 4)
     rolling_windows: tuple[int, ...] = ()
 
     spatial_columns: tuple[str, ...] = ()
     spatial_unit_col: Optional[str] = None
+    spatial_time_col: Optional[str] = None
+    spatial_issue_time_col: Optional[str] = None
     spatial_upstream: Mapping[Any, Sequence[Any]] = field(default_factory=dict)
     spatial_lags: tuple[int, ...] = (1,)
     include_same_bucket_spatial: bool = False
@@ -673,14 +685,23 @@ def lagged_features(
     columns: Sequence[str],
     lags: Sequence[int] = (1, 2, 3, 4),
     rolling_windows: Sequence[int] = (),
+    issue_time_col: Optional[str] = None,
 ) -> tuple[pd.DataFrame, list[str], dict[str, Any]]:
     """Add causal lags and rolling summaries within each unit.
 
     Only previous buckets are used.  Lag 1 at time *t* is the value at *t-1*;
     a rolling window excludes the current bucket.  The first rows of each unit
     stay missing, so a missing lag is never confused with an observed zero.
+
+    When ``issue_time_col`` is given, a lag is also missing if its source
+    bucket is later than that row's forecast issue time.  A rolling window is
+    missing unless every bucket in the window is known at the issue time.  The
+    issue-time column must use the same axis and units as ``time_col``.
     """
-    _require_columns(frame, [unit_col, time_col] + list(columns), "lagged_features")
+    required = [unit_col, time_col] + list(columns)
+    if issue_time_col is not None:
+        required.append(issue_time_col)
+    _require_columns(frame, required, "lagged_features")
     lag_values = sorted({int(lag) for lag in lags})
     if not lag_values:
         raise ValueError("lags must contain at least one value")
@@ -707,21 +728,44 @@ def lagged_features(
     sorted_work = work.sort_values([unit_col, time_col], kind="mergesort").copy()
     grouped = sorted_work.groupby(unit_col, sort=False, dropna=False)
     used = set(sorted_work.columns)
+    issue_values = None
+    if issue_time_col is not None:
+        numeric_issue = pd.to_numeric(
+            sorted_work[issue_time_col], errors="raise"
+        )
+        issue_values = numeric_issue.where(np.isfinite(numeric_issue))
+    rolling_source_end: dict[int, pd.Series] = {}
+    if issue_values is not None:
+        for window in windows:
+            rolling_source_end[window] = grouped[time_col].transform(
+                lambda values, w=window: values.shift(1).rolling(
+                    w, min_periods=w
+                ).max()
+            )
     new_columns: list[str] = []
 
     for column in columns:
         token = _clean_token(column)
         for lag in lag_values:
             name = _unique_name(f"{token}__lag{lag}", used)
-            sorted_work[name] = grouped[column].shift(lag)
+            lagged = grouped[column].shift(lag)
+            if issue_values is not None:
+                source_time = grouped[time_col].shift(lag)
+                lagged = lagged.where(source_time <= issue_values)
+            sorted_work[name] = lagged
             new_columns.append(name)
         for window in windows:
             name = _unique_name(f"{token}__roll{window}", used)
-            sorted_work[name] = grouped[column].transform(
+            rolled = grouped[column].transform(
                 lambda values, w=window: values.shift(1).rolling(
                     w, min_periods=w
                 ).mean()
             )
+            if issue_values is not None:
+                rolled = rolled.where(
+                    rolling_source_end[window] <= issue_values
+                )
+            sorted_work[name] = rolled
             new_columns.append(name)
 
     sorted_work = sorted_work.sort_values("__temporal_position")
@@ -734,6 +778,11 @@ def lagged_features(
         "base_columns": list(columns),
         "lags": lag_values,
         "rolling_windows": windows,
+        "issue_time_col": issue_time_col,
+        "issue_time_checked": issue_time_col is not None,
+        "issue_time_missing": (
+            int(pd.isna(issue_values).sum()) if issue_values is not None else 0
+        ),
         "missing_by_column": {
             name: int(pd.isna(out[name]).sum()) for name in new_columns
         },
@@ -750,6 +799,7 @@ def spatial_lag_features(
     upstream: Mapping[Any, Sequence[Any]],
     lags: Sequence[int] = (1,),
     include_same_bucket: bool = False,
+    issue_time_col: Optional[str] = None,
 ) -> tuple[pd.DataFrame, list[str], dict[str, Any]]:
     """Add directed upstream neighbour summaries.
 
@@ -757,8 +807,17 @@ def spatial_lag_features(
     used; the reverse edge is not created.  By default the neighbour value comes
     from the previous bucket, so a forecast cannot read a future outcome.  Set
     ``include_same_bucket=True`` for an observed same-bucket exposure summary.
+
+    When ``issue_time_col`` is given, a neighbour value is missing if its
+    source bucket is later than that row's forecast issue time.  This also
+    applies to the same-bucket summary: a bucket after the issue time is
+    missing.  The issue-time column must use the same axis and units as
+    ``time_col``.
     """
-    _require_columns(frame, [unit_col, time_col] + list(columns), "spatial_lag_features")
+    required = [unit_col, time_col] + list(columns)
+    if issue_time_col is not None:
+        required.append(issue_time_col)
+    _require_columns(frame, required, "spatial_lag_features")
     if not isinstance(upstream, Mapping) or not upstream:
         raise ValueError("upstream must be a non-empty mapping of target -> upstream units")
     lag_values = sorted({int(lag) for lag in lags})
@@ -774,6 +833,12 @@ def spatial_lag_features(
         raise ValueError(f"time column {time_col!r} has non-finite values")
     if pd.isna(work[unit_col]).any():
         raise ValueError(f"unit column {unit_col!r} has missing values")
+    issue_values = None
+    if issue_time_col is not None:
+        issue_values = pd.to_numeric(
+            work[issue_time_col], errors="raise"
+        ).to_numpy(dtype=float)
+        issue_values = np.where(np.isfinite(issue_values), issue_values, np.nan)
     duplicated = work.duplicated([unit_col, time_col])
     if duplicated.any():
         sample = work.loc[duplicated, [unit_col, time_col]].head(3).to_dict("records")
@@ -793,11 +858,19 @@ def spatial_lag_features(
     used = set(out.columns)
     new_columns: list[str] = []
     n_edges = sum(len(sources) for sources in edges.values())
+    time_index = pd.Index(sorted(work[time_col].unique()))
+    source_time_by_lag: dict[int, pd.Series] = {}
+    for lag in lag_values:
+        source_times = pd.Series(time_index, index=time_index)
+        if lag:
+            source_times = source_times.shift(lag)
+        source_time_by_lag[lag] = source_times
     for column in columns:
         pivot = work.pivot(index=time_col, columns=unit_col, values=column)
         token = _clean_token(column)
         for lag in lag_values:
             values = np.full(len(work), np.nan, dtype=float)
+            source_times = source_time_by_lag[lag]
             for target, sources in edges.items():
                 available = [source for source in sources if source in pivot.columns]
                 if not available:
@@ -806,9 +879,16 @@ def spatial_lag_features(
                 if lag:
                     series = series.shift(lag)
                 positions = np.flatnonzero(unit_values == target)
-                values[positions] = series.reindex(time_values[positions]).to_numpy(
-                    dtype=float
-                )
+                target_times = time_values[positions]
+                selected = series.reindex(target_times).to_numpy(dtype=float)
+                if issue_values is not None:
+                    source_time = source_times.reindex(target_times).to_numpy(
+                        dtype=float
+                    )
+                    selected = np.where(
+                        source_time <= issue_values[positions], selected, np.nan
+                    )
+                values[positions] = selected
             suffix = "upstream" if lag == 0 else f"upstream_lag{lag}"
             name = _unique_name(f"{token}__{suffix}", used)
             out[name] = values
@@ -820,6 +900,11 @@ def spatial_lag_features(
         "lags": lag_values,
         "directed_edges": n_edges,
         "units_with_upstream": sorted(str(unit) for unit in edges),
+        "issue_time_col": issue_time_col,
+        "issue_time_checked": issue_time_col is not None,
+        "issue_time_missing": (
+            int(np.sum(~np.isfinite(issue_values))) if issue_values is not None else 0
+        ),
         "missing_by_column": {
             name: int(pd.isna(out[name]).sum()) for name in new_columns
         },
@@ -1068,6 +1153,8 @@ def build_temporal_forms(
     if overrides:
         cfg = replace(cfg, **overrides)
     _require_columns(frame, [cfg.time_col], "build_temporal_forms")
+    if cfg.issue_time_col is not None:
+        _require_columns(frame, [cfg.issue_time_col], "build_temporal_forms")
 
     out = frame.copy()
     columns: list[str] = []
@@ -1086,6 +1173,51 @@ def build_temporal_forms(
             groups.setdefault(stage, []).append(name)
             stage_of[name] = stage
             kind_of[name] = kind
+
+    lag_source_time_col = cfg.lag_time_col or cfg.time_col
+    lag_issue_time_col = None
+    if cfg.lag_columns and cfg.issue_time_col is not None:
+        if cfg.lag_time_col is None:
+            raise ValueError(
+                "lag_time_col is required when issue_time_col is set; "
+                "set it to the source time axis"
+            )
+        if cfg.lag_issue_time_col is None:
+            raise ValueError(
+                "lag_issue_time_col is required when issue_time_col is set; "
+                "set it to an issue time on the lag_time_col axis"
+            )
+        _require_columns(
+            frame,
+            [cfg.lag_time_col, cfg.lag_issue_time_col],
+            "build_temporal_forms",
+        )
+        lag_issue_time_col = cfg.lag_issue_time_col
+
+    spatial_source_time_col = cfg.spatial_time_col or cfg.time_col
+    spatial_issue_time_col = None
+    if cfg.spatial_columns and cfg.issue_time_col is not None:
+        if cfg.spatial_time_col is None:
+            raise ValueError(
+                "spatial_time_col is required when issue_time_col is set; "
+                "set it to the source time axis"
+            )
+        if cfg.spatial_issue_time_col is None:
+            raise ValueError(
+                "spatial_issue_time_col is required when issue_time_col is set; "
+                "set it to an issue time on the spatial_time_col axis"
+            )
+        _require_columns(
+            frame,
+            [cfg.spatial_time_col, cfg.spatial_issue_time_col],
+            "build_temporal_forms",
+        )
+        spatial_issue_time_col = cfg.spatial_issue_time_col
+
+    retrospective = bool(
+        cfg.issue_time_col is None
+        and (cfg.lag_columns or cfg.spatial_columns)
+    )
 
     phase_columns: list[str] = []
     if cfg.include_linear_event_time and cfg.event_start_col is None:
@@ -1156,10 +1288,11 @@ def build_temporal_forms(
         out, lag_columns, lag_metadata = lagged_features(
             out,
             unit_col=cfg.lag_unit_col,
-            time_col=cfg.lag_time_col or cfg.time_col,
+            time_col=lag_source_time_col,
             columns=cfg.lag_columns,
             lags=cfg.lags,
             rolling_windows=cfg.rolling_windows,
+            issue_time_col=lag_issue_time_col,
         )
         add("ST3_lags", lag_columns, "lag")
         metadata["lags"] = lag_metadata
@@ -1174,11 +1307,12 @@ def build_temporal_forms(
         out, spatial_columns, spatial_metadata = spatial_lag_features(
             out,
             unit_col=cfg.spatial_unit_col,
-            time_col=cfg.time_col,
+            time_col=spatial_source_time_col,
             columns=cfg.spatial_columns,
             upstream=cfg.spatial_upstream,
             lags=cfg.spatial_lags,
             include_same_bucket=cfg.include_same_bucket_spatial,
+            issue_time_col=spatial_issue_time_col,
         )
         add("ST4_spatial_lags", spatial_columns, "spatial_lag")
         metadata["spatial_lags"] = spatial_metadata
@@ -1246,10 +1380,13 @@ def build_temporal_forms(
     elif cfg.issue_time_col is not None:
         forecast_mode = "rolling"
     elif cfg.lag_columns or cfg.spatial_columns:
-        forecast_mode = "rolling_causal"
+        forecast_mode = (
+            "retrospective_causal" if retrospective else "rolling_causal"
+        )
     else:
         forecast_mode = "unspecified"
     metadata["forecast_mode"] = forecast_mode
+    metadata["retrospective"] = retrospective
     metadata["finish_time_checked"] = cfg.issue_time_col is not None
 
     if cfg.standardise_continuous:
