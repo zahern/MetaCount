@@ -49,18 +49,25 @@ branch was deleted or newly created for this audit.
    full SHA of the merged version-bump commit. The workflow checks out exactly
    `release_sha`, uploads the artifact it built, and never commits or pushes.
 
-   In the publish workflow, `build` and `release-check` never use the release
-   commit's copy of `scripts/release_version.py`. They export that file from
-   the workflow revision (`github.sha`, the `main` commit that started the
-   run) into `$RUNNER_TEMP/release-tool/`, then run it with `--root .` against
-   the release checkout. `build` runs `check-repo` (both version files agree)
-   and `check-wheel` (the built wheel matches `version.txt`).
-   `release-check` runs `check-release-commit` (the SHA is the latest
-   first-parent version bump on `main`) and `check-publish` (the version is
-   newer than PyPI). The copy is a later revision only when `main` has moved
-   past `release_sha`; when they are the same commit, the release commit
-   supplies the tool too. A release commit that lacks the script cannot fail
-   on a missing file.
+   In the publish workflow, `build` and `release-check` do not run the
+   `scripts/release_version.py` file from the `release_sha` checkout. They
+   export that file from the workflow revision (`github.sha`, the `main`
+   commit that started the run) into `$RUNNER_TEMP/release-tool/`, then run
+   it with `--root .` against the release checkout. `build` runs `check-repo`
+   (both version files agree) and `check-wheel` (the built wheel matches
+   `version.txt`). `release-check` runs `check-release-commit` (the SHA is
+   the latest first-parent version bump on `main`) and `check-publish` (the
+   version is newer than PyPI).
+
+   When `main` has moved past `release_sha`, the exported tool is a later
+   revision than the release commit, so that commit cannot weaken its own
+   checks. When `main` equals `release_sha`, `github.sha` is the release
+   commit itself: the tool is that commit's own copy, and this separation
+   does not exist. If `github.sha` does not contain the tool, the export
+   step fails before the `pypi` approval and `publish` never runs. So a
+   release commit without the script fails only when it is also the `main`
+   tip; if `main` is ahead of it and has the script, the export succeeds from
+   `main`.
 
    `release-check` also requires two successful check runs on `release_sha`:
    `cmf-tests (3.12)` and `full-package`. Those check runs come from the CMF
