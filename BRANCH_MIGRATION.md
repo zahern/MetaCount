@@ -60,14 +60,17 @@ branch was deleted or newly created for this audit.
    version is newer than PyPI).
 
    When `main` has moved past `release_sha`, the exported tool is a later
-   revision than the release commit, so that commit cannot weaken its own
-   checks. When `main` equals `release_sha`, `github.sha` is the release
-   commit itself: the tool is that commit's own copy, and this separation
-   does not exist. If `github.sha` does not contain the tool, the export
-   step fails before the `pypi` approval and `publish` never runs. So a
-   release commit without the script fails only when it is also the `main`
-   tip; if `main` is ahead of it and has the script, the export succeeds from
-   `main`.
+   revision than the release commit, so that commit cannot weaken the
+   `build` and `release-check` version checks.
+   When `main` equals `release_sha`, `github.sha` is the release commit
+   itself: the tool is that commit's own copy, and this separation does
+   not exist. If `github.sha` does not contain the tool, the export step
+   fails before the `pypi` approval and `publish` never runs. A release
+   commit without the script fails at that export only when it is also the
+   `main` tip; if `main` is ahead and has the script, the export succeeds
+   from `main`. In that case the release still cannot publish:
+   `full-package` runs the checked-out copy of the tool and must pass on
+   the release commit, so it fails without the script.
 
    `release-check` also requires two successful check runs on `release_sha`:
    `cmf-tests (3.12)` and `full-package`. Those check runs come from the CMF

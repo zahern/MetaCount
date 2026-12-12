@@ -3,8 +3,10 @@ name: Build and Publish to PyPI
 # Pushes build and verify only.  Publishing is a separate manual dispatch that
 # checks out the merged version-bump commit and waits for the pypi environment
 # approval.  This workflow never writes to the repository.
-# The version tool is loaded from the workflow revision, not the
-# release commit, so a release commit cannot weaken its own checks.
+# The version tool is loaded from the workflow revision (github.sha), not
+# the release checkout. When main has moved past release_sha, that is a
+# later revision; when they are the same commit, the tool is that
+# commit's own copy.
 on:
   push:
     branches: [main]

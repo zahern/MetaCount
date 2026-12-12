@@ -229,6 +229,7 @@ def test_runbook_documents_the_trusted_checks_and_package_gate():
     # a same-commit dispatch: there main is the release commit.
     assert "The version checks never use" not in text
     assert "`build` and `release-check` do not run" in text
+    assert "A release commit that lacks the script cannot fail" not in text
     assert "When `main` equals `release_sha`" in text
     assert "fails before the `pypi` approval and `publish` never runs" in text
     assert "`full-package` runs the checked-out copy" in text
@@ -236,7 +237,7 @@ def test_runbook_documents_the_trusted_checks_and_package_gate():
 
 
 def test_release_checks_use_the_workflow_revision_script():
-    """The checker must come from main, not the release commit."""
+    """The checker must come from github.sha, the main tip at dispatch."""
 
     publish = _workflow("python-publish.yml")
     for job_name in ("build", "release-check"):
