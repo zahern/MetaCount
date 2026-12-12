@@ -224,6 +224,14 @@ def test_runbook_documents_the_trusted_checks_and_package_gate():
         "full-package",
     ):
         assert phrase in text, phrase
+    # The trusted copy covers the publish jobs only. The runbook must not
+    # claim it covers full-package, the CMF check runs, or a same-commit
+    # dispatch.
+    assert "The version checks never use" not in text
+    assert "`build` and `release-check` never use" in text
+    assert "`full-package` runs the checked-out copy" in text
+    assert "Those check runs come from the CMF" in text
+    assert "when they are the same commit" in text
 
 
 def test_release_checks_use_the_workflow_revision_script():

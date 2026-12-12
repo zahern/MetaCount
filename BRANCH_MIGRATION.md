@@ -49,25 +49,33 @@ branch was deleted or newly created for this audit.
    full SHA of the merged version-bump commit. The workflow checks out exactly
    `release_sha`, uploads the artifact it built, and never commits or pushes.
 
-   The version checks never use the release commit's copy of
-   `scripts/release_version.py`. `build` and `release-check` export that file
-   from the workflow revision (`github.sha`, the `main` commit that started the
+   In the publish workflow, `build` and `release-check` never use the release
+   commit's copy of `scripts/release_version.py`. They export that file from
+   the workflow revision (`github.sha`, the `main` commit that started the
    run) into `$RUNNER_TEMP/release-tool/`, then run it with `--root .` against
    the release checkout. `build` runs `check-repo` (both version files agree)
    and `check-wheel` (the built wheel matches `version.txt`).
    `release-check` runs `check-release-commit` (the SHA is the latest
    first-parent version bump on `main`) and `check-publish` (the version is
-   newer than PyPI). A release commit that lacks the script cannot fail on a
-   missing file, and a release commit cannot weaken its own checks.
+   newer than PyPI). The copy is a later revision only when `main` has moved
+   past `release_sha`; when they are the same commit, the release commit
+   supplies the tool too. A release commit that lacks the script cannot fail
+   on a missing file.
 
    `release-check` also requires two successful check runs on `release_sha`:
-   `cmf-tests (3.12)` and `full-package`. If either is missing or not
-   `success`, the run stops before the `pypi` approval. `full-package` builds
-   the wheel and sdist, runs Twine and the built-wheel version check, installs
-   the wheel in a clean Python 3.11 environment outside the checkout, and runs
-   `scripts/verify_installed_package.py` for count, CMF, duration, linear,
-   Tobit, survival, multivariate, latent-class, Bayesian and HPC imports. It
-   uploads the `package` artifact; the CMF job uploads the `test-report`.
+   `cmf-tests (3.12)` and `full-package`. Those check runs come from the CMF
+   workflow at that commit, not from the publish workflow's trusted copy.
+   `full-package` runs the checked-out copy of the tool. If either check is
+   missing or not `success`, the run stops before the `pypi` approval. It
+   builds the wheel and sdist, runs Twine and the built-wheel version check,
+   installs the wheel in a clean Python 3.11 environment outside the checkout,
+   and runs `scripts/verify_installed_package.py` for count, CMF, duration,
+   linear, Tobit, survival, multivariate, latent-class, Bayesian and HPC
+   imports. It uploads the `package` artifact; the CMF job uploads the
+   `test-report`.
+
+   CMF runs on every pull request and on every push to `main`; another branch
+   runs it only through its pull request.
 
    If you dispatch before the post-merge CMF and full-package runs finish,
    `release-check` fails; wait, then re-dispatch. A push to `main` is not
@@ -123,7 +131,8 @@ PyPI (1.0.227 at audit time).
       ```
 
       Wait for `cmf-tests (3.12)` and `full-package` to succeed on it: wait if
-      either is still running, and re-run a failed check for that SHA.
+      either is still running, and re-run the failed workflow jobs for that
+      SHA.
 
 ### 3. Build-only dispatch
 
@@ -136,8 +145,9 @@ PyPI (1.0.227 at audit time).
       `main`, `release_sha` = the full 40-character SHA from step 2. CLI:
       `gh workflow run "Build and Publish to PyPI" --ref main -f release_sha='<sha>'`
 - [ ] Confirm `build` checks out `<sha>`, `verify-artifact` passes, and
-      `release-check` passes. Both jobs run the version checks from the
-      workflow revision's copy with `--root .`. `release-check` requires
+      `release-check` passes. `build` and `release-check` run the version
+      checks from the workflow revision's copy with `--root .`.
+      `release-check` requires
       `<sha>` to be the latest first-parent commit on `main` touching either
       version file, `cmf-tests (3.12)` and `full-package` to be `success` on
       `<sha>`, and the version to be newer than PyPI.
