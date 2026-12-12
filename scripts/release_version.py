@@ -10,6 +10,10 @@ repository version to equal PyPI and then bumps it.  ``check-publish`` runs on
 the merged commit and requires the repository version to be newer than PyPI,
 which refuses to publish a version twice.  A failed PyPI lookup is fatal:
 guessing here could skip or repeat a version.
+
+The publish workflow loads this file from the workflow revision and passes
+``--root`` to inspect the checked-out release commit.  A release commit can
+therefore supply the version data but cannot replace the checker.
 """
 
 from __future__ import annotations
@@ -213,6 +217,12 @@ def check_publish(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=ROOT,
+        help="repository tree to inspect (default: this script's repository)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     prepare_command = commands.add_parser(
@@ -238,13 +248,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            print(prepare(args.level))
+            print(prepare(args.level, root=args.root))
         elif args.command == "check-release-commit":
-            print(check_release_commit(args.sha))
+            print(check_release_commit(args.sha, root=args.root))
         elif args.command == "check-repo":
-            print(read_repo_version())
+            print(read_repo_version(args.root))
         elif args.command == "check-wheel":
-            expected = read_repo_version()
+            expected = read_repo_version(args.root)
             for wheel in args.wheels:
                 actual = wheel_version(Path(wheel))
                 if actual != expected:
@@ -253,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
             print(expected)
         else:
-            print(check_publish())
+            print(check_publish(root=args.root))
     except ReleaseError as exc:
         print(f"::error::{exc}")
         return 1

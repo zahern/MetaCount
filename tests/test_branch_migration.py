@@ -106,12 +106,12 @@ def test_workflows_target_main():
     assert "inputs.release_sha" in _checkout(build)["with"]["ref"]
     assert _checkout(check)["with"]["ref"] == "${{ inputs.release_sha }}"
     assert _checkout(check)["with"]["fetch-depth"] == "0"
-    assert "release_version.py check-repo" in _run_text(build)
+    assert "--root . check-repo" in _run_text(build)
     assert "python -m twine check dist/*" in _run_text(build)
-    assert "release_version.py check-wheel dist/*.whl" in _run_text(build)
-    assert "release_version.py check-publish" in _run_text(check)
+    assert "--root . check-wheel dist/*.whl" in _run_text(build)
+    assert "--root . check-publish" in _run_text(check)
     assert (
-        "release_version.py check-release-commit --sha" in _run_text(check)
+        "--root . check-release-commit --sha" in _run_text(check)
     )
     assert (
         "git fetch --no-tags origin main:refs/remotes/origin/main"
@@ -187,6 +187,46 @@ def test_workflows_target_main():
     assert "python -m pytest --collect-only -q" in _run_text(
         checks["jobs"]["cmf-tests"]
     )
+
+
+def test_release_checks_use_the_workflow_revision_script():
+    """The checker must come from main, not the release commit."""
+
+    publish = _workflow("python-publish.yml")
+    for job_name in ("build", "release-check"):
+        steps = publish["jobs"][job_name]["steps"]
+        export = next(
+            step
+            for step in steps
+            if step.get("name") == "Export the release tool from the workflow revision"
+        )
+        export_run = export["run"]
+        assert 'git fetch --no-tags' in export_run
+        assert 'origin "${{ github.sha }}"' in export_run
+        if job_name == "build":
+            assert "--depth=1" in export_run
+        else:
+            assert "--depth=1" not in export_run
+        assert (
+            'git show "${{ github.sha }}:scripts/release_version.py"'
+            in export_run
+        )
+        assert "$RUNNER_TEMP/release-tool/release_version.py" in export_run
+
+        version_steps = [
+            step
+            for step in steps
+            if step is not export and "release_version.py" in step.get("run", "")
+        ]
+        assert version_steps, job_name
+        assert all("--root ." in step["run"] for step in version_steps)
+        assert all(
+            "$RUNNER_TEMP/release-tool/release_version.py" in step["run"]
+            for step in version_steps
+        )
+        assert all(
+            steps.index(export) < steps.index(step) for step in version_steps
+        )
 
 
 def test_prepare_release_opens_a_pr_without_pushing_main():

@@ -3,6 +3,8 @@ name: Build and Publish to PyPI
 # Pushes build and verify only.  Publishing is a separate manual dispatch that
 # checks out the merged version-bump commit and waits for the pypi environment
 # approval.  This workflow never writes to the repository.
+# The version tool is loaded from the workflow revision, not the
+# release commit, so a release commit cannot weaken its own checks.
 on:
   push:
     branches: [main]
@@ -32,12 +34,18 @@ jobs:
           # Publish exactly the merged commit, not a later main tip.
           ref: ${{ inputs.release_sha || github.sha }}
 
+      - name: Export the release tool from the workflow revision
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.sha }}"
+          mkdir -p "$RUNNER_TEMP/release-tool"
+          git show "${{ github.sha }}:scripts/release_version.py" > "$RUNNER_TEMP/release-tool/release_version.py"
+
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
 
       - name: Check the version files agree
-        run: python scripts/release_version.py check-repo
+        run: python "$RUNNER_TEMP/release-tool/release_version.py" --root . check-repo
 
       - run: |
           python -m pip install --upgrade pip
@@ -46,7 +54,7 @@ jobs:
       - run: python -m build
 
       - name: Check the built wheel matches version.txt
-        run: python scripts/release_version.py check-wheel dist/*.whl
+        run: python "$RUNNER_TEMP/release-tool/release_version.py" --root . check-wheel dist/*.whl
 
       - run: python -m twine check dist/*
 
@@ -115,15 +123,22 @@ jobs:
           ref: ${{ inputs.release_sha }}
           fetch-depth: 0
 
+      - name: Export the release tool from the workflow revision
+        run: |
+          # Keep the full history for the commit check.
+          git fetch --no-tags origin "${{ github.sha }}"
+          mkdir -p "$RUNNER_TEMP/release-tool"
+          git show "${{ github.sha }}:scripts/release_version.py" > "$RUNNER_TEMP/release-tool/release_version.py"
+
       - name: Require the merged version-bump commit from main
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
         run: |
           git fetch --no-tags origin main:refs/remotes/origin/main
-          python3 scripts/release_version.py check-release-commit --sha "$RELEASE_SHA"
+          python3 "$RUNNER_TEMP/release-tool/release_version.py" --root . check-release-commit --sha "$RELEASE_SHA"
 
       - name: Check the version is unpublished
-        run: python3 scripts/release_version.py check-publish
+        run: python3 "$RUNNER_TEMP/release-tool/release_version.py" --root . check-publish
 
       - name: Require CMF and full-package checks on the release commit
         env:

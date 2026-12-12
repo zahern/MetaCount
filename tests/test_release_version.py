@@ -183,6 +183,39 @@ def test_wheel_version_reads_metadata(tmp_path):
     assert release_version.wheel_version(wheel) == "1.0.227"
 
 
+def test_root_option_uses_the_release_tree_not_its_own_copy(tmp_path):
+    """A release commit cannot redirect the checker to its own copy."""
+
+    tool = tmp_path / "tool"
+    release = tmp_path / "release"
+    release.mkdir()
+    (tool / "scripts").mkdir(parents=True)
+    (tool / "scripts/release_version.py").write_text(
+        (ROOT / "scripts/release_version.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    _write_versions(release, "1.0.227")
+    (release / "scripts").mkdir()
+    (release / "scripts/release_version.py").write_text(
+        "print('untrusted copy ran')\n", encoding="utf-8"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(tool / "scripts/release_version.py"),
+            "--root",
+            str(release),
+            "check-repo",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "1.0.227"
+
+
 def test_check_wheel_command_rejects_a_wrong_version(tmp_path, monkeypatch):
     import zipfile
 
@@ -192,5 +225,7 @@ def test_check_wheel_command_rejects_a_wrong_version(tmp_path, monkeypatch):
             "metacountregressor-1.0.226.dist-info/METADATA",
             "Metadata-Version: 2.1\nName: metacountregressor\nVersion: 1.0.226\n",
         )
-    monkeypatch.setattr(release_version, "read_repo_version", lambda: "1.0.227")
+    monkeypatch.setattr(
+        release_version, "read_repo_version", lambda *_args, **_kwargs: "1.0.227"
+    )
     assert release_version.main(["check-wheel", str(wheel)]) == 1
