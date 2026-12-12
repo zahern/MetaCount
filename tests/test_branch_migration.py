@@ -165,8 +165,9 @@ def test_workflows_target_main():
     assert f"cmf-tests%20({cmf_version})" in publish_text
     for event in ("push", "pull_request"):
         config = checks["on"][event] or {}
-        # A path or branch filter could silently stop CMF from running on a
-        # normal push, so require the broad default trigger.
+        # Branch pushes run through pull_request, and a push to main must run
+        # so release-check can read its check runs. A path filter would stop
+        # CMF silently, so require the full tree.
         assert "branches-ignore" not in config
         if "branches" in config:
             branches = config["branches"]
@@ -187,6 +188,42 @@ def test_workflows_target_main():
     assert "python -m pytest --collect-only -q" in _run_text(
         checks["jobs"]["cmf-tests"]
     )
+
+
+def test_cmf_runs_branch_pushes_once_and_never_cancels_main():
+    """A main push must finish, and a PR branch must not run twice."""
+
+    checks = _workflow("cmf-tests.yml")
+    # push covers only main. A branch push with a pull request runs through the
+    # pull_request event, so the same commit does not queue two suites.
+    assert checks["on"]["push"] == {"branches": ["main"]}
+    assert checks["on"]["pull_request"] == ""
+    concurrency = checks["concurrency"]
+    # Group pull-request runs by PR so a new push cancels the old run. Group
+    # push runs by commit, so a later push cannot cancel an earlier run.
+    assert concurrency["group"] == (
+        "cmf-tests-${{ github.event.pull_request.number || github.sha }}"
+    )
+    assert concurrency["cancel-in-progress"] == (
+        "${{ github.event_name == 'pull_request' }}"
+    )
+
+
+def test_runbook_documents_the_trusted_checks_and_package_gate():
+    """The runbook must match the publish workflow's release gate."""
+
+    text = (ROOT / "BRANCH_MIGRATION.md").read_text(encoding="utf-8")
+    for phrase in (
+        "$RUNNER_TEMP/release-tool/",
+        "--root .",
+        "check-repo",
+        "check-wheel",
+        "check-release-commit",
+        "check-publish",
+        "cmf-tests (3.12)",
+        "full-package",
+    ):
+        assert phrase in text, phrase
 
 
 def test_release_checks_use_the_workflow_revision_script():
