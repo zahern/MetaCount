@@ -106,12 +106,12 @@ def test_workflows_target_main():
     assert "inputs.release_sha" in _checkout(build)["with"]["ref"]
     assert _checkout(check)["with"]["ref"] == "${{ inputs.release_sha }}"
     assert _checkout(check)["with"]["fetch-depth"] == "0"
-    assert "release_version.py check-repo" in _run_text(build)
+    assert "--root . check-repo" in _run_text(build)
     assert "python -m twine check dist/*" in _run_text(build)
-    assert "release_version.py check-wheel dist/*.whl" in _run_text(build)
-    assert "release_version.py check-publish" in _run_text(check)
+    assert "--root . check-wheel dist/*.whl" in _run_text(build)
+    assert "--root . check-publish" in _run_text(check)
     assert (
-        "release_version.py check-release-commit --sha" in _run_text(check)
+        "--root . check-release-commit --sha" in _run_text(check)
     )
     assert (
         "git fetch --no-tags origin main:refs/remotes/origin/main"
@@ -165,8 +165,9 @@ def test_workflows_target_main():
     assert f"cmf-tests%20({cmf_version})" in publish_text
     for event in ("push", "pull_request"):
         config = checks["on"][event] or {}
-        # A path or branch filter could silently stop CMF from running on a
-        # normal push, so require the broad default trigger.
+        # Branch pushes run through pull_request, and a push to main must run
+        # so release-check can read its check runs. A path filter would stop
+        # CMF silently, so require the full tree.
         assert "branches-ignore" not in config
         if "branches" in config:
             branches = config["branches"]
@@ -187,6 +188,90 @@ def test_workflows_target_main():
     assert "python -m pytest --collect-only -q" in _run_text(
         checks["jobs"]["cmf-tests"]
     )
+
+
+def test_cmf_runs_branch_pushes_once_and_never_cancels_main():
+    """A main push must finish, and a PR branch must not run twice."""
+
+    checks = _workflow("cmf-tests.yml")
+    # push covers only main. A branch push with a pull request runs through the
+    # pull_request event, so the same commit does not queue two suites.
+    assert checks["on"]["push"] == {"branches": ["main"]}
+    assert checks["on"]["pull_request"] == ""
+    concurrency = checks["concurrency"]
+    # Group pull-request runs by PR so a new push cancels the old run. Group
+    # push runs by commit, so a later push cannot cancel an earlier run.
+    assert concurrency["group"] == (
+        "cmf-tests-${{ github.event.pull_request.number || github.sha }}"
+    )
+    assert concurrency["cancel-in-progress"] == (
+        "${{ github.event_name == 'pull_request' }}"
+    )
+
+
+def test_runbook_documents_the_trusted_checks_and_package_gate():
+    """The runbook must match the publish workflow's release gate."""
+
+    text = (ROOT / "BRANCH_MIGRATION.md").read_text(encoding="utf-8")
+    for phrase in (
+        "$RUNNER_TEMP/release-tool/",
+        "--root .",
+        "check-repo",
+        "check-wheel",
+        "check-release-commit",
+        "check-publish",
+        "cmf-tests (3.12)",
+        "full-package",
+    ):
+        assert phrase in text, phrase
+    # The trusted copy covers the publish jobs only. The runbook must not
+    # claim it covers full-package, the CMF check runs, or a same-commit
+    # dispatch.
+    assert "The version checks never use" not in text
+    assert "`build` and `release-check` never use" in text
+    assert "`full-package` runs the checked-out copy" in text
+    assert "Those check runs come from the CMF" in text
+    assert "when they are the same commit" in text
+
+
+def test_release_checks_use_the_workflow_revision_script():
+    """The checker must come from main, not the release commit."""
+
+    publish = _workflow("python-publish.yml")
+    for job_name in ("build", "release-check"):
+        steps = publish["jobs"][job_name]["steps"]
+        export = next(
+            step
+            for step in steps
+            if step.get("name") == "Export the release tool from the workflow revision"
+        )
+        export_run = export["run"]
+        assert 'git fetch --no-tags' in export_run
+        assert 'origin "${{ github.sha }}"' in export_run
+        if job_name == "build":
+            assert "--depth=1" in export_run
+        else:
+            assert "--depth=1" not in export_run
+        assert (
+            'git show "${{ github.sha }}:scripts/release_version.py"'
+            in export_run
+        )
+        assert "$RUNNER_TEMP/release-tool/release_version.py" in export_run
+
+        version_steps = [
+            step
+            for step in steps
+            if step is not export and "release_version.py" in step.get("run", "")
+        ]
+        assert version_steps, job_name
+        assert all("--root ." in step["run"] for step in version_steps)
+        assert all(
+            "$RUNNER_TEMP/release-tool/release_version.py" in step["run"]
+            for step in version_steps
+        )
+        assert all(
+            steps.index(export) < steps.index(step) for step in version_steps
+        )
 
 
 def test_prepare_release_opens_a_pr_without_pushing_main():

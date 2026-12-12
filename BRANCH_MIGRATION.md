@@ -46,23 +46,44 @@ branch was deleted or newly created for this audit.
    version first.
    `Build and Publish to PyPI` builds and verifies every push to `main` without
    publishing. To release, dispatch it from `main` with `release_sha` set to the
-   full SHA of the merged version-bump commit. `release-check` confirms that SHA
-   is the latest first-parent commit on `main` that changed either version file,
-   that `cmf-tests (3.12)` and `full-package` succeeded on it, and that its version is newer than
-   PyPI, then the `pypi` environment must approve. If you dispatch before the
-   post-merge CMF and full-package runs finish, or a later push cancelled them,
-   `release-check` fails; re-run the checks for `release_sha` or wait, then
-   re-dispatch. The workflow checks out exactly `release_sha`, uploads the
-   artifact it built, and never commits or pushes. If publishing fails after
-   merge, do not prepare another bump: `main` is still the pending version, so
-   re-dispatch with the same `release_sha`. Do not add a skip marker to a
-   normal push that must run CMF.
-   `full-package` builds the wheel and sdist, runs
-   Twine and the built-wheel version check, installs the wheel in a clean
-   Python 3.11 environment outside the checkout, and runs
-   `scripts/verify_installed_package.py` for count, CMF, duration, linear,
-   Tobit, survival, multivariate, latent-class, Bayesian and HPC imports. It
-   uploads the `package` and `test-report` artifacts.
+   full SHA of the merged version-bump commit. The workflow checks out exactly
+   `release_sha`, uploads the artifact it built, and never commits or pushes.
+
+   In the publish workflow, `build` and `release-check` never use the release
+   commit's copy of `scripts/release_version.py`. They export that file from
+   the workflow revision (`github.sha`, the `main` commit that started the
+   run) into `$RUNNER_TEMP/release-tool/`, then run it with `--root .` against
+   the release checkout. `build` runs `check-repo` (both version files agree)
+   and `check-wheel` (the built wheel matches `version.txt`).
+   `release-check` runs `check-release-commit` (the SHA is the latest
+   first-parent version bump on `main`) and `check-publish` (the version is
+   newer than PyPI). The copy is a later revision only when `main` has moved
+   past `release_sha`; when they are the same commit, the release commit
+   supplies the tool too. A release commit that lacks the script cannot fail
+   on a missing file.
+
+   `release-check` also requires two successful check runs on `release_sha`:
+   `cmf-tests (3.12)` and `full-package`. Those check runs come from the CMF
+   workflow at that commit, not from the publish workflow's trusted copy.
+   `full-package` runs the checked-out copy of the tool. If either check is
+   missing or not `success`, the run stops before the `pypi` approval. It
+   builds the wheel and sdist, runs Twine and the built-wheel version check,
+   installs the wheel in a clean Python 3.11 environment outside the checkout,
+   and runs `scripts/verify_installed_package.py` for count, CMF, duration,
+   linear, Tobit, survival, multivariate, latent-class, Bayesian and HPC
+   imports. It uploads the `package` artifact; the CMF job uploads the
+   `test-report`.
+
+   CMF runs on every pull request and on every push to `main`; another branch
+   runs it only through its pull request.
+
+   If you dispatch before the post-merge CMF and full-package runs finish,
+   `release-check` fails; wait, then re-dispatch. A push to `main` is not
+   cancelled by a later push, so the post-merge run can finish and
+   `release-check` can read it. If a check failed, re-run it for `release_sha`,
+   then re-dispatch. If publishing fails after merge, do not prepare another
+   bump: `main` is still the pending version, so re-dispatch with the same
+   `release_sha`. Do not add a skip marker to a normal push that must run CMF.
 5. Once these workflows are verified on `main`, add the `main` ruleset from
    the rollout checklist below. Do not add a bypass for the release workflows:
    the version bump must arrive through its PR, and the publish workflow has no
@@ -109,8 +130,9 @@ PyPI (1.0.227 at audit time).
         version.txt metacountregressor/_version.py
       ```
 
-      Wait for `cmf-tests (3.12)` and `full-package` to succeed on it: wait if either is still
-      running, and re-run CMF for that SHA if it was cancelled.
+      Wait for `cmf-tests (3.12)` and `full-package` to succeed on it: wait if
+      either is still running, and re-run the failed workflow jobs for that
+      SHA.
 
 ### 3. Build-only dispatch
 
@@ -123,10 +145,12 @@ PyPI (1.0.227 at audit time).
       `main`, `release_sha` = the full 40-character SHA from step 2. CLI:
       `gh workflow run "Build and Publish to PyPI" --ref main -f release_sha='<sha>'`
 - [ ] Confirm `build` checks out `<sha>`, `verify-artifact` passes, and
-      `release-check` passes. That check requires `<sha>` to be the latest
-      first-parent commit on `main` touching either version file,
-      `cmf-tests (3.12)` and `full-package` to be `success` on `<sha>`, and the version to be
-      newer than PyPI.
+      `release-check` passes. `build` and `release-check` run the version
+      checks from the workflow revision's copy with `--root .`.
+      `release-check` requires
+      `<sha>` to be the latest first-parent commit on `main` touching either
+      version file, `cmf-tests (3.12)` and `full-package` to be `success` on
+      `<sha>`, and the version to be newer than PyPI.
 - [ ] Confirm `publish` is waiting for approval on `pypi`, then **Review
       deployments** -> select `pypi` -> **Reject**. A rejected run is the
       expected result of this test.
