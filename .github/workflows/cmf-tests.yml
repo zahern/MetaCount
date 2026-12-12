@@ -1,16 +1,20 @@
 name: CMF tests
 
-# Normal pushes run this workflow. Do not add a skip marker to a commit that
-# needs these checks; publishing is manual, so a push has no release side
-# effect.
+# Pull requests run this workflow for branch pushes, and a push to main runs it
+# once for the merged commit that the release gate checks. Do not add a skip
+# marker to a commit that needs these checks; publishing is manual, so a push
+# has no release side effect.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: cmf-tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded pull-request runs only. A push to main must finish: the
+  # release gate reads the check runs on that exact commit.
+  group: cmf-tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
