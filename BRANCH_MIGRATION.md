@@ -128,12 +128,14 @@ The rollout below is manual and starts only after this PR merges.
 > To replace it, create the fine-grained token above and run
 > `gh secret set RELEASE_TOKEN --repo zahern/MetaCount`, then paste the
 > value. The secret name does not change, so no workflow edit is needed.
-> The next prepare run will confirm it works.
+> PR #34 already uses `release/v1.0.228`, so confirm the new secret on the
+> next bump, after #34 merges.
 >
 > To revoke the old token, go to GitHub -> Settings -> Applications ->
-> **GitHub CLI** -> **Revoke access**. This also signs out `gh` on this
-> computer, so run `gh auth login` again. Revoke only after the new secret
-> works: the secret holds the same token and would stop working too.
+> **Authorized OAuth Apps** -> **GitHub CLI** -> **Revoke access**. This
+> signs out `gh` for the account on every machine, so run `gh auth login`
+> again. Revoke only after the new secret works; until then the secret
+> holds this same token, so revoking it would break the next prepare run.
 
 ### 2. Prepare and merge one bump
 
