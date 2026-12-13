@@ -41,7 +41,7 @@ jobs:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           if [ -z "$RELEASE_TOKEN" ]; then
-            echo "::error::Set RELEASE_TOKEN to a fine-grained PAT or GitHub App token with contents and pull-requests write. PRs opened with GITHUB_TOKEN do not start CMF automatically."
+            echo "::error::Set RELEASE_TOKEN to a token with contents and pull-requests write. See BRANCH_MIGRATION.md, section 1 (Set the RELEASE_TOKEN secret), for the current state and how to replace or revoke it. A PR opened with GITHUB_TOKEN does not start CMF automatically."
             exit 1
           fi
 
