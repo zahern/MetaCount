@@ -273,6 +273,14 @@ def _dependence_from_raw(copula: str, rho_u):
     raise ValueError(f"unknown copula {copula!r}")
 
 
+def _rectangle_mass(F1, F1m, F2, F2m, rho, cop_fn):
+    """Rectangle probability from four marginal CDF values."""
+    return (
+        jnp.exp(cop_fn(F1, F2, rho)) + jnp.exp(cop_fn(F1m, F2m, rho))
+        - jnp.exp(cop_fn(F1m, F2, rho)) - jnp.exp(cop_fn(F1, F2m, rho))
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2.  Marginal NB log-PMF (eq 3 of the paper)
 # ---------------------------------------------------------------------------
@@ -376,21 +384,14 @@ def bivariate_copula_loglik(
     F2   = jnp.clip(jnp.exp(nb_log_cdf(y2,   mu2, alpha_2)), eps, 1.0 - eps)
     F2m  = jnp.clip(jnp.exp(nb_log_cdf(y2-1, mu2, alpha_2)), eps, 1.0 - eps)
 
-    C_mm = cop_fn(F1m, F2m, rho)
-    C_mp = cop_fn(F1m, F2,  rho)
-    C_pm = cop_fn(F1,  F2m, rho)
-    C_pp = cop_fn(F1,  F2,  rho)
-
     # Cell probability = C(F1,F2) - C(F1m,F2) - C(F1,F2m) + C(F1m,F2m).
     # This is a difference of *probabilities*, not of their logs -- summing
-    # the C_xx log-values directly (as a previous version did) computes
+    # the log-values directly (as a previous version did) computes
     # log(P_pp * P_mm / (P_mp * P_pm)) instead, which is a different (and
     # meaningless) quantity. We must exponentiate, difference, then re-log.
-    P_mm = jnp.exp(C_mm)
-    P_mp = jnp.exp(C_mp)
-    P_pm = jnp.exp(C_pm)
-    P_pp = jnp.exp(C_pp)
-    cell_mass = jnp.clip(P_pp + P_mm - P_mp - P_pm, eps, None)
+    cell_mass = jnp.clip(
+        _rectangle_mass(F1, F1m, F2, F2m, rho, cop_fn), eps, None
+    )
     log_copula_mass = jnp.log(cell_mass)
 
     logp1 = nb_log_pmf(y1, mu1, alpha_1)
@@ -413,10 +414,11 @@ def copula_cell_health(
 
     Keys: ``n_cells``, ``cdf_underflow_cells``, ``cdf_overflow_cells``,
     ``floored_cell_mass``, ``nonpositive_cell_mass``, ``min_cell_mass``,
-    ``independence_loglik``, ``loglik``, ``independence_gap`` and
-    ``independence_nested``. The last flag is True when the fitted
-    likelihood is not materially below the independence baseline on the
-    same margins.
+    ``valid``, ``independence_loglik``, ``loglik``, ``independence_gap``
+    and ``independence_nested``. ``valid`` is False when any cell mass is
+    floored or non-positive, or when an interior CDF underflowed.
+    ``independence_nested`` is True only for a valid fit whose likelihood
+    is not materially below the independence baseline.
     """
     if not jax_present:
         raise ImportError("JAX is required for copula_cell_health")
@@ -459,10 +461,7 @@ def copula_cell_health(
     F2 = jnp.clip(f2, eps, 1.0 - eps)
     F2m = jnp.clip(f2m, eps, 1.0 - eps)
 
-    cell_mass = (
-        jnp.exp(cop_fn(F1, F2, rho)) + jnp.exp(cop_fn(F1m, F2m, rho))
-        - jnp.exp(cop_fn(F1m, F2, rho)) - jnp.exp(cop_fn(F1, F2m, rho))
-    )
+    cell_mass = _rectangle_mass(F1, F1m, F2, F2m, rho, cop_fn)
     logp1 = nb_log_pmf(y1, mu1, alpha_1)
     logp2 = nb_log_pmf(y2, mu2, alpha_2)
     independence_loglik = float(jnp.sum(logp1 + logp2))
@@ -472,18 +471,24 @@ def copula_cell_health(
         - jnp.log(jnp.clip(F2 - F2m, eps, None))
     ))
     loglik = independence_loglik + copula_component
+    underflow = int(jnp.sum(interior))
+    floored = int(jnp.sum(cell_mass < eps))
+    nonpositive = int(jnp.sum(cell_mass <= 0.0))
+    valid = underflow == 0 and floored == 0 and nonpositive == 0
     return {
         "n_cells": int(y1.shape[0]),
-        "cdf_underflow_cells": int(jnp.sum(interior)),
+        "cdf_underflow_cells": underflow,
         "cdf_overflow_cells": int(jnp.sum(capped)),
-        "floored_cell_mass": int(jnp.sum(cell_mass < eps)),
-        "nonpositive_cell_mass": int(jnp.sum(cell_mass <= 0.0)),
+        "floored_cell_mass": floored,
+        "nonpositive_cell_mass": nonpositive,
         "min_cell_mass": float(jnp.min(cell_mass)),
+        "valid": valid,
         "independence_loglik": independence_loglik,
         "loglik": loglik,
         "independence_gap": loglik - independence_loglik,
         "independence_nested": bool(
-            loglik >= independence_loglik
+            valid
+            and loglik >= independence_loglik
             - 1e-8 * max(1.0, abs(independence_loglik))
         ),
     }
@@ -792,7 +797,7 @@ def fit_copula_bivariate_nb(
     method: str = "scipy-lbfgsb",
     n_iter: int = 500,
     n_starts: int = 1,
-    on_nonconvergence: str = "warn",
+    on_failure: str = "warn",
 ):
     """Bivariate NB with a Sklar-type copula, fit in two stages.
 
@@ -801,15 +806,16 @@ def fit_copula_bivariate_nb(
 
     ``n_starts`` > 1 adds deterministic multistart runs that vary the
     dependence parameter and keeps the best ``scipy-lbfgsb`` result.
-    ``on_nonconvergence`` is ``"warn"`` (default), ``"raise"`` or
-    ``"ignore"``.
+    ``on_failure`` is ``"warn"`` (default), ``"raise"`` or ``"ignore"``.
+    It applies when the optimizer does not converge or when the fitted
+    cell masses are numerically invalid.
     """
     if n_starts < 1:
         raise ValueError("n_starts must be at least 1")
-    if on_nonconvergence not in ("warn", "raise", "ignore"):
-        raise ValueError(
-            "on_nonconvergence must be 'warn', 'raise' or 'ignore'"
-        )
+    if method == "jax-bfgs" and n_starts > 1:
+        raise ValueError("n_starts > 1 requires method='scipy-lbfgsb'")
+    if on_failure not in ("warn", "raise", "ignore"):
+        raise ValueError("on_failure must be 'warn', 'raise' or 'ignore'")
     if not jax_present:
         raise ImportError("JAX is required for fit_copula_bivariate_nb")
 
@@ -930,6 +936,11 @@ def fit_copula_bivariate_nb(
             if trial_nll < best_nll:
                 best_nll = trial_nll
                 best_res = trial
+        if best_res is None:
+            raise RuntimeError(
+                f"Copula fit ({copula}) failed: every optimizer run "
+                "returned a non-finite objective"
+            )
         res = best_res
         params = jnp.asarray(res.x)
         converged = bool(res.success)
@@ -944,14 +955,7 @@ def fit_copula_bivariate_nb(
 
     pp = np.asarray(params)
     b1 = pp[:k1]; b2 = pp[k1: k1 + k2]; rho_u = float(pp[k1 + k2])
-    if copula == "frank":
-        rho = rho_u
-    elif copula == "normal":
-        rho = (np.exp(2.0 * rho_u) - 1.0) / (np.exp(2.0 * rho_u) + 1.0)
-    elif copula in ("joe", "gumbel"):
-        rho = float(1.0 + np.exp(rho_u))          # theta >= 1
-    else:  # kimeldorf
-        rho = float(np.exp(rho_u) - 1.0)
+    rho = float(_dependence_from_raw(copula, rho_u))
     ll_val = -float(neg_ll(jnp.asarray(pp)))
     kpar = len(pp)
 
@@ -979,20 +983,29 @@ def fit_copula_bivariate_nb(
         "optimizer_message": message,
         "optimizer_iterations": iterations,
         "n_starts": int(scipy_starts),
-        "start_logliks": list(scipy_start_logliks),
+        "start_logliks": list(scipy_start_logliks) or [ll_val],
         "rho_u_at_bound": at_bound,
         "rho_u_lower_bound": float(rho_lb),
         "rho_u_upper_bound": float(rho_ub),
     })
+    failure = None
     if not converged:
-        text = (
+        failure = (
             f"Copula fit ({copula}) did not converge: "
             f"{message or 'no message'}"
         )
-        if on_nonconvergence == "raise":
-            raise RuntimeError(text)
-        if on_nonconvergence == "warn":
-            warnings.warn(text, RuntimeWarning, stacklevel=2)
+    elif not health["valid"]:
+        failure = (
+            f"Copula fit ({copula}) is numerically invalid: "
+            f"{health['floored_cell_mass']} floored and "
+            f"{health['nonpositive_cell_mass']} non-positive cell masses, "
+            f"{health['cdf_underflow_cells']} CDF underflows"
+        )
+    if failure is not None:
+        if on_failure == "raise":
+            raise RuntimeError(failure)
+        if on_failure == "warn":
+            warnings.warn(failure, RuntimeWarning, stacklevel=2)
 
     return BivariateCopulaFit(
         copula=copula,

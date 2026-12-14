@@ -46,6 +46,7 @@ def test_health_report_and_independence_baseline(copula):
     assert health["independence_gap"] >= -1e-6 * max(
         1.0, abs(health["independence_loglik"])
     )
+    assert health["valid"] is True
     assert health["n_starts"] == 1
     assert health["optimizer"] == "scipy-lbfgsb"
 
@@ -72,7 +73,7 @@ def test_nonconvergence_can_raise():
     with pytest.raises(RuntimeError, match="did not converge"):
         bc.fit_copula_bivariate_nb(
             y1, y2, x, x, off, off, copula="frank", n_iter=1,
-            on_nonconvergence="raise",
+            on_failure="raise",
         )
 
 
@@ -80,7 +81,44 @@ def test_invalid_options_rejected():
     y1, y2, x, off = _synthetic(n=60)
     with pytest.raises(ValueError, match="n_starts"):
         bc.fit_copula_bivariate_nb(y1, y2, x, x, off, off, n_starts=0)
-    with pytest.raises(ValueError, match="on_nonconvergence"):
+    with pytest.raises(ValueError, match="on_failure"):
         bc.fit_copula_bivariate_nb(
-            y1, y2, x, x, off, off, on_nonconvergence="explode",
+            y1, y2, x, x, off, off, on_failure="explode",
         )
+
+
+def test_health_flags_capped_cells_as_invalid():
+    n = 10
+    y = np.full(n, 1000.0)
+    x = np.ones((n, 1))
+    off = np.zeros(n)
+    params = np.array([-10.0, -10.0, 0.5])
+    health = bc.copula_cell_health(
+        y, y, x, x, off, off, params,
+        copula="frank", alpha_1=1.0, alpha_2=1.0,
+    )
+    assert health["cdf_overflow_cells"] > 0
+    assert health["floored_cell_mass"] > 0
+    assert health["valid"] is False
+    assert health["independence_nested"] is False
+
+
+def test_nonconvergence_warns_by_default():
+    y1, y2, x, off = _synthetic(seed=3, n=120)
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        bc.fit_copula_bivariate_nb(
+            y1, y2, x, x, off, off, copula="frank", n_iter=1,
+        )
+
+
+@pytest.mark.parametrize("copula", bc.SUPPORTED_COPULAS)
+def test_health_is_finite_for_every_supported_family(copula):
+    y1, y2, x, off = _synthetic(n=40)
+    params = np.array([0.2, 0.0, 0.1, 0.0, 0.5])
+    health = bc.copula_cell_health(
+        y1, y2, x, x, off, off, params,
+        copula=copula, alpha_1=0.5, alpha_2=0.5,
+    )
+    assert health["n_cells"] == 40
+    assert np.isfinite(health["loglik"])
+    assert health["min_cell_mass"] >= 0.0
