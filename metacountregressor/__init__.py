@@ -244,6 +244,8 @@ __all__ = [
     "make_folds",
     # Nested selection, fit and predict
     "CountModelCandidate",
+    "FitConvergence",
+    "LikelihoodConstants",
     "NestedFoldFit",
     "NestedValidationResult",
     "nested_select_fit_predict",
@@ -337,6 +339,8 @@ _EXPORTS = {
     "make_folds": ("validation", "make_folds"),
     # Nested selection, fit and predict
     "CountModelCandidate": ("nested_validation", "CountModelCandidate"),
+    "FitConvergence": ("nested_validation", "FitConvergence"),
+    "LikelihoodConstants": ("nested_validation", "LikelihoodConstants"),
     "NestedFoldFit": ("nested_validation", "NestedFoldFit"),
     "NestedValidationResult": ("nested_validation", "NestedValidationResult"),
     "nested_select_fit_predict": ("nested_validation", "nested_select_fit_predict"),

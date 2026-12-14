@@ -10,13 +10,18 @@ never reads the held-out response while it selects or fits a model:
 4. Fit the best candidate on all outer training rows.
 5. Predict the outer test rows from a table without the response column.
 
-Only Poisson and NB2 count families are supported here.  Zero-inflated and
-hurdle families need a capability audit before they join this workflow (issue
-#28).
+Only Poisson and NB2 count families are supported here; zero-inflated and
+hurdle families are not part of this workflow (issue #28 capability audit).
 
 Transforms follow the scikit-learn protocol: ``fit(frame)`` and
 ``transform(frame)``.  A generated feature follows ``fit(frame, y)`` and
 ``transform(frame)``.  A generator sees outcomes of training rows only.
+
+Each fitted fold records the full fit metadata set (family, dispersion
+parameterisation, offset, likelihood constants, convergence, model mask,
+seed and package version).  The result exposes per-observation PMF
+diagnostics for the held-out rows, and each fold keeps the per-observation
+inner-test log PMF of every candidate.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.special import gammaln
 from scipy.stats import nbinom, poisson
 
 try:
@@ -42,6 +48,8 @@ except ImportError:  # pragma: no cover - flat module imports
 
 __all__ = [
     "CountModelCandidate",
+    "FitConvergence",
+    "LikelihoodConstants",
     "NestedFoldFit",
     "NestedValidationResult",
     "nested_select_fit_predict",
@@ -89,20 +97,69 @@ class CountModelCandidate:
 
 
 @dataclass(frozen=True)
+class LikelihoodConstants:
+    """Data-only constants in the fitted log likelihood.
+
+    ``included`` records that ``loglik`` and ``llf`` use the exact log PMF
+    and keep every constant.  ``log_factorial_sum`` is
+    ``sum(gammaln(y + 1))`` over the training rows.  Both the Poisson and
+    NB2 log PMFs subtract this data-only term.  For NB2, the gamma terms
+    that depend on ``alpha`` are part of the model likelihood, not
+    constants.
+    """
+
+    included: bool
+    log_factorial_sum: float
+
+    def without_constants(self, loglik: float) -> float:
+        """Return ``loglik`` with the data-only constant removed."""
+        value = float(loglik)
+        if not self.included:
+            return value
+        return value + self.log_factorial_sum
+
+
+@dataclass(frozen=True)
+class FitConvergence:
+    """Optimizer convergence metadata for one fitted candidate."""
+
+    converged: bool
+    iterations: int | None = None
+    function_evaluations: int | None = None
+    warnflag: int | None = None
+
+
+@dataclass(frozen=True)
 class NestedFoldFit:
-    """The fitted model and audit trail for one outer fold."""
+    """The fitted model and audit trail for one outer fold.
+
+    Fit metadata is available as attributes and in :attr:`metadata`: family,
+    dispersion parameterisation, offset, likelihood constants, convergence,
+    model mask, seed and package version.
+
+    ``model_mask`` is a boolean Series over ``"const"`` and every feature
+    named by any supplied candidate, in first-seen order.  ``True`` marks a
+    term in the fitted model.
+
+    ``inner_logpmf`` has one row per outer-train row and one column per
+    candidate.  Each value is the inner-test log PMF for the candidate fit
+    that held that row out; failed candidate fits leave NaN.
+    """
 
     fold_id: Hashable
     candidate: CountModelCandidate
     coefficients: pd.Series
     alpha: float | None
-    converged: bool
+    convergence: FitConvergence
     loglik: float
     llf: float
     nobs: int
     offset_column: str | None
+    likelihood_constants: LikelihoodConstants
+    model_mask: pd.Series
     train_index: pd.Index
     inner_folds: tuple[Fold, ...]
+    inner_logpmf: pd.DataFrame
     cross_fitted_features: pd.DataFrame
     transforms: Mapping[str, Any] = field(repr=False)
     generated: Mapping[str, Any] = field(repr=False)
@@ -112,6 +169,10 @@ class NestedFoldFit:
     @property
     def family(self) -> str:
         return self.candidate.family
+
+    @property
+    def converged(self) -> bool:
+        return self.convergence.converged
 
     @property
     def dispersion(self) -> float | None:
@@ -124,18 +185,35 @@ class NestedFoldFit:
         return "NB2: Var = mu + alpha * mu**2"
 
     @property
-    def likelihood_constants(self) -> str:
-        return "Exact log PMF constants included (gamma terms, no drop)."
+    def metadata(self) -> dict[str, Any]:
+        """The full fit metadata set for this fold."""
+        return {
+            "family": self.family,
+            "dispersion_parameterisation": self.dispersion_parameterisation,
+            "offset": self.offset_column,
+            "likelihood_constants": self.likelihood_constants,
+            "convergence": self.convergence,
+            "model_mask": self.model_mask,
+            "seed": self.seed,
+            "package_version": self.package_version,
+        }
 
 
 @dataclass(frozen=True)
 class NestedValidationResult:
-    """Predictions and diagnostics from one nested validation run."""
+    """Predictions and diagnostics from one nested validation run.
+
+    ``diagnostics`` is indexed like ``predictions``.  Its columns are
+    ``fold_id``, ``candidate``, ``family``, ``observed``,
+    ``predicted_mean``, ``predicted_variance``, ``log_pmf``,
+    ``zero_probability``, ``deviance_residual`` and ``pearson_residual``.
+    """
 
     folds: ValidationFolds
     fits: tuple[NestedFoldFit, ...]
     predictions: pd.Series
     logpmf: pd.Series
+    diagnostics: pd.DataFrame
     selection_scores: pd.DataFrame
     seed: int | None = None
 
@@ -190,6 +268,12 @@ def nested_select_fit_predict(
 
     The test response is read only after the test predictions are made, to
     score the held-out log PMF.
+
+    Each fit records the full fit metadata set, including the likelihood
+    constants, convergence details and a model mask over the supplied
+    candidate features.  ``result.diagnostics`` gives per-observation
+    held-out PMF diagnostics, and ``fit.inner_logpmf`` gives per-observation
+    inner-test log PMFs for every candidate.
     """
     _check_inputs(data, response, offset, candidates)
     group_values = _aligned_values(groups, data.index, "groups")
@@ -226,10 +310,16 @@ def nested_select_fit_predict(
         if offset is None
         else data[offset].to_numpy(dtype=float)
     )
+    feature_pool: list[str] = []
+    for candidate in candidates:
+        for feature in candidate.features:
+            if feature not in feature_pool:
+                feature_pool.append(feature)
 
     fits: list[NestedFoldFit] = []
     prediction_parts: list[pd.Series] = []
     logpmf_parts: list[pd.Series] = []
+    diagnostic_parts: list[pd.DataFrame] = []
     score_rows: dict[Hashable, dict[str, float]] = {}
 
     for fold in folds:
@@ -273,7 +363,7 @@ def nested_select_fit_predict(
         _reject_reserved_columns(train_frame, response, phase="generated")
         _reject_reserved_columns(test_frame, response, phase="generated")
 
-        scores, failures = _score_candidates(
+        scores, failures, inner_logpmf = _score_candidates(
             candidates,
             train_frame,
             y_train,
@@ -302,11 +392,25 @@ def nested_select_fit_predict(
 
         # Only now, after the predictions, read the held-out response.
         y_test = response_values[test_positions]
+        log_values = _logpmf(
+            selected.family, y_test, mu_test, final_fit.alpha
+        )
         logpmf_parts.append(
             pd.Series(
-                _logpmf(selected.family, y_test, mu_test, final_fit.alpha),
+                log_values,
                 index=test_features.index,
                 name="log_pmf",
+            )
+        )
+        diagnostic_parts.append(
+            _diagnostics_frame(
+                fold.fold_id,
+                selected,
+                y_test,
+                mu_test,
+                final_fit.alpha,
+                log_values,
+                test_features.index,
             )
         )
 
@@ -321,13 +425,16 @@ def nested_select_fit_predict(
                 candidate=selected,
                 coefficients=final_fit.coefficients,
                 alpha=final_fit.alpha,
-                converged=final_fit.converged,
+                convergence=final_fit.convergence,
                 loglik=final_fit.loglik,
                 llf=final_fit.llf,
                 nobs=final_fit.nobs,
                 offset_column=offset,
+                likelihood_constants=final_fit.likelihood_constants,
+                model_mask=_model_mask(selected, feature_pool),
                 train_index=train_features.index,
                 inner_folds=inner_folds,
+                inner_logpmf=inner_logpmf,
                 cross_fitted_features=train_frame.loc[
                     :, generated_column_names
                 ],
@@ -339,15 +446,18 @@ def nested_select_fit_predict(
 
     predictions = pd.concat(prediction_parts)
     logpmf = pd.concat(logpmf_parts)
+    diagnostics = pd.concat(diagnostic_parts)
     if len(folds) > 1:
         predictions = predictions.reindex(folds.index)
         logpmf = logpmf.reindex(folds.index)
+        diagnostics = diagnostics.reindex(folds.index)
 
     return NestedValidationResult(
         folds=folds,
         fits=tuple(fits),
         predictions=predictions.astype(float),
         logpmf=logpmf.astype(float),
+        diagnostics=diagnostics,
         selection_scores=pd.DataFrame(score_rows).T,
         seed=random_state,
     )
@@ -480,8 +590,12 @@ def _make_inner_folds(
     return inner.folds
 
 
-def _check_transformer(name: str, transformer: Any, kind: str) -> None:
-    if not hasattr(transformer, "fit") or not hasattr(transformer, "transform"):
+def _check_transformer(
+    name: str, transformer: Any, kind: str
+) -> None:
+    if not hasattr(transformer, "fit") or not hasattr(
+        transformer, "transform"
+    ):
         raise TypeError(
             f"{kind} {name!r} must have fit() and transform() methods."
         )
@@ -652,7 +766,9 @@ def _reject_reserved_columns(
         )
 
 
-def _feature_matrix(frame: pd.DataFrame, features: Sequence[str]) -> np.ndarray:
+def _feature_matrix(
+    frame: pd.DataFrame, features: Sequence[str]
+) -> np.ndarray:
     missing = [feature for feature in features if feature not in frame.columns]
     if missing:
         raise ValueError(
@@ -668,6 +784,25 @@ def _feature_matrix(frame: pd.DataFrame, features: Sequence[str]) -> np.ndarray:
             "transforms and generated features."
         )
     return values
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    return int(value)
+
+
+def _model_mask(
+    candidate: CountModelCandidate, feature_pool: Sequence[str]
+) -> pd.Series:
+    selected = set(candidate.features)
+    values = [True] + [feature in selected for feature in feature_pool]
+    return pd.Series(
+        values,
+        index=pd.Index(["const", *feature_pool]),
+        name="in_model",
+        dtype=bool,
+    )
 
 
 def _fit_candidate(
@@ -714,17 +849,28 @@ def _fit_candidate(
             f"Candidate {candidate.name!r} returned a non-finite "
             "log-likelihood."
         )
-    converged = bool(
-        getattr(result, "mle_retvals", {}).get("converged", True)
+    retvals = getattr(result, "mle_retvals", {}) or {}
+    convergence = FitConvergence(
+        converged=bool(retvals.get("converged", True)),
+        iterations=_optional_int(retvals.get("iterations")),
+        function_evaluations=_optional_int(retvals.get("fcalls")),
+        warnflag=_optional_int(retvals.get("warnflag")),
+    )
+    log_factorial_sum = float(
+        np.sum(gammaln(np.asarray(y, dtype=float) + 1.0))
     )
     names = ["const", *candidate.features]
     return _ModelFit(
         coefficients=pd.Series(beta, index=names, name="coefficient"),
         alpha=alpha,
-        converged=converged,
+        convergence=convergence,
         llf=float(result.llf),
         loglik=loglik,
         nobs=len(y),
+        likelihood_constants=LikelihoodConstants(
+            included=True,
+            log_factorial_sum=log_factorial_sum,
+        ),
     )
 
 
@@ -758,21 +904,104 @@ def _logpmf(
     )
 
 
+def _predicted_variance(
+    family: str, mu: np.ndarray, alpha: float | None
+) -> np.ndarray:
+    means = np.clip(np.asarray(mu, dtype=float), 1e-12, 1e100)
+    if family == "poisson":
+        return means
+    dispersion = max(float(alpha), 1e-12)
+    return means + dispersion * means**2
+
+
+def _deviance_residual(
+    family: str, y: np.ndarray, mu: np.ndarray, alpha: float | None
+) -> np.ndarray:
+    y_values = np.asarray(y, dtype=float)
+    means = np.clip(np.asarray(mu, dtype=float), 1e-12, 1e100)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_ratio = np.where(y_values > 0, np.log(y_values / means), 0.0)
+    if family == "poisson":
+        deviance = 2.0 * (y_values * log_ratio - (y_values - means))
+    else:
+        dispersion = max(float(alpha), 1e-12)
+        deviance = 2.0 * (
+            y_values * log_ratio
+            - (y_values + 1.0 / dispersion)
+            * (
+                np.log1p(dispersion * y_values)
+                - np.log1p(dispersion * means)
+            )
+        )
+    deviance = np.maximum(deviance, 0.0)
+    return np.sign(y_values - means) * np.sqrt(deviance)
+
+
+def _pearson_residual(
+    family: str, y: np.ndarray, mu: np.ndarray, alpha: float | None
+) -> np.ndarray:
+    y_values = np.asarray(y, dtype=float)
+    means = np.clip(np.asarray(mu, dtype=float), 1e-12, 1e100)
+    variance = _predicted_variance(family, means, alpha)
+    return (y_values - means) / np.sqrt(variance)
+
+
+def _diagnostics_frame(
+    fold_id: Hashable,
+    candidate: CountModelCandidate,
+    y: np.ndarray,
+    mu: np.ndarray,
+    alpha: float | None,
+    logpmf: np.ndarray,
+    index: pd.Index,
+) -> pd.DataFrame:
+    zero_logpmf = _logpmf(
+        candidate.family, np.zeros(len(index), dtype=float), mu, alpha
+    )
+    return pd.DataFrame(
+        {
+            "fold_id": [fold_id] * len(index),
+            "candidate": [candidate.name] * len(index),
+            "family": [candidate.family] * len(index),
+            "observed": np.asarray(y, dtype=float),
+            "predicted_mean": np.asarray(mu, dtype=float),
+            "predicted_variance": _predicted_variance(
+                candidate.family, mu, alpha
+            ),
+            "log_pmf": np.asarray(logpmf, dtype=float),
+            "zero_probability": np.exp(zero_logpmf),
+            "deviance_residual": _deviance_residual(
+                candidate.family, y, mu, alpha
+            ),
+            "pearson_residual": _pearson_residual(
+                candidate.family, y, mu, alpha
+            ),
+        },
+        index=index,
+    )
+
+
 def _score_candidates(
     candidates: Sequence[CountModelCandidate],
     frame: pd.DataFrame,
     y: np.ndarray,
     offset: np.ndarray,
     inner_folds: tuple[Fold, ...],
-) -> tuple[dict[str, float], dict[str, str]]:
+) -> tuple[dict[str, float], dict[str, str], pd.DataFrame]:
     scores: dict[str, list[float]] = {
         candidate.name: [] for candidate in candidates
     }
     causes: dict[str, str] = {}
+    inner_logpmf = pd.DataFrame(
+        np.nan,
+        index=frame.index,
+        columns=[candidate.name for candidate in candidates],
+        dtype=float,
+    )
     for inner_fold in inner_folds:
         train = np.asarray(inner_fold.train_positions, dtype=int)
         test = np.asarray(inner_fold.test_positions, dtype=int)
-        for candidate in candidates:
+        for position, candidate in enumerate(candidates):
             try:
                 fit = _fit_candidate(
                     candidate,
@@ -787,19 +1016,16 @@ def _score_candidates(
             mu = _predict_mean(
                 fit, candidate, frame.iloc[test], offset[test]
             )
-            scores[candidate.name].append(
-                float(
-                    np.mean(
-                        _logpmf(candidate.family, y[test], mu, fit.alpha)
-                    )
-                )
-            )
+            values = _logpmf(candidate.family, y[test], mu, fit.alpha)
+            scores[candidate.name].append(float(np.mean(values)))
+            inner_logpmf.iloc[test, position] = values
     return (
         {
             name: float(np.mean(values))
             for name, values in scores.items()
         },
         causes,
+        inner_logpmf,
     )
 
 
@@ -837,7 +1063,8 @@ def _select_candidate(
 class _ModelFit:
     coefficients: pd.Series
     alpha: float | None
-    converged: bool
+    convergence: FitConvergence
     llf: float
     loglik: float
     nobs: int
+    likelihood_constants: LikelihoodConstants
