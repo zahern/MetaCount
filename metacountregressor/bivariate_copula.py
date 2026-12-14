@@ -34,12 +34,15 @@ Three estimators are exposed:
 
 * :func:`fit_copula_bivariate_nb` - bivariate NB whose two marginals are
                                     combined through a copula C(u, v; rho).
-                                    Supports the three families used in
-                                    Ahmad et al. (2023):
+                                    Supports five families through
+                                    ``COPULA_LOGS``; ``SUPPORTED_COPULAS``
+                                    lists the tested names:
 
                                         - Frank
                                         - Normal (Gaussian)
                                         - Kimeldorf-Sampson
+                                        - Joe
+                                        - Gumbel
 
 Estimation strategy
 -------------------
@@ -61,6 +64,7 @@ their Stata implementation).  Combining with a single shared
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -250,6 +254,24 @@ COPULA_LOGS = {
     "gumbel": gumbel_logcdf,
 }
 
+#: Copula families covered by the numerical stress tests.
+SUPPORTED_COPULAS = ("frank", "normal", "kimeldorf", "joe", "gumbel")
+
+
+def _dependence_from_raw(copula: str, rho_u):
+    """Map the unconstrained dependence parameter to the model scale."""
+    copula = copula.lower()
+    if copula == "frank":
+        return rho_u
+    if copula == "normal":
+        return (jnp.exp(2.0 * rho_u) - 1.0) / (jnp.exp(2.0 * rho_u) + 1.0)
+    if copula in ("kimeldorf", "kimeldorf_sampson"):
+        return jnp.maximum(jnp.exp(rho_u) - 1.0, -0.999)
+    if copula in ("joe", "gumbel"):
+        # theta = 1 + exp(rho_u), so theta >= 1 (theta = 1 is independence).
+        return 1.0 + jnp.exp(rho_u)
+    raise ValueError(f"unknown copula {copula!r}")
+
 
 # ---------------------------------------------------------------------------
 # 2.  Marginal NB log-PMF (eq 3 of the paper)
@@ -342,19 +364,7 @@ def bivariate_copula_loglik(
     b2 = params[k1: k1 + k2]
     rho_u = params[k1 + k2]
 
-    if copula == "frank":
-        rho = rho_u
-    elif copula == "normal":
-        rho = (jnp.exp(2.0 * rho_u) - 1.0) / (jnp.exp(2.0 * rho_u) + 1.0)
-    elif copula in ("kimeldorf", "kimeldorf_sampson"):
-        rho = jnp.exp(rho_u) - 1.0
-        rho = jnp.maximum(rho, -0.999)
-    elif copula in ("joe", "gumbel"):
-        # Archimedean dependence parameter theta >= 1 (theta = 1 == independence).
-        # theta = 1 + exp(rho_u) keeps rho_u unconstrained on the real line.
-        rho = 1.0 + jnp.exp(rho_u)
-    else:
-        raise ValueError(f"unknown copula {copula!r}")
+    rho = _dependence_from_raw(copula, rho_u)
 
     mu1 = jnp.exp(x1 @ b1 + off1)
     mu2 = jnp.exp(x2 @ b2 + off2)
@@ -389,6 +399,94 @@ def bivariate_copula_loglik(
                  - jnp.log(jnp.clip(F1 - F1m, eps, None))
                  - jnp.log(jnp.clip(F2 - F2m, eps, None)))
     return jnp.sum(logp_cell)
+
+
+def copula_cell_health(
+    y1, y2, x1, x2, off1, off2,
+    params, copula="frank", alpha_1=None, alpha_2=None,
+):
+    """Audit the rectangle probabilities used by the copula likelihood.
+
+    The values are recomputed at ``params`` and returned as a plain
+    ``dict`` so callers can gate publication-quality output on the
+    numerical health of a fit. All counts cover the ``n`` observations.
+
+    Keys: ``n_cells``, ``cdf_underflow_cells``, ``cdf_overflow_cells``,
+    ``floored_cell_mass``, ``nonpositive_cell_mass``, ``min_cell_mass``,
+    ``independence_loglik``, ``loglik``, ``independence_gap`` and
+    ``independence_nested``. The last flag is True when the fitted
+    likelihood is not materially below the independence baseline on the
+    same margins.
+    """
+    if not jax_present:
+        raise ImportError("JAX is required for copula_cell_health")
+    y1 = jnp.asarray(y1, dtype=jnp.float64)
+    y2 = jnp.asarray(y2, dtype=jnp.float64)
+    x1 = jnp.asarray(x1, dtype=jnp.float64)
+    x2 = jnp.asarray(x2, dtype=jnp.float64)
+    off1 = jnp.asarray(off1, dtype=jnp.float64)
+    off2 = jnp.asarray(off2, dtype=jnp.float64)
+    params = jnp.asarray(params, dtype=jnp.float64)
+    k1 = x1.shape[1]
+    k2 = x2.shape[1]
+    rho = _dependence_from_raw(copula, params[k1 + k2])
+    cop_fn = COPULA_LOGS[copula.lower()]
+
+    mu1 = jnp.exp(x1 @ params[:k1] + off1)
+    mu2 = jnp.exp(x2 @ params[k1:k1 + k2] + off2)
+    eps = 1e-12
+    f1 = jnp.exp(nb_log_cdf(y1, mu1, alpha_1))
+    f1m = jnp.exp(nb_log_cdf(y1 - 1.0, mu1, alpha_1))
+    f2 = jnp.exp(nb_log_cdf(y2, mu2, alpha_2))
+    f2m = jnp.exp(nb_log_cdf(y2 - 1.0, mu2, alpha_2))
+
+    # P(Y <= -1) is exactly 0, so clipping that boundary is expected.
+    # Count only interior CDFs that the epsilon floor moved.
+    interior = (
+        (f1 < eps)
+        | ((y1 >= 1) & (f1m < eps))
+        | (f2 < eps)
+        | ((y2 >= 1) & (f2m < eps))
+    )
+    capped = (
+        (f1 > 1.0 - eps)
+        | (f1m > 1.0 - eps)
+        | (f2 > 1.0 - eps)
+        | (f2m > 1.0 - eps)
+    )
+    F1 = jnp.clip(f1, eps, 1.0 - eps)
+    F1m = jnp.clip(f1m, eps, 1.0 - eps)
+    F2 = jnp.clip(f2, eps, 1.0 - eps)
+    F2m = jnp.clip(f2m, eps, 1.0 - eps)
+
+    cell_mass = (
+        jnp.exp(cop_fn(F1, F2, rho)) + jnp.exp(cop_fn(F1m, F2m, rho))
+        - jnp.exp(cop_fn(F1m, F2, rho)) - jnp.exp(cop_fn(F1, F2m, rho))
+    )
+    logp1 = nb_log_pmf(y1, mu1, alpha_1)
+    logp2 = nb_log_pmf(y2, mu2, alpha_2)
+    independence_loglik = float(jnp.sum(logp1 + logp2))
+    copula_component = float(jnp.sum(
+        jnp.log(jnp.clip(cell_mass, eps, None))
+        - jnp.log(jnp.clip(F1 - F1m, eps, None))
+        - jnp.log(jnp.clip(F2 - F2m, eps, None))
+    ))
+    loglik = independence_loglik + copula_component
+    return {
+        "n_cells": int(y1.shape[0]),
+        "cdf_underflow_cells": int(jnp.sum(interior)),
+        "cdf_overflow_cells": int(jnp.sum(capped)),
+        "floored_cell_mass": int(jnp.sum(cell_mass < eps)),
+        "nonpositive_cell_mass": int(jnp.sum(cell_mass <= 0.0)),
+        "min_cell_mass": float(jnp.min(cell_mass)),
+        "independence_loglik": independence_loglik,
+        "loglik": loglik,
+        "independence_gap": loglik - independence_loglik,
+        "independence_nested": bool(
+            loglik >= independence_loglik
+            - 1e-8 * max(1.0, abs(independence_loglik))
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +708,7 @@ class BivariateCopulaFit:
     se_1: np.ndarray = field(default_factory=lambda: np.array([]))
     se_2: np.ndarray = field(default_factory=lambda: np.array([]))
     se_rho: float = float("nan")
+    numerical_health: dict = field(default_factory=dict)
 
     @property
     def z_1(self):
@@ -692,12 +791,25 @@ def fit_copula_bivariate_nb(
     alpha_2: Optional[float] = None,
     method: str = "scipy-lbfgsb",
     n_iter: int = 500,
+    n_starts: int = 1,
+    on_nonconvergence: str = "warn",
 ):
     """Bivariate NB with a Sklar-type copula, fit in two stages.
 
     If ``alpha_1`` / ``alpha_2`` are not supplied, they are obtained
     by fitting two independent univariate NB regressions.
+
+    ``n_starts`` > 1 adds deterministic multistart runs that vary the
+    dependence parameter and keeps the best ``scipy-lbfgsb`` result.
+    ``on_nonconvergence`` is ``"warn"`` (default), ``"raise"`` or
+    ``"ignore"``.
     """
+    if n_starts < 1:
+        raise ValueError("n_starts must be at least 1")
+    if on_nonconvergence not in ("warn", "raise", "ignore"):
+        raise ValueError(
+            "on_nonconvergence must be 'warn', 'raise' or 'ignore'"
+        )
     if not jax_present:
         raise ImportError("JAX is required for fit_copula_bivariate_nb")
 
@@ -762,6 +874,9 @@ def fit_copula_bivariate_nb(
     init = init.at[k1 + k2].set(rho_u0)
 
     used_method = method
+    scipy_starts = 1
+    scipy_start_logliks: list = []
+    rho_lb = rho_ub = float("nan")
     if method == "jax-bfgs":
         try:
             from jaxopt import BFGS
@@ -769,6 +884,9 @@ def fit_copula_bivariate_nb(
             res = solver.run(init)
             params = res.params
             converged = bool(res.state.error < 1e-5)
+            message = ""
+            iterations = int(getattr(res.state, "iter_num", -1))
+            at_bound = False
         except Exception:
             used_method = "scipy-lbfgsb"
 
@@ -788,11 +906,41 @@ def fit_copula_bivariate_nb(
         bounds = [(None, None)] * (k1 + k2) + [(rho_lb, rho_ub)]
         def obj(p):
             return float(neg_ll(jnp.asarray(p))), np.asarray(g(jnp.asarray(p)))
-        res = _scipy_minimize(obj, np.asarray(init), jac=True,
-                              method="L-BFGS-B", bounds=bounds,
-                              options={"maxiter": n_iter, "ftol": 1e-7})
+
+        # Deterministic multistart: the warm start plus starts that vary
+        # only the dependence parameter. Bad starts cannot lower the
+        # result because the best run wins.
+        starts = [np.asarray(init, dtype=float)]
+        rng = np.random.default_rng(0)
+        for _ in range(n_starts - 1):
+            start = np.asarray(init, dtype=float).copy()
+            start[k1 + k2] = rng.uniform(rho_lb, rho_ub)
+            starts.append(start)
+
+        best_res = None
+        best_nll = np.inf
+        start_logliks = []
+        for start in starts:
+            trial = _scipy_minimize(
+                obj, start, jac=True, method="L-BFGS-B", bounds=bounds,
+                options={"maxiter": n_iter, "ftol": 1e-7},
+            )
+            trial_nll = float(trial.fun)
+            start_logliks.append(-trial_nll)
+            if trial_nll < best_nll:
+                best_nll = trial_nll
+                best_res = trial
+        res = best_res
         params = jnp.asarray(res.x)
         converged = bool(res.success)
+        message = str(getattr(res, "message", ""))
+        iterations = int(getattr(res, "nit", -1))
+        rho_u_fit = float(res.x[k1 + k2])
+        at_bound = bool(
+            abs(rho_u_fit - rho_lb) < 1e-3 or abs(rho_u_fit - rho_ub) < 1e-3
+        )
+        scipy_starts = len(starts)
+        scipy_start_logliks = start_logliks
 
     pp = np.asarray(params)
     b1 = pp[:k1]; b2 = pp[k1: k1 + k2]; rho_u = float(pp[k1 + k2])
@@ -821,6 +969,31 @@ def fit_copula_bivariate_nb(
     else:  # kimeldorf
         se_rho = se_rho_u * (rho + 1.0)
 
+    health = copula_cell_health(
+        y1, y2, x1, x2, offset1, offset2,
+        pp, copula=copula, alpha_1=float(alpha_1), alpha_2=float(alpha_2),
+    )
+    health.update({
+        "optimizer": str(used_method),
+        "optimizer_success": bool(converged),
+        "optimizer_message": message,
+        "optimizer_iterations": iterations,
+        "n_starts": int(scipy_starts),
+        "start_logliks": list(scipy_start_logliks),
+        "rho_u_at_bound": at_bound,
+        "rho_u_lower_bound": float(rho_lb),
+        "rho_u_upper_bound": float(rho_ub),
+    })
+    if not converged:
+        text = (
+            f"Copula fit ({copula}) did not converge: "
+            f"{message or 'no message'}"
+        )
+        if on_nonconvergence == "raise":
+            raise RuntimeError(text)
+        if on_nonconvergence == "warn":
+            warnings.warn(text, RuntimeWarning, stacklevel=2)
+
     return BivariateCopulaFit(
         copula=copula,
         coef_1=b1, alpha_1=float(alpha_1),
@@ -833,6 +1006,7 @@ def fit_copula_bivariate_nb(
         feature_names_1=list(feature_names_1 or [f"x1_{i}" for i in range(k1)]),
         feature_names_2=list(feature_names_2 or [f"x2_{i}" for i in range(k2)]),
         se_1=se_1, se_2=se_2, se_rho=float(se_rho),
+        numerical_health=health,
     )
 
 
@@ -1127,6 +1301,8 @@ __all__ = [
     "joe_logcdf",
     "gumbel_logcdf",
     "COPULA_LOGS",
+    "SUPPORTED_COPULAS",
+    "copula_cell_health",
     "nb_log_pmf",
     "univariate_nb_loglik",
     "bivariate_copula_loglik",
