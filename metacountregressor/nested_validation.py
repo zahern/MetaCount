@@ -100,23 +100,18 @@ class CountModelCandidate:
 class LikelihoodConstants:
     """Data-only constants in the fitted log likelihood.
 
-    ``included`` records that ``loglik`` and ``llf`` use the exact log PMF
-    and keep every constant.  ``log_factorial_sum`` is
-    ``sum(gammaln(y + 1))`` over the training rows.  Both the Poisson and
-    NB2 log PMFs subtract this data-only term.  For NB2, the gamma terms
-    that depend on ``alpha`` are part of the model likelihood, not
-    constants.
+    ``loglik`` and ``llf`` use the exact log PMF and keep every constant.
+    ``log_factorial_sum`` is ``sum(gammaln(y + 1))`` over the training
+    rows.  Both the Poisson and NB2 log PMFs subtract this data-only term.
+    For NB2, the gamma terms that depend on ``alpha`` are part of the model
+    likelihood, not constants.
     """
 
-    included: bool
     log_factorial_sum: float
 
     def without_constants(self, loglik: float) -> float:
         """Return ``loglik`` with the data-only constant removed."""
-        value = float(loglik)
-        if not self.included:
-            return value
-        return value + self.log_factorial_sum
+        return float(loglik) + self.log_factorial_sum
 
 
 @dataclass(frozen=True)
@@ -868,7 +863,6 @@ def _fit_candidate(
         loglik=loglik,
         nobs=len(y),
         likelihood_constants=LikelihoodConstants(
-            included=True,
             log_factorial_sum=log_factorial_sum,
         ),
     )
@@ -938,11 +932,10 @@ def _deviance_residual(
 
 
 def _pearson_residual(
-    family: str, y: np.ndarray, mu: np.ndarray, alpha: float | None
+    y: np.ndarray, mu: np.ndarray, variance: np.ndarray
 ) -> np.ndarray:
     y_values = np.asarray(y, dtype=float)
-    means = np.clip(np.asarray(mu, dtype=float), 1e-12, 1e100)
-    variance = _predicted_variance(family, means, alpha)
+    means = np.asarray(mu, dtype=float)
     return (y_values - means) / np.sqrt(variance)
 
 
@@ -958,24 +951,22 @@ def _diagnostics_frame(
     zero_logpmf = _logpmf(
         candidate.family, np.zeros(len(index), dtype=float), mu, alpha
     )
+    means = np.clip(np.asarray(mu, dtype=float), 1e-12, 1e100)
+    variance = _predicted_variance(candidate.family, means, alpha)
     return pd.DataFrame(
         {
             "fold_id": [fold_id] * len(index),
             "candidate": [candidate.name] * len(index),
             "family": [candidate.family] * len(index),
             "observed": np.asarray(y, dtype=float),
-            "predicted_mean": np.asarray(mu, dtype=float),
-            "predicted_variance": _predicted_variance(
-                candidate.family, mu, alpha
-            ),
+            "predicted_mean": means,
+            "predicted_variance": variance,
             "log_pmf": np.asarray(logpmf, dtype=float),
             "zero_probability": np.exp(zero_logpmf),
             "deviance_residual": _deviance_residual(
-                candidate.family, y, mu, alpha
+                candidate.family, y, means, alpha
             ),
-            "pearson_residual": _pearson_residual(
-                candidate.family, y, mu, alpha
-            ),
+            "pearson_residual": _pearson_residual(y, means, variance),
         },
         index=index,
     )

@@ -483,6 +483,10 @@ Poisson and NB2 here. `result.diagnostics` holds per-observation held-out
 parameterisation, offset, likelihood constants, convergence, model mask,
 seed and package version. `fit.inner_logpmf` has one row per outer-train
 row and one column per candidate.
+`fit.likelihood_constants.without_constants(loglik)` removes the
+data-only log-factorial constant. `fit.model_mask` covers `const` plus
+the candidate feature pool in first-seen order. On a single-fold run,
+`result.diagnostics` covers only the held-out test rows.
 
 The grouped-fold example runs a full search with no test outcome access:
 [grouped_fold_model_search.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/grouped_fold_model_search.py).
