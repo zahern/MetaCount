@@ -87,6 +87,62 @@ def test_grouped_folds_keep_groups_whole_and_reproducible():
     assert sorted(held_out) == sorted(set(groups))
 
 
+def test_external_fold_ids_must_not_split_groups():
+    groups = ["A", "A", "B", "B", "C", "C", "D", "D"]
+
+    with pytest.raises(ValueError, match="cross folds"):
+        make_folds(
+            INDEX,
+            fold_ids=[0, 1, 0, 1, 0, 1, 0, 1],
+            groups=groups,
+        )
+
+    folds = make_folds(
+        INDEX,
+        fold_ids=[0, 0, 1, 1, 0, 0, 1, 1],
+        groups=groups,
+    )
+    assert len(folds) == 2
+
+
+def test_external_holdout_must_not_split_groups():
+    groups = ["A", "A", "B", "B", "C", "C", "D", "D"]
+
+    with pytest.raises(ValueError, match="cross folds"):
+        make_folds(INDEX, test_ids=[101], groups=groups)
+
+    folds = make_folds(INDEX, test_ids=[101, 7], groups=groups)
+    assert folds[0].test_index.tolist() == [101, 7]
+
+
+def test_pandas_series_fold_ids_must_be_aligned_by_index():
+    values = [0, 0, 1, 1, 0, 0, 1, 1]
+    misaligned = pd.Series(
+        values, index=INDEX.take([2, 0, 1, 3, 4, 5, 6, 7])
+    )
+
+    with pytest.raises(ValueError, match="index"):
+        make_folds(INDEX, fold_ids=misaligned)
+
+    aligned = pd.Series(values, index=INDEX)
+    folds = make_folds(INDEX, fold_ids=aligned)
+    assert folds.assignments.tolist() == values
+
+
+def test_pandas_series_groups_must_be_aligned_by_index():
+    values = ["A", "A", "B", "B", "C", "C", "D", "D"]
+    misaligned = pd.Series(
+        values, index=INDEX.take([1, 0, 2, 3, 4, 5, 6, 7])
+    )
+
+    with pytest.raises(ValueError, match="index"):
+        make_folds(INDEX, groups=misaligned, n_splits=2, random_state=0)
+
+    aligned = pd.Series(values, index=INDEX)
+    folds = make_folds(INDEX, groups=aligned, n_splits=2, random_state=0)
+    assert len(folds) == 2
+
+
 def test_spatial_blocks_never_cross_folds():
     blocks = np.array(
         ["north", "north", "south", "east", "east", "west", "west", "west"]
@@ -173,7 +229,7 @@ def test_bad_row_definitions_are_rejected():
         make_folds(
             INDEX,
             fold_ids=[0, 0, 0, 0, 1, 1, 1, 1],
-            groups=["a"] * len(INDEX),
+            test_ids=[101],
         )
     with pytest.raises(ValueError, match="unique"):
         make_folds(pd.Index([1, 1, 2, 3]), n_splits=2, random_state=0)

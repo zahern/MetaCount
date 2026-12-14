@@ -10,6 +10,8 @@ selection.
 
 For a spatial split, pass each row's spatial block ID as ``groups``.  Set
 ``n_splits`` to the number of unique groups for leave-one-group-out.
+Groups may also accompany explicit fold IDs or a holdout split; the folds
+then fail if any group crosses the train/test boundary.
 """
 
 from __future__ import annotations
@@ -112,14 +114,18 @@ def make_folds(
       HB folds.  Each row is tested in the fold named by its label.
     * ``test_ids`` and/or ``train_ids``: row IDs for one holdout split.  If
       one side is omitted, the other rows fill it.
-    * ``groups``: one group or spatial block per row.  A group never appears
-      in both train and test.  Set ``n_splits`` to the number of unique
-      groups for leave-one-group-out.
+    * ``groups``: one group or spatial block per row.  Alone, this builds
+      grouped folds.  With ``fold_ids`` or train/test IDs, it only checks
+      that no group crosses the train/test boundary.  Set ``n_splits`` to
+      the number of unique groups for leave-one-group-out.
     * no definition: random row folds.
 
     ``response`` is optional.  Its length, and its index for pandas objects,
     must align with the rows.  Its values are never used, so the response
     cannot steer fold choice.
+
+    A pandas Series passed as ``fold_ids`` or ``groups`` must already be
+    aligned with the table index; a different index raises.
     """
 
     index = _as_index(data_or_index)
@@ -129,36 +135,40 @@ def make_folds(
     if response is not None:
         _check_response(response, index)
 
-    definitions = (
-        fold_ids is not None,
-        test_ids is not None or train_ids is not None,
-        groups is not None,
-    )
-    if sum(definitions) > 1:
+    if fold_ids is not None and (
+        test_ids is not None or train_ids is not None
+    ):
         raise ValueError(
-            "Use only one of fold_ids, test_ids/train_ids, or groups."
+            "Use only one of fold_ids or test_ids/train_ids."
         )
 
+    group_labels = (
+        None if groups is None else _check_groups(groups, index)
+    )
+
     if fold_ids is not None:
-        labels = _as_labels(fold_ids, n_samples, "fold_ids")
+        labels = _as_labels(fold_ids, index, "fold_ids")
+        assignments = np.asarray(labels)
         folds = _folds_from_assignments(index, labels)
+        if group_labels is not None:
+            _check_group_exclusion(assignments, group_labels)
         return ValidationFolds(
-            index=index,
-            folds=folds,
-            assignments=np.asarray(labels),
+            index=index, folds=folds, assignments=assignments
         )
     if test_ids is not None or train_ids is not None:
         folds = _single_fold(index, test_ids, train_ids)
         assignments = np.full(n_samples, -1, dtype=int)
         assignments[folds[0].test_positions] = 0
+        if group_labels is not None:
+            _check_group_exclusion(assignments, group_labels)
         return ValidationFolds(
             index=index, folds=folds, assignments=assignments
         )
-    if groups is not None:
-        labels = _check_groups(groups, n_samples)
+    if group_labels is not None:
         folds, assignments = _grouped_folds(
-            index, labels, n_splits, random_state
+            index, group_labels, n_splits, random_state
         )
+        _check_group_exclusion(assignments, group_labels)
         return ValidationFolds(
             index=index,
             folds=folds,
@@ -191,7 +201,19 @@ def _as_index(data_or_index) -> pd.Index:
     return index
 
 
-def _as_labels(values: Sequence, n_samples: int, name: str) -> pd.Index:
+def _check_series_alignment(
+    values, index: pd.Index, name: str
+) -> None:
+    if isinstance(values, pd.Series) and not values.index.equals(index):
+        raise ValueError(
+            f"{name} is a pandas Series whose index does not match the row "
+            "index; reindex it to the table before making folds."
+        )
+
+
+def _as_labels(values: Sequence, index: pd.Index, name: str) -> pd.Index:
+    _check_series_alignment(values, index, name)
+    n_samples = len(index)
     if len(values) != n_samples:
         raise ValueError(
             f"{name} must have one label per row: got {len(values)}, "
@@ -221,7 +243,9 @@ def _check_response(
         raise ValueError("response must be one-dimensional.")
 
 
-def _check_groups(groups: Sequence, n_samples: int) -> pd.Index:
+def _check_groups(groups: Sequence, index: pd.Index) -> pd.Index:
+    _check_series_alignment(groups, index, "groups")
+    n_samples = len(index)
     if len(groups) != n_samples:
         raise ValueError(
             "groups must have one group per row: got "
@@ -231,6 +255,23 @@ def _check_groups(groups: Sequence, n_samples: int) -> pd.Index:
     if labels.hasnans:
         raise ValueError("groups must not contain missing values.")
     return labels
+
+
+def _check_group_exclusion(
+    assignments: np.ndarray, groups: pd.Index
+) -> None:
+    frame = pd.DataFrame(
+        {"group": np.asarray(groups), "fold": np.asarray(assignments)}
+    )
+    crossing = frame.groupby(
+        "group", sort=False, observed=True
+    )["fold"].nunique()
+    crossing = crossing[crossing > 1]
+    if len(crossing):
+        raise ValueError(
+            "Groups must not cross folds; these do: "
+            f"{list(crossing.index[:5])}"
+        )
 
 
 def _positions_for(
@@ -426,3 +467,9 @@ def _check_folds(
         seen[test] = True
     if len(folds) > 1 and not seen.all():
         raise ValueError("Every row must be tested in exactly one fold.")
+    assigned = np.asarray(assignments)
+    for fold in folds:
+        if not np.all(assigned[fold.test_positions] == fold.fold_id):
+            raise ValueError(
+                f"Fold {fold.fold_id!r} does not match its assignments."
+            )
