@@ -43,6 +43,8 @@ if __package__ in (None, ""):
 
 from metacountregressor import (
     CountModelCandidate,
+    NestedValidationResult,
+    ValidationFolds,
     make_folds,
     nested_select_fit_predict,
 )
@@ -105,6 +107,7 @@ class ClassCrashMean:
     """
 
     def fit(self, frame: pd.DataFrame, y: np.ndarray) -> "ClassCrashMean":
+        self.fit_index_ = frame.index.copy()
         target = pd.Series(np.asarray(y, dtype=float), index=frame.index)
         self.means_ = target.groupby(frame["road_class"]).mean()
         self.default_ = float(target.mean())
@@ -170,9 +173,9 @@ def make_crash_data(
 
 def run_search(
     data: pd.DataFrame,
-    folds: object,
+    folds: ValidationFolds,
     seed: int = SEED,
-):
+) -> NestedValidationResult:
     """Run the nested workflow with transforms, generator and offset."""
     return nested_select_fit_predict(
         data,
@@ -250,6 +253,12 @@ def main() -> None:
             raise RuntimeError(
                 f"Fold {fit.fold_id!r} fit a transform on rows that are "
                 "not outer-train rows."
+            )
+        generator = fit.generated["class_outcome"]
+        if not generator.fit_index_.equals(fit.train_index):
+            raise RuntimeError(
+                f"Fold {fit.fold_id!r} fit the generated feature on rows "
+                "that are not outer-train rows."
             )
         if not fit.cross_fitted_features.index.equals(fit.train_index):
             raise RuntimeError(
