@@ -238,6 +238,10 @@ __all__ = [
     "AFT_FAMILIES",
     "PH_FAMILIES",
     "ALL_SURVIVAL_FAMILIES",
+    # Deterministic validation folds
+    "Fold",
+    "ValidationFolds",
+    "make_folds",
 ]
 
 _EXPORTS = {
@@ -322,6 +326,10 @@ _EXPORTS = {
     "extract_summary": ("experiment_package", "extract_summary"),
     "extract_search_best": ("experiment_package", "extract_search_best"),
     "compare_models": ("experiment_package", "compare_models"),
+    # Validation folds
+    "Fold": ("validation", "Fold"),
+    "ValidationFolds": ("validation", "ValidationFolds"),
+    "make_folds": ("validation", "make_folds"),
     # Synthetic data generation
     "make_synthetic_count_data": ("experiment_package", "make_synthetic_count_data"),
     # Fit inspection
