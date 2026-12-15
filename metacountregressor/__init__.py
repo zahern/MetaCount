@@ -126,6 +126,7 @@ __all__ = [
     "fit_famoye_nb",
     "fit_marshall_olkin_nb",
     "compare_bivariate_copulas",
+    "compare_ifm_vs_joint_mle",
     # Multivariate count regression – jointly predict M activity counts
     # per person using NB (or Poisson) marginals + Gaussian / vine-Frank copula.
     "MultivariateCountRegressor",
@@ -356,6 +357,9 @@ _EXPORTS = {
     "fit_famoye_nb": ("bivariate_copula", "fit_famoye_nb"),
     "fit_marshall_olkin_nb": ("bivariate_copula", "fit_marshall_olkin_nb"),
     "compare_bivariate_copulas": ("bivariate_copula", "compare_bivariate_copulas"),
+    "compare_ifm_vs_joint_mle": (
+        "bivariate_copula", "compare_ifm_vs_joint_mle"
+    ),
     # Pavement deterioration
     "PavementCLROptimizer": ("pavement_clr", "PavementCLROptimizer"),
     "PavementTemporalComparison": ("pavement_clr", "PavementTemporalComparison"),
