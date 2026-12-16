@@ -404,9 +404,12 @@ TWO ROUTES
 
 STEP 1 — CREATE CMFExperimentBuilder
 --------------------------------------
+  import numpy as np
   from metacountregressor import CMFExperimentBuilder, load_example16_3_model_data
 
   df = load_example16_3_model_data()
+  # CMF already estimates log(AADT); OFFSET also contains AADT, so use length.
+  df['LOG_LENGTH'] = np.log(df['LENGTH'].astype(float).clip(lower=1e-9))
   cmf = CMFExperimentBuilder(
       df=df,
       y_col='FREQ',
@@ -428,7 +431,7 @@ STEP 2A — JAX SEARCH (full flexibility)
 
   builder_jax, evaluator_jax, meta = cmf.build_jax_count_evaluator(
       id_col='ID',
-      offset_col='OFFSET',
+      offset_col='LOG_LENGTH',
       constraints=c,
       max_latent_classes=1,
       R=200,
@@ -454,7 +457,7 @@ STEP 3 — MANUAL CMF FIT
       dispersion=1,
       latent_classes=2,
   )
-  fit = cmf.fit_manual_cmf_model(id_col='ID', offset_col='OFFSET',
+  fit = cmf.fit_manual_cmf_model(id_col='ID', offset_col='LOG_LENGTH',
                                   manual_spec=manual_spec, model='nb', R=200)
   print(fit)
 
