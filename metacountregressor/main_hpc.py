@@ -1443,6 +1443,15 @@ def build_model_from_manual_spec(
     (fixed_cols, random_ind, random_cor, grouped_cols, hetro_cols, hetro_var_cols, gse_cols, gse_scores, random_ind_dists, random_cor_dists,
     grouped_dists, zi_cols) = parse_manual_spec(manual_spec)
 
+    try:
+        from .cmf_package import _validate_manual_spec_offset
+    except ImportError:
+        try:
+            from metacountregressor.cmf_package import _validate_manual_spec_offset
+        except ImportError:
+            from cmf_package import _validate_manual_spec_offset
+    _validate_manual_spec_offset(df, manual_spec, offset_col)
+
     data, spec = build_jax_data(
         df=df,
         id_col=id_col,

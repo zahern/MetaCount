@@ -784,6 +784,15 @@ def build_model_from_manual_spec(
         gse_cols, gse_scores,
     ) = parse_manual_spec(manual_spec)
 
+    try:
+        from .cmf_package import _validate_manual_spec_offset
+    except ImportError:
+        try:
+            from metacountregressor.cmf_package import _validate_manual_spec_offset
+        except ImportError:
+            from cmf_package import _validate_manual_spec_offset
+    _validate_manual_spec_offset(df, manual_spec, offset_col)
+
     data, spec = build_jax_data(
         df=df,
         id_col=id_col,

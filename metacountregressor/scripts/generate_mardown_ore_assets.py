@@ -183,7 +183,7 @@ def _predict_with_fit(
     fit: dict[str, Any],
     id_col: str = "ID",
     y_col: str = "FREQ",
-    offset_col: str | None = "OFFSET",
+    offset_col: str | None = None,
     R: int = 120,
 ) -> np.ndarray:
     data_scenario, spec_scenario = build_model_from_manual_spec(
@@ -728,8 +728,8 @@ def main() -> None:
     profile = _representative_profile(df)
     aadt_grid = np.linspace(float(df["AADT"].quantile(0.05)), float(df["AADT"].quantile(0.95)), 160)
     curve_df = _scenario_frame(aadt_grid, profile, scale_stats)
-    pred_trad = _predict_with_fit(curve_df, fit_trad, R=args.R)
-    pred_cmf = _predict_with_fit(curve_df, fit_cmf, R=args.R)
+    pred_trad = _predict_with_fit(curve_df, fit_trad, offset_col="OFFSET", R=args.R)
+    pred_cmf = _predict_with_fit(curve_df, fit_cmf, offset_col="LOG_LENGTH", R=args.R)
     pct_gap_curve = 100.0 * (pred_cmf - pred_trad) / np.maximum(pred_trad, 1e-9)
 
     curve_df_no_offset = _scenario_frame(aadt_grid, profile, scale_stats, use_offset=False)
