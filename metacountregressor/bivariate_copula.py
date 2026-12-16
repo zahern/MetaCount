@@ -19,7 +19,7 @@ with a shared offset (e.g. segment length, traffic exposure) and an
 optional vector of segment-level covariates X_i whose coefficients may
 differ between the two responses.
 
-Three estimators are exposed:
+Estimators exposed:
 
 * :func:`fit_marshall_olkin_nb`   - shared-frailty bivariate NB
                                     (Marshall-Olkin, 1985). Forces
@@ -34,33 +34,54 @@ Three estimators are exposed:
 
 * :func:`fit_copula_bivariate_nb` - bivariate NB whose two marginals are
                                     combined through a copula C(u, v; rho).
-                                    Supports the three families used in
-                                    Ahmad et al. (2023):
+                                    Supports five families through
+                                    ``COPULA_LOGS``; ``SUPPORTED_COPULAS``
+                                    lists the tested names:
 
                                         - Frank
                                         - Normal (Gaussian)
                                         - Kimeldorf-Sampson
+                                        - Joe
+                                        - Gumbel
 
-Estimation strategy
--------------------
-To get clean JAX autodiff we split the fit into two stages:
+* :func:`compare_ifm_vs_joint_mle` - compare IFM and full joint MLE on
+                                    identical samples and margins.
 
-    1. **Margins** — fit two univariate NB regressions (one per response)
-       via L-BFGS-B.  This delivers ``alpha_1, alpha_2`` along with the
-       linear-predictor coefficients.
+Estimation strategies
+---------------------
+``fit_copula_bivariate_nb`` supports three strategies through
+``estimation``:
 
-    2. **Joint**  — keep ``alpha_1, alpha_2`` *fixed* and re-fit the
-       copula-augmented joint likelihood, varying only the linear-
-       predictor coefficients and the dependence parameter ``rho``.
+* ``"two-stage"`` (default) — fit two univariate NB margins, keep
+  ``alpha_1, alpha_2`` fixed, then re-fit the linear-predictor
+  coefficients and the dependence parameter together.
+* ``"ifm"`` — fit both univariate NB margins and hold all marginal
+  coefficients and alphas fixed while optimising the dependence
+  parameter only.
+* ``"joint"`` — maximise the full copula likelihood over both linear
+  predictors, both overdispersion parameters, and dependence.  JAX
+  cannot differentiate the NB CDF through ``alpha``, so the two
+  log-alpha gradient entries use central finite differences.
 
-This is the standard "inference for marginals / parameter coupling"
-procedure (Joe, 1997, Ch. 10; see also Ahmad et al. 2023 §3.2 in
-their Stata implementation).  Combining with a single shared
+The two-stage/IFM margin step is the standard "inference for
+marginals" procedure (Joe, 1997, Ch. 10; see also Ahmad et al. 2023
+§3.2 in their Stata implementation).  Combining with a single shared
 ``alpha_1 == alpha_2`` also reproduces the Marshall-Olkin model.
+
+Numerical health
+----------------
+Each fit returns ``numerical_health`` with separate margin CDF and
+rectangle cell-mass audits.  A valid fit has zero floored cell masses,
+zero non-positive cell masses, and zero interior CDF underflows.
+Unrepresentable extreme tails are flagged invalid and obey
+``on_failure="warn"|"raise"|"ignore"``.  High-precision reference and
+stress tests in ``tests/test_copula_stress.py`` document the tolerances
+(see the README section "Bivariate copula numerical checks").
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -103,59 +124,109 @@ except ImportError:
 def frank_logpdf(u, v, rho):
     """Numerically stable log C_Frank with rho unrestricted.
 
-    The Frank copula has the well-known quirk that its log-density
-    approaches log(u*v) as rho -> 0 but has an algebraic singularity
-    (the two factors (1-exp(-rho*u))(1-exp(-rho*v)) cancel eta exactly).
-    We use a Taylor expansion near rho = 0 to keep this region stable.
+    Uses ``expm1``/``log1p`` so small dependence and small tail
+    probabilities do not cancel.
     """
-    eps = 1e-12
-    rho_safe = jnp.where(jnp.abs(rho) < eps, jnp.full_like(rho, eps), rho)
-    eta = 1.0 - jnp.exp(-rho_safe)
-    inner = eta - (1.0 - jnp.exp(-rho_safe * u)) * (1.0 - jnp.exp(-rho_safe * v))
-    abs_rho = jnp.abs(rho_safe)
+    tiny = 1e-300
+    near_one = 1.0 - 1.1102230246251565e-16
+    u = jnp.clip(u, tiny, near_one)
+    v = jnp.clip(v, tiny, near_one)
+    near_zero = jnp.abs(rho) < 1e-300
+    rho_safe = jnp.where(near_zero, jnp.ones_like(rho), rho)
 
-    # Limit behaviour: log C_Frank(u,v;0) = log(u*v)
-    near_zero = jnp.abs(rho) < 1e-4
-    log_limit = jnp.log(jnp.clip(u, eps, 1.0)) + jnp.log(jnp.clip(v, eps, 1.0))
+    a = jnp.expm1(-rho_safe * u)
+    b = jnp.expm1(-rho_safe * v)
+    d = jnp.expm1(-rho_safe)
+    ratio = a * b / d
+    cdf = -jnp.log1p(ratio) / rho_safe
+    log_cdf = jnp.log(jnp.maximum(cdf, tiny))
+    log_limit = jnp.log(u) + jnp.log(v)
+    return jnp.where(near_zero, log_limit, log_cdf)
 
-    # C_Frank(u,v;rho) = -(1/rho) * log(inner / eta), so
-    # log C_Frank = log(-log(inner/eta) / rho) = log|log(inner/eta)| - log|rho|
-    # (the signs of log(inner/eta) and rho are always opposite, so the
-    # ratio -log(inner/eta)/rho is positive and the abs-decomposition is
-    # exact). A previous version of this function dropped the outer
-    # log(...) around the log-ratio term, which silently returned
-    # log(ratio) - log(rho) instead of log(C) -- producing values that
-    # could exceed 0 (an impossible log-probability).
-    abs_inner = jnp.where(jnp.abs(inner) < eps, jnp.full_like(inner, eps), jnp.abs(inner))
-    abs_eta = jnp.where(jnp.abs(eta) < eps, jnp.full_like(eta, eps), jnp.abs(eta))
-    log_ratio = jnp.log(abs_inner) - jnp.log(abs_eta)
-    abs_log_ratio = jnp.where(jnp.abs(log_ratio) < eps, jnp.full_like(log_ratio, eps), jnp.abs(log_ratio))
-    log_full = jnp.log(abs_log_ratio) - jnp.log(abs_rho)
 
-    return jnp.where(near_zero, log_limit, log_full)
+_LAG_X, _LAG_W = np.polynomial.laguerre.laggauss(48)
+
+
+def _bvn_negative_lower_tail(x, y, rho):
+    """Bivariate normal lower tail for x<0, y<0, rho<0.
+
+    Owen's formula loses relative precision when the result is tiny because
+    it subtracts large terms.  The conditional integral
+
+        C = integral_{-inf}^{x} phi(t) Phi((y - rho t)/sqrt(1-rho^2)) dt
+
+    has a positive integrand.  Scaling s = lambda (x - t) at the boundary
+    decay rate makes Gauss-Laguerre quadrature accurate for these rare-tail
+    cells.
+    """
+    nodes = jnp.asarray(_LAG_X)
+    weights = jnp.asarray(_LAG_W)
+    denom = jnp.maximum(1.0 - rho * rho, 1e-18)
+    root = jnp.sqrt(denom)
+    lam = (rho * y - x) / denom
+    lam_safe = jnp.where(lam > 1e-6, lam, 1.0)
+    t = x[..., None] - nodes / lam_safe[..., None]
+    log_phi = -0.5 * t * t - 0.5 * jnp.log(2.0 * jnp.pi)
+    z = (y[..., None] - rho[..., None] * t) / root[..., None]
+    log_ig = (
+        nodes + log_phi + jsp_special.log_ndtr(z)
+        - jnp.log(lam_safe[..., None])
+    )
+    m = jnp.max(log_ig, axis=-1)
+    scaled = jnp.sum(
+        weights * jnp.exp(log_ig - m[..., None]), axis=-1
+    )
+    return jnp.exp(m) * scaled
 
 
 def normal_logpdf(u, v, rho):
-    """log C_Gaussian(u, v; rho) via a Simpson-series approximation.
+    """Exact log C_Gaussian(u, v; rho) through Owen's T function.
 
-    Truncated at O(rho^3). Accurate to ~1e-4 across the unit cube for
-    |rho| <= 0.9, which is the regime where likelihood fits are
-    numerically stable for crash counts.
+    ``C(u, v; rho) = Phi_2(Phi^{-1}(u), Phi^{-1}(v); rho)``.  Owen's T
+    gives a closed form for ordinary cells.  For the rare lower-left tail
+    with negative dependence it cancels, so a fixed Gauss-Laguerre fallback
+    evaluates the positive conditional integral instead.
     """
-    eps = 1e-12
-    a = jsp_special.ndtri(jnp.clip(u, eps, 1.0 - eps))
-    b = jsp_special.ndtri(jnp.clip(v, eps, 1.0 - eps))
-    rho_clip = jnp.clip(rho, -0.95, 0.95)
-    pa = jsp_special.ndtr(a)
-    pb = jsp_special.ndtr(b)
-    phia = jnp.exp(-0.5 * a * a) / jnp.sqrt(2.0 * jnp.pi)
-    phib = jnp.exp(-0.5 * b * b) / jnp.sqrt(2.0 * jnp.pi)
-    jc = (pa * pb
-          + rho_clip * phia * phib
-          + 0.5 * rho_clip**2 * a * b * phia * phib
-          + (rho_clip**3 / 6.0) * (a * a - 1.0) * (b * b - 1.0) * phia * phib)
-    jc = jnp.clip(jc, eps, 1.0 - eps)
-    return jnp.log(jc)
+    tiny = 1e-300
+    near_one = 1.0 - 1.1102230246251565e-16
+    u = jnp.clip(u, tiny, near_one)
+    v = jnp.clip(v, tiny, near_one)
+    rho = jnp.clip(rho, -0.999999999999, 0.999999999999)
+
+    x = jsp_special.ndtri(u)
+    y = jsp_special.ndtri(v)
+    # Owen's formula divides by x and y.  Add a tiny offset at exact
+    # zero while keeping d(x_adj)/dx == 1 so autodiff remains smooth.
+    shift = 1e-12
+    x_adj = x + jnp.where(x == 0.0, shift, 0.0)
+    y_adj = y + jnp.where(y == 0.0, shift, 0.0)
+    root = jnp.sqrt(jnp.maximum(1.0 - rho * rho, 1e-18))
+
+    a = (y_adj - rho * x_adj) / (x_adj * root)
+    b = (x_adj - rho * y_adj) / (y_adj * root)
+    delta = jnp.where(x_adj * y_adj < 0.0, 0.5, 0.0)
+    cdf = (
+        0.5 * (jsp_special.ndtr(x_adj) + jsp_special.ndtr(y_adj))
+        - jsp_special.owens_t(x_adj, a)
+        - jsp_special.owens_t(y_adj, b)
+        - delta
+    )
+    independence = jsp_special.ndtr(x) * jsp_special.ndtr(y)
+    cdf = jnp.where(jnp.abs(rho) < 1e-12, independence, cdf)
+
+    use_tail = (x <= 0.0) & (y <= 0.0) & (rho < 0.0) & (cdf < 1e-8)
+    # The quadrature fallback is only needed for rare negative-tail cells.
+    # ``lax.cond`` skips it completely when no cell in the batch needs it.
+    cdf = jax.lax.cond(
+        jnp.any(use_tail),
+        lambda _: jnp.where(
+            use_tail, _bvn_negative_lower_tail(x, y, rho), cdf
+        ),
+        lambda _: cdf,
+        operand=None,
+    )
+    cdf = jnp.clip(cdf, tiny, 1.0)
+    return jnp.log(cdf)
 
 
 def kimeldorf_sampson_logpdf(u, v, rho):
@@ -163,28 +234,36 @@ def kimeldorf_sampson_logpdf(u, v, rho):
 
     Ahmad et al. (2023) eq 13/16/19:
         C_KS(u, v; rho) = (u^{-rho} + v^{-rho} - 1)^{-1/rho},
-    with rho >= -1, parameterised via rho = exp(rho_u) - 1.
+    with rho >= -1, parameterised via rho = exp(rho_u) - 1.  Small rho
+    uses the series log(uv) + rho log(u) log(v); large exponents use a
+    log-sum-exp form so tail probabilities do not overflow.
     """
-    eps = 1e-12
-    rho = jnp.maximum(rho, -0.999)
-    u_cl = jnp.clip(u, eps, 1.0)
-    v_cl = jnp.clip(v, eps, 1.0)
-    ur = jnp.power(u_cl, -rho)
-    vr = jnp.power(v_cl, -rho)
-    arg = ur + vr - 1.0
-    arg = jnp.maximum(arg, eps)
+    tiny = 1e-300
+    near_one = 1.0 - 1.1102230246251565e-16
+    u = jnp.clip(u, tiny, near_one)
+    v = jnp.clip(v, tiny, near_one)
+    logu = jnp.log(u)
+    logv = jnp.log(v)
     near_zero = jnp.abs(rho) < 1e-6
-    # ``-log(arg) / rho`` literally divides by zero at rho == 0. Even
-    # though jnp.where only *selects* the near_zero branch's log(u)+log(v)
-    # value there, JAX still differentiates the discarded branch (both
-    # branches are traced), so a bare 0/0 here would poison grad/hessian
-    # with NaN via the 0 * NaN = NaN rule. Substitute a safe nonzero
-    # denominator into the division only (not into ``arg``'s exponents,
-    # which already use the literal ``rho``), so the unselected branch is
-    # finite everywhere and its NaN-free gradient is correctly zeroed out.
     rho_safe = jnp.where(near_zero, jnp.ones_like(rho), rho)
-    unsafe_val = -jnp.log(arg) / rho_safe
-    return jnp.where(near_zero, jnp.log(u_cl) + jnp.log(v_cl), unsafe_val)
+
+    a = -rho_safe * logu
+    b = -rho_safe * logv
+    max_ab = jnp.maximum(a, b)
+    # Small/moderate exponents: log(1 + (u^-rho - 1) + (v^-rho - 1)).
+    exp_safe_a = jnp.expm1(jnp.minimum(a, 30.0))
+    exp_safe_b = jnp.expm1(jnp.minimum(b, 30.0))
+    arg_small = 1.0 + exp_safe_a + exp_safe_b
+    log_arg_small = jnp.log(jnp.maximum(arg_small, tiny))
+    # Large positive exponents: minus one is below double precision.
+    log_arg_large = jnp.logaddexp(a, b)
+    log_arg = jnp.where(max_ab > 30.0, log_arg_large, log_arg_small)
+    valid_arg = (arg_small > 0.0) | (max_ab > 30.0)
+
+    log_cdf = -log_arg / rho_safe
+    log_cdf = jnp.where(valid_arg, log_cdf, -745.0)
+    log_series = logu + logv + rho * logu * logv
+    return jnp.where(near_zero, log_series, log_cdf)
 
 
 def joe_logcdf(u, v, theta):
@@ -195,24 +274,44 @@ def joe_logcdf(u, v, theta):
 
     Archimedean copula with UPPER-tail dependence (lambda_U = 2 - 2^{1/th}),
     well suited to jointly-heavy count outcomes (e.g. crash severities).
-    ``theta`` is passed already mapped to [1, inf) by the caller (th = 1 +
-    exp(rho_u)); th = 1 collapses to the independence copula C = u*v, and the
-    expression is smooth through th = 1 (no 1/th singularity), so unlike the
-    Frank/Kimeldorf primitives no near-zero special-case branch is needed.
+    ``theta`` is passed already mapped to [1, inf) by the caller
+    (th = 1 + exp(rho_u)); th = 1 collapses to independence C = u*v.
+    Log-domain branches keep both very small and very large cell masses
+    finite without clipping the copula support.
     """
-    eps = 1e-12
-    u_cl = jnp.clip(u, eps, 1.0 - eps)
-    v_cl = jnp.clip(v, eps, 1.0 - eps)
+    tiny = 1e-300
+    near_one = 1.0 - 1.1102230246251565e-16
+    u = jnp.clip(u, tiny, near_one)
+    v = jnp.clip(v, tiny, near_one)
     th = jnp.maximum(theta, 1.0)
-    lub = jnp.log1p(-u_cl)            # log(1-u), numerically stable near u->1
-    lvb = jnp.log1p(-v_cl)
-    ub_th = jnp.exp(th * lub)
-    vb_th = jnp.exp(th * lvb)
-    A = ub_th + vb_th - ub_th * vb_th   # in (0, 1]
-    A = jnp.clip(A, eps, 1.0)
-    s = jnp.exp(jnp.log(A) / th)        # A^{1/th} in (0, 1)
-    s = jnp.clip(s, eps, 1.0 - eps)
-    return jnp.log1p(-s)               # log(1 - A^{1/th})
+
+    lu = jnp.log1p(-u)
+    lv = jnp.log1p(-v)
+    lp1 = th * lu
+    lp2 = th * lv
+    # r = 1 - (1-u)^th.  This stays accurate when u is tiny or near 1.
+    r1 = -jnp.expm1(lp1)
+    r2 = -jnp.expm1(lp2)
+    log_r1 = jnp.log(jnp.maximum(r1, tiny))
+    log_r2 = jnp.log(jnp.maximum(r2, tiny))
+    log_q = log_r1 + log_r2                 # log(r1 * r2)
+    q = jnp.exp(jnp.minimum(log_q, 0.0))    # r1 * r2 in [0, 1]
+
+    # A = 1 - q.  For q below 0.5 use log1p(-q); near q = 1 use the
+    # equivalent log-sum-exp form for p1 + p2 - p1 p2.
+    log_a_small = jnp.log1p(-jnp.clip(q, 0.0, 1.0 - 1e-8))
+    m = jnp.logaddexp(lp1, lp2)
+    ratio = jnp.exp(lp1 + lp2 - m)
+    log_a_large = m + jnp.log1p(-jnp.clip(ratio, 0.0, 1.0 - 1e-8))
+    log_a = jnp.where(log_q < jnp.log(0.5), log_a_small, log_a_large)
+
+    x = jnp.minimum(log_a / th, 0.0)
+    cdf = -jnp.expm1(x)
+    log_cdf = jnp.log(jnp.maximum(cdf, tiny))
+    # When q is tiny, C ~ q / theta and log(q) is much more accurate
+    # than forming the difference 1 - (1 - q)^{1/theta}.
+    log_cdf_tiny = log_q - jnp.log(th)
+    return jnp.where(log_q < -18.0, log_cdf_tiny, log_cdf)
 
 
 def gumbel_logcdf(u, v, theta):
@@ -226,12 +325,13 @@ def gumbel_logcdf(u, v, theta):
     collapses to the independence copula C = u*v (log C = ln u + ln v).
     ``theta`` is passed already mapped to [1, inf) by the caller.
     """
-    eps = 1e-12
-    u_cl = jnp.clip(u, eps, 1.0 - eps)
-    v_cl = jnp.clip(v, eps, 1.0 - eps)
+    tiny = 1e-300
+    near_one = 1.0 - 1.1102230246251565e-16
+    u = jnp.clip(u, tiny, near_one)
+    v = jnp.clip(v, tiny, near_one)
     th = jnp.maximum(theta, 1.0)
-    a = jnp.maximum(-jnp.log(u_cl), eps)   # >= 0
-    b = jnp.maximum(-jnp.log(v_cl), eps)
+    a = -jnp.log(u)
+    b = -jnp.log(v)
     la = th * jnp.log(a)
     lb = th * jnp.log(b)
     m = jnp.maximum(la, lb)
@@ -249,6 +349,32 @@ COPULA_LOGS = {
     "joe": joe_logcdf,
     "gumbel": gumbel_logcdf,
 }
+
+#: Copula families covered by the numerical stress tests.
+SUPPORTED_COPULAS = ("frank", "normal", "kimeldorf", "joe", "gumbel")
+
+
+def _dependence_from_raw(copula: str, rho_u):
+    """Map the unconstrained dependence parameter to the model scale."""
+    copula = copula.lower()
+    if copula == "frank":
+        return rho_u
+    if copula == "normal":
+        return (jnp.exp(2.0 * rho_u) - 1.0) / (jnp.exp(2.0 * rho_u) + 1.0)
+    if copula in ("kimeldorf", "kimeldorf_sampson"):
+        return jnp.maximum(jnp.exp(rho_u) - 1.0, -0.999)
+    if copula in ("joe", "gumbel"):
+        # theta = 1 + exp(rho_u), so theta >= 1 (theta = 1 is independence).
+        return 1.0 + jnp.exp(rho_u)
+    raise ValueError(f"unknown copula {copula!r}")
+
+
+def _rectangle_mass(F1, F1m, F2, F2m, rho, cop_fn):
+    """Rectangle probability from four marginal CDF values."""
+    return (
+        jnp.exp(cop_fn(F1, F2, rho)) + jnp.exp(cop_fn(F1m, F2m, rho))
+        - jnp.exp(cop_fn(F1m, F2, rho)) - jnp.exp(cop_fn(F1, F2m, rho))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -342,19 +468,7 @@ def bivariate_copula_loglik(
     b2 = params[k1: k1 + k2]
     rho_u = params[k1 + k2]
 
-    if copula == "frank":
-        rho = rho_u
-    elif copula == "normal":
-        rho = (jnp.exp(2.0 * rho_u) - 1.0) / (jnp.exp(2.0 * rho_u) + 1.0)
-    elif copula in ("kimeldorf", "kimeldorf_sampson"):
-        rho = jnp.exp(rho_u) - 1.0
-        rho = jnp.maximum(rho, -0.999)
-    elif copula in ("joe", "gumbel"):
-        # Archimedean dependence parameter theta >= 1 (theta = 1 == independence).
-        # theta = 1 + exp(rho_u) keeps rho_u unconstrained on the real line.
-        rho = 1.0 + jnp.exp(rho_u)
-    else:
-        raise ValueError(f"unknown copula {copula!r}")
+    rho = _dependence_from_raw(copula, rho_u)
 
     mu1 = jnp.exp(x1 @ b1 + off1)
     mu2 = jnp.exp(x2 @ b2 + off2)
@@ -366,21 +480,14 @@ def bivariate_copula_loglik(
     F2   = jnp.clip(jnp.exp(nb_log_cdf(y2,   mu2, alpha_2)), eps, 1.0 - eps)
     F2m  = jnp.clip(jnp.exp(nb_log_cdf(y2-1, mu2, alpha_2)), eps, 1.0 - eps)
 
-    C_mm = cop_fn(F1m, F2m, rho)
-    C_mp = cop_fn(F1m, F2,  rho)
-    C_pm = cop_fn(F1,  F2m, rho)
-    C_pp = cop_fn(F1,  F2,  rho)
-
     # Cell probability = C(F1,F2) - C(F1m,F2) - C(F1,F2m) + C(F1m,F2m).
     # This is a difference of *probabilities*, not of their logs -- summing
-    # the C_xx log-values directly (as a previous version did) computes
+    # the log-values directly (as a previous version did) computes
     # log(P_pp * P_mm / (P_mp * P_pm)) instead, which is a different (and
     # meaningless) quantity. We must exponentiate, difference, then re-log.
-    P_mm = jnp.exp(C_mm)
-    P_mp = jnp.exp(C_mp)
-    P_pm = jnp.exp(C_pm)
-    P_pp = jnp.exp(C_pp)
-    cell_mass = jnp.clip(P_pp + P_mm - P_mp - P_pm, eps, None)
+    cell_mass = jnp.clip(
+        _rectangle_mass(F1, F1m, F2, F2m, rho, cop_fn), eps, None
+    )
     log_copula_mass = jnp.log(cell_mass)
 
     logp1 = nb_log_pmf(y1, mu1, alpha_1)
@@ -389,6 +496,98 @@ def bivariate_copula_loglik(
                  - jnp.log(jnp.clip(F1 - F1m, eps, None))
                  - jnp.log(jnp.clip(F2 - F2m, eps, None)))
     return jnp.sum(logp_cell)
+
+
+def copula_cell_health(
+    y1, y2, x1, x2, off1, off2,
+    params, copula="frank", alpha_1=None, alpha_2=None,
+):
+    """Audit the rectangle probabilities used by the copula likelihood.
+
+    The values are recomputed at ``params`` and returned as a plain
+    ``dict`` so callers can gate publication-quality output on the
+    numerical health of a fit. All counts cover the ``n`` observations.
+
+    Keys: ``n_cells``, ``cdf_underflow_cells``, ``cdf_overflow_cells``,
+    ``floored_cell_mass``, ``nonpositive_cell_mass``, ``min_cell_mass``,
+    ``valid``, ``independence_loglik``, ``loglik``, ``independence_gap``
+    and ``independence_nested``. ``valid`` is False when any cell mass is
+    floored or non-positive, or when an interior CDF underflowed.
+    ``independence_nested`` is True only for a valid fit whose likelihood
+    is not materially below the independence baseline.
+    """
+    if not jax_present:
+        raise ImportError("JAX is required for copula_cell_health")
+    y1 = jnp.asarray(y1, dtype=jnp.float64)
+    y2 = jnp.asarray(y2, dtype=jnp.float64)
+    x1 = jnp.asarray(x1, dtype=jnp.float64)
+    x2 = jnp.asarray(x2, dtype=jnp.float64)
+    off1 = jnp.asarray(off1, dtype=jnp.float64)
+    off2 = jnp.asarray(off2, dtype=jnp.float64)
+    params = jnp.asarray(params, dtype=jnp.float64)
+    k1 = x1.shape[1]
+    k2 = x2.shape[1]
+    rho = _dependence_from_raw(copula, params[k1 + k2])
+    cop_fn = COPULA_LOGS[copula.lower()]
+
+    mu1 = jnp.exp(x1 @ params[:k1] + off1)
+    mu2 = jnp.exp(x2 @ params[k1:k1 + k2] + off2)
+    eps = 1e-12
+    f1 = jnp.exp(nb_log_cdf(y1, mu1, alpha_1))
+    f1m = jnp.exp(nb_log_cdf(y1 - 1.0, mu1, alpha_1))
+    f2 = jnp.exp(nb_log_cdf(y2, mu2, alpha_2))
+    f2m = jnp.exp(nb_log_cdf(y2 - 1.0, mu2, alpha_2))
+
+    # P(Y <= -1) is exactly 0, so clipping that boundary is expected.
+    # Count only interior CDFs that the epsilon floor moved.
+    interior = (
+        (f1 < eps)
+        | ((y1 >= 1) & (f1m < eps))
+        | (f2 < eps)
+        | ((y2 >= 1) & (f2m < eps))
+    )
+    capped = (
+        (f1 > 1.0 - eps)
+        | (f1m > 1.0 - eps)
+        | (f2 > 1.0 - eps)
+        | (f2m > 1.0 - eps)
+    )
+    F1 = jnp.clip(f1, eps, 1.0 - eps)
+    F1m = jnp.clip(f1m, eps, 1.0 - eps)
+    F2 = jnp.clip(f2, eps, 1.0 - eps)
+    F2m = jnp.clip(f2m, eps, 1.0 - eps)
+
+    cell_mass = _rectangle_mass(F1, F1m, F2, F2m, rho, cop_fn)
+    logp1 = nb_log_pmf(y1, mu1, alpha_1)
+    logp2 = nb_log_pmf(y2, mu2, alpha_2)
+    independence_loglik = float(jnp.sum(logp1 + logp2))
+    copula_component = float(jnp.sum(
+        jnp.log(jnp.clip(cell_mass, eps, None))
+        - jnp.log(jnp.clip(F1 - F1m, eps, None))
+        - jnp.log(jnp.clip(F2 - F2m, eps, None))
+    ))
+    loglik = independence_loglik + copula_component
+    underflow = int(jnp.sum(interior))
+    floored = int(jnp.sum(cell_mass < eps))
+    nonpositive = int(jnp.sum(cell_mass <= 0.0))
+    valid = underflow == 0 and floored == 0 and nonpositive == 0
+    return {
+        "n_cells": int(y1.shape[0]),
+        "cdf_underflow_cells": underflow,
+        "cdf_overflow_cells": int(jnp.sum(capped)),
+        "floored_cell_mass": floored,
+        "nonpositive_cell_mass": nonpositive,
+        "min_cell_mass": float(jnp.min(cell_mass)),
+        "valid": valid,
+        "independence_loglik": independence_loglik,
+        "loglik": loglik,
+        "independence_gap": loglik - independence_loglik,
+        "independence_nested": bool(
+            valid
+            and loglik >= independence_loglik
+            - 1e-8 * max(1.0, abs(independence_loglik))
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +730,28 @@ def fit_univariate_nb(
 # 8.  Hessian-based standard errors
 # ---------------------------------------------------------------------------
 
+def _se_from_hessian(hess_np, n_params):
+    """Ridge-regularised inverse Hessian standard errors."""
+    H = np.where(np.isfinite(hess_np), hess_np, 0.0)
+
+    try:
+        eigvals, eigvecs = np.linalg.eigh(H)
+    except np.linalg.LinAlgError:
+        return np.full(n_params, np.nan)
+
+    max_ev = float(np.max(np.abs(eigvals)))
+    if max_ev <= 0 or not np.isfinite(max_ev):
+        return np.full(n_params, np.nan)
+
+    ridge = float(np.clip(max_ev * 1e-6, 1e-12, 1e-4))
+    inv_eigvals = 1.0 / (eigvals + ridge)
+    cov_np = (eigvecs * inv_eigvals) @ eigvecs.T
+
+    diag_cov = np.diag(cov_np)
+    diag_cov = np.where(diag_cov > 0, diag_cov, 1.0 / ridge)
+    return np.sqrt(diag_cov)
+
+
 def _hessian_se(neg_ll, params):
     """Ridge-regularised Hessian-inversion standard errors.
 
@@ -543,24 +764,41 @@ def _hessian_se(neg_ll, params):
     """
     params_np = np.asarray(params, dtype=float)
     hess_np = np.asarray(jax.hessian(neg_ll)(jnp.asarray(params_np)), dtype=float)
-    H = np.where(np.isfinite(hess_np), hess_np, 0.0)
+    return _se_from_hessian(hess_np, len(params_np))
 
-    try:
-        eigvals, eigvecs = np.linalg.eigh(H)
-    except np.linalg.LinAlgError:
-        return np.full(len(params_np), np.nan)
 
-    max_ev = float(np.max(np.abs(eigvals)))
-    if max_ev <= 0 or not np.isfinite(max_ev):
-        return np.full(len(params_np), np.nan)
+def _finite_difference_se(func, params):
+    """Central-difference Hessian SE for objectives that mix gradients.
 
-    ridge = float(np.clip(max_ev * 1e-6, 1e-12, 1e-4))
-    inv_eigvals = 1.0 / (eigvals + ridge)
-    cov_np = (eigvecs * inv_eigvals) @ eigvecs.T
-
-    diag_cov = np.diag(cov_np)
-    diag_cov = np.where(diag_cov > 0, diag_cov, 1.0 / ridge)
-    return np.sqrt(diag_cov)
+    The bivariate normal CDF is differentiable in the linear predictor and
+    dependence parameters, but JAX has no beta-function derivative for the
+    overdispersion parameters.  Joint MLE replaces those two gradient
+    entries with central differences, so its observed Hessian is computed
+    numerically as well.
+    """
+    p = np.asarray(params, dtype=float).copy()
+    d = len(p)
+    f0 = float(func(p))
+    h = 1e-4 * np.maximum(1.0, np.abs(p))
+    H = np.zeros((d, d), dtype=float)
+    for i in range(d):
+        step = np.zeros(d)
+        step[i] = h[i]
+        fp = float(func(p + step))
+        fm = float(func(p - step))
+        H[i, i] = (fp - 2.0 * f0 + fm) / (h[i] ** 2)
+    for i in range(d):
+        for j in range(i + 1, d):
+            e_i = np.zeros(d); e_i[i] = h[i]
+            e_j = np.zeros(d); e_j[j] = h[j]
+            fpp = float(func(p + e_i + e_j))
+            fpm = float(func(p + e_i - e_j))
+            fmp = float(func(p - e_i + e_j))
+            fmm = float(func(p - e_i - e_j))
+            value = (fpp - fpm - fmp + fmm) / (4.0 * h[i] * h[j])
+            H[i, j] = value
+            H[j, i] = value
+    return _se_from_hessian(H, d)
 
 
 def _z_p(coef, se):
@@ -610,6 +848,7 @@ class BivariateCopulaFit:
     se_1: np.ndarray = field(default_factory=lambda: np.array([]))
     se_2: np.ndarray = field(default_factory=lambda: np.array([]))
     se_rho: float = float("nan")
+    numerical_health: dict = field(default_factory=dict)
 
     @property
     def z_1(self):
@@ -684,6 +923,329 @@ class BivariateCopulaFit:
 # 9.  Joint copula NB fitter (two-stage)
 # ---------------------------------------------------------------------------
 
+def _copula_rho_bounds(copula):
+    copula = copula.lower()
+    if copula == "frank":
+        return -8.0, 8.0
+    if copula == "normal":
+        return -3.0, 3.0
+    if copula in ("joe", "gumbel"):
+        return -8.0, 4.0
+    if copula in ("kimeldorf", "kimeldorf_sampson"):
+        return -8.0, 6.0
+    raise ValueError(f"unknown copula {copula!r}")
+
+
+def _copula_rho_start(copula, y1, y2):
+    try:
+        from scipy.stats import pearsonr
+        r = float(pearsonr(np.asarray(y1), np.asarray(y2))[0])
+    except Exception:
+        r = 0.0
+    copula = copula.lower()
+    if copula == "frank":
+        return max(0.5, r * 4.0)
+    if copula == "normal":
+        return float(0.5 * np.arctanh(max(min(r, 0.9), -0.9))) if abs(r) > 1e-6 else 0.1
+    if copula in ("joe", "gumbel"):
+        return float(np.log(max(0.2, 2.0 * max(r, 0.0))))
+    return max(0.1, float(np.log(1.0 + max(r, 0.0))))
+
+
+def _rho_se_from_raw(copula, rho, se_rho_u):
+    copula = copula.lower()
+    if copula == "frank":
+        return se_rho_u
+    if copula == "normal":
+        return se_rho_u * (1.0 - rho ** 2)
+    if copula in ("joe", "gumbel"):
+        return se_rho_u * (rho - 1.0)
+    return se_rho_u * (rho + 1.0)
+
+
+def _fit_copula_ifm_or_joint(
+    y1, y2, x1, x2, offset1, offset2,
+    copula, feature_names_1, feature_names_2,
+    method, n_iter, n_starts, on_failure, estimation,
+):
+    """Fit bivariate copula NB by IFM or full joint maximum likelihood."""
+    copula_key = copula.lower()
+    if copula_key == "kimeldorf_sampson":
+        copula_key = "kimeldorf"
+    if copula_key not in SUPPORTED_COPULAS:
+        raise ValueError(f"unknown copula {copula!r}")
+    if method != "scipy-lbfgsb":
+        raise ValueError(
+            f"estimation={estimation!r} requires method='scipy-lbfgsb'"
+        )
+
+    n = len(y1)
+    k1 = x1.shape[1]
+    k2 = x2.shape[1]
+    fnames1 = list(feature_names_1 or [f"x1_{i}" for i in range(k1)])
+    fnames2 = list(feature_names_2 or [f"x2_{i}" for i in range(k2)])
+
+    # Stage 1 margins are required both for IFM and for joint starting values.
+    univ1 = fit_univariate_nb(
+        y1, x1, offset1, feature_names=feature_names_1,
+        method="scipy-lbfgsb", maxiter=n_iter,
+    )
+    univ2 = fit_univariate_nb(
+        y2, x2, offset2, feature_names=feature_names_2,
+        method="scipy-lbfgsb", maxiter=n_iter,
+    )
+    margin_ok = bool(univ1["converged"]) and bool(univ2["converged"])
+    b1_m = np.asarray(univ1["coef"], dtype=float)
+    b2_m = np.asarray(univ2["coef"], dtype=float)
+    a1_m = float(univ1["alpha"])
+    a2_m = float(univ2["alpha"])
+    rho_lb, rho_ub = _copula_rho_bounds(copula_key)
+    rho_u0 = _copula_rho_start(copula_key, y1, y2)
+    rng = np.random.default_rng(0)
+    rho_starts = [float(rho_u0)]
+    for _ in range(n_starts - 1):
+        rho_starts.append(float(rng.uniform(rho_lb, rho_ub)))
+
+    y1j = jnp.asarray(y1); y2j = jnp.asarray(y2)
+    x1j = jnp.asarray(x1); x2j = jnp.asarray(x2)
+    off1j = jnp.asarray(offset1); off2j = jnp.asarray(offset2)
+
+    se_alpha_1 = float("nan")
+    se_alpha_2 = float("nan")
+    if estimation == "ifm":
+        b1_j = jnp.asarray(b1_m); b2_j = jnp.asarray(b2_m)
+        a1_j = jnp.asarray(a1_m); a2_j = jnp.asarray(a2_m)
+
+        def nll_rho(r):
+            p_lin = jnp.concatenate([b1_j, b2_j, jnp.reshape(r[0], (1,))])
+            return -bivariate_copula_loglik(
+                y1j, y2j, x1j, x2j, off1j, off2j, p_lin,
+                copula=copula_key, alpha_1=a1_j, alpha_2=a2_j,
+            )
+
+        nll_rho_jit = jax.jit(nll_rho)
+        grad_rho_jit = jax.jit(jax.grad(nll_rho))
+
+        def obj_rho(r):
+            rj = jnp.asarray(r)
+            return float(nll_rho_jit(rj)), np.asarray(grad_rho_jit(rj))
+
+        bounds = [(rho_lb, rho_ub)]
+        best_res = None
+        best_nll = np.inf
+        start_logliks = []
+        for rho_start in rho_starts:
+            trial = _scipy_minimize(
+                obj_rho, np.array([rho_start]), jac=True,
+                method="L-BFGS-B", bounds=bounds,
+                options={"maxiter": n_iter, "ftol": 1e-7},
+            )
+            trial_nll = float(trial.fun)
+            start_logliks.append(-trial_nll)
+            if trial_nll < best_nll:
+                best_nll = trial_nll
+                best_res = trial
+        if best_res is None:
+            raise RuntimeError(
+                f"Copula fit ({copula_key}) failed: every optimizer run "
+                "returned a non-finite objective"
+            )
+        rho_u = float(best_res.x[0])
+        converged_opt = bool(best_res.success)
+        message = str(getattr(best_res, "message", ""))
+        iterations = int(getattr(best_res, "nit", -1))
+        at_bound = bool(
+            abs(rho_u - rho_lb) < 1e-3 or abs(rho_u - rho_ub) < 1e-3
+        )
+        b1_fit = b1_m
+        b2_fit = b2_m
+        alpha_1 = a1_m
+        alpha_2 = a2_m
+        pp_lin = np.concatenate([b1_fit, b2_fit, [rho_u]])
+        ll_val = -float(nll_rho_jit(jnp.asarray([rho_u])))
+
+        def univ_nll1(p):
+            return -univariate_nb_loglik(y1j, x1j, off1j, p)
+
+        def univ_nll2(p):
+            return -univariate_nb_loglik(y2j, x2j, off2j, p)
+
+        se1_all = _hessian_se(
+            univ_nll1, np.concatenate([b1_fit, [np.log(alpha_1)]])
+        )
+        se2_all = _hessian_se(
+            univ_nll2, np.concatenate([b2_fit, [np.log(alpha_2)]])
+        )
+        se_1 = se1_all[:k1]
+        se_2 = se2_all[:k2]
+        se_alpha_1 = float(se1_all[-1])
+        se_alpha_2 = float(se2_all[-1])
+        se_rho_u = float(_hessian_se(nll_rho, np.array([rho_u]))[0])
+    else:
+        alpha1_idx = k1 + k2
+        alpha2_idx = k1 + k2 + 1
+        rho_idx = k1 + k2 + 2
+
+        def nll_full(theta):
+            b1 = theta[:k1]
+            b2 = theta[k1:k1 + k2]
+            la1 = theta[alpha1_idx]
+            la2 = theta[alpha2_idx]
+            ru = theta[rho_idx]
+            p_lin = jnp.concatenate([b1, b2, jnp.reshape(ru, (1,))])
+            return -bivariate_copula_loglik(
+                y1j, y2j, x1j, x2j, off1j, off2j, p_lin,
+                copula=copula_key,
+                alpha_1=jnp.exp(la1), alpha_2=jnp.exp(la2),
+            )
+
+        nll_full_jit = jax.jit(nll_full)
+        grad_full_jit = jax.jit(jax.grad(nll_full))
+
+        def obj_full(p):
+            p_arr = np.asarray(p, dtype=float)
+            pj = jnp.asarray(p_arr)
+            val = float(nll_full_jit(pj))
+            grad = np.array(grad_full_jit(pj), dtype=float, copy=True)
+            # JAX cannot differentiate the NB CDF through its alpha argument.
+            # Replace the two log-alpha gradient entries with central diffs.
+            h = 1e-5
+            for idx in (alpha1_idx, alpha2_idx):
+                plus = p_arr.copy(); plus[idx] += h
+                minus = p_arr.copy(); minus[idx] -= h
+                grad[idx] = (
+                    float(nll_full_jit(jnp.asarray(plus)))
+                    - float(nll_full_jit(jnp.asarray(minus)))
+                ) / (2.0 * h)
+            return val, grad
+
+        bounds = (
+            [(None, None)] * (k1 + k2)
+            + [(-15.0, 10.0), (-15.0, 10.0), (rho_lb, rho_ub)]
+        )
+        init_tail = np.array(
+            [np.log(a1_m), np.log(a2_m), 0.0], dtype=float
+        )
+        best_res = None
+        best_nll = np.inf
+        start_logliks = []
+        for rho_start in rho_starts:
+            start = np.concatenate([b1_m, b2_m, init_tail.copy()])
+            start[rho_idx] = rho_start
+            trial = _scipy_minimize(
+                obj_full, start, jac=True, method="L-BFGS-B", bounds=bounds,
+                options={"maxiter": n_iter, "ftol": 1e-7},
+            )
+            trial_nll = float(trial.fun)
+            start_logliks.append(-trial_nll)
+            if trial_nll < best_nll:
+                best_nll = trial_nll
+                best_res = trial
+        if best_res is None:
+            raise RuntimeError(
+                f"Copula fit ({copula_key}) failed: every optimizer run "
+                "returned a non-finite objective"
+            )
+        best = np.asarray(best_res.x, dtype=float)
+        b1_fit = best[:k1]
+        b2_fit = best[k1:k1 + k2]
+        alpha_1 = float(np.exp(best[alpha1_idx]))
+        alpha_2 = float(np.exp(best[alpha2_idx]))
+        rho_u = float(best[rho_idx])
+        pp_lin = np.concatenate([b1_fit, b2_fit, [rho_u]])
+        ll_val = -float(nll_full_jit(jnp.asarray(best)))
+        converged_opt = bool(best_res.success)
+        message = str(getattr(best_res, "message", ""))
+        iterations = int(getattr(best_res, "nit", -1))
+        at_bound = bool(
+            abs(rho_u - rho_lb) < 1e-3 or abs(rho_u - rho_ub) < 1e-3
+        )
+        se_full = _finite_difference_se(
+            lambda p: float(nll_full_jit(jnp.asarray(p))), best
+        )
+        se_1 = se_full[:k1]
+        se_2 = se_full[k1:k1 + k2]
+        se_alpha_1 = float(se_full[alpha1_idx])
+        se_alpha_2 = float(se_full[alpha2_idx])
+        se_rho_u = float(se_full[rho_idx])
+
+    converged = bool(converged_opt and margin_ok)
+    rho = float(_dependence_from_raw(copula_key, rho_u))
+    se_rho = float(_rho_se_from_raw(copula_key, rho, se_rho_u))
+    health = copula_cell_health(
+        y1, y2, x1, x2, offset1, offset2,
+        pp_lin, copula=copula_key,
+        alpha_1=float(alpha_1), alpha_2=float(alpha_2),
+    )
+    health.update({
+        "optimizer": "scipy-lbfgsb",
+        "optimizer_success": bool(converged_opt),
+        "optimizer_message": message,
+        "optimizer_iterations": iterations,
+        "n_starts": int(len(rho_starts)),
+        "start_logliks": list(start_logliks) or [ll_val],
+        "rho_u_at_bound": at_bound,
+        "rho_u_lower_bound": float(rho_lb),
+        "rho_u_upper_bound": float(rho_ub),
+        "estimator": estimation,
+        "margin_converged_1": bool(univ1["converged"]),
+        "margin_converged_2": bool(univ2["converged"]),
+    })
+    failure = None
+    if not converged:
+        if not margin_ok:
+            failure = (
+                f"Copula fit ({copula_key}) did not converge: "
+                "one or both marginal NB fits did not converge"
+            )
+        else:
+            failure = (
+                f"Copula fit ({copula_key}) did not converge: "
+                f"{message or 'no message'}"
+            )
+    elif not health["valid"]:
+        failure = (
+            f"Copula fit ({copula_key}) is numerically invalid: "
+            f"{health['floored_cell_mass']} floored and "
+            f"{health['nonpositive_cell_mass']} non-positive cell masses, "
+            f"{health['cdf_underflow_cells']} CDF underflows"
+        )
+    if failure is not None:
+        if on_failure == "raise":
+            raise RuntimeError(failure)
+        if on_failure == "warn":
+            warnings.warn(failure, RuntimeWarning, stacklevel=2)
+
+    kpar = k1 + k2 + 3
+    return BivariateCopulaFit(
+        copula=copula_key,
+        coef_1=np.asarray(b1_fit),
+        alpha_1=float(alpha_1),
+        coef_2=np.asarray(b2_fit),
+        alpha_2=float(alpha_2),
+        rho=float(rho),
+        rho_u=float(rho_u),
+        loglik=float(ll_val),
+        aic=2 * kpar - 2 * ll_val,
+        bic=kpar * np.log(n) - 2 * ll_val,
+        n=int(n),
+        k=int(kpar),
+        method="scipy-lbfgsb",
+        converged=bool(converged),
+        feature_names_1=fnames1,
+        feature_names_2=fnames2,
+        se_1=se_1,
+        se_2=se_2,
+        se_rho=float(se_rho),
+        extra={
+            "estimator": estimation,
+            "se_log_alpha_1": float(se_alpha_1),
+            "se_log_alpha_2": float(se_alpha_2),
+        },
+        numerical_health=health,
+    )
+
+
 def fit_copula_bivariate_nb(
     y1, y2, x1, x2, offset1, offset2,
     copula: str = "frank",
@@ -692,12 +1254,44 @@ def fit_copula_bivariate_nb(
     alpha_2: Optional[float] = None,
     method: str = "scipy-lbfgsb",
     n_iter: int = 500,
+    n_starts: int = 1,
+    on_failure: str = "warn",
+    estimation: str = "two-stage",
 ):
     """Bivariate NB with a Sklar-type copula, fit in two stages.
 
     If ``alpha_1`` / ``alpha_2`` are not supplied, they are obtained
     by fitting two independent univariate NB regressions.
+
+    ``n_starts`` > 1 adds deterministic multistart runs that vary the
+    dependence parameter and keeps the best ``scipy-lbfgsb`` result.
+    ``on_failure`` is ``"warn"`` (default), ``"raise"`` or ``"ignore"``.
+    It applies when the optimizer does not converge or when the fitted
+    cell masses are numerically invalid.
+
+    ``estimation`` selects the estimator:
+
+    * ``"two-stage"`` (default): fit margins for the starting alphas,
+      then re-optimise both linear predictors and dependence.
+    * ``"ifm"``: fit each NB margin first and hold all marginal
+      coefficients and alphas fixed while optimising the copula parameter.
+    * ``"joint"``: maximise the full copula likelihood over both linear
+      predictors, both overdispersion parameters and dependence.
     """
+    if n_starts < 1:
+        raise ValueError("n_starts must be at least 1")
+    if estimation not in ("two-stage", "ifm", "joint"):
+        raise ValueError(
+            "estimation must be 'two-stage', 'ifm' or 'joint'"
+        )
+    if estimation in ("ifm", "joint") and method != "scipy-lbfgsb":
+        raise ValueError(
+            f"estimation={estimation!r} requires method='scipy-lbfgsb'"
+        )
+    if method == "jax-bfgs" and n_starts > 1:
+        raise ValueError("n_starts > 1 requires method='scipy-lbfgsb'")
+    if on_failure not in ("warn", "raise", "ignore"):
+        raise ValueError("on_failure must be 'warn', 'raise' or 'ignore'")
     if not jax_present:
         raise ImportError("JAX is required for fit_copula_bivariate_nb")
 
@@ -708,6 +1302,23 @@ def fit_copula_bivariate_nb(
     offset1 = np.asarray(offset1, dtype=np.float64)
     offset2 = np.asarray(offset2, dtype=np.float64)
     n = len(y1); k1 = x1.shape[1]; k2 = x2.shape[1]
+    if estimation in ("ifm", "joint"):
+        if alpha_1 is not None or alpha_2 is not None:
+            raise ValueError(
+                f"estimation={estimation!r} estimates the marginal alphas; "
+                "do not pass alpha_1 or alpha_2"
+            )
+        return _fit_copula_ifm_or_joint(
+            y1, y2, x1, x2, offset1, offset2,
+            copula=copula,
+            feature_names_1=feature_names_1,
+            feature_names_2=feature_names_2,
+            method=method,
+            n_iter=n_iter,
+            n_starts=n_starts,
+            on_failure=on_failure,
+            estimation=estimation,
+        )
 
     if alpha_1 is None:
         univ1 = fit_univariate_nb(y1, x1, offset1,
@@ -741,27 +1352,15 @@ def fit_copula_bivariate_nb(
         init = init.at[k1].set(np.log(max(y2.mean() / max(np.exp(offset2).mean(), 1e-6), 0.01)))
         if k2 > 1:
             init = init.at[k1 + 1].set(0.1)
-    # Warm-start rho_u from the empirical Pearson correlation of the two responses.
-    # For Frank this is a moderate positive rho (0.5-2.0); for Normal it maps
-    # to the atanh-transformed Pearson r.
-    try:
-        from scipy.stats import pearsonr
-        r = float(pearsonr(np.asarray(y1), np.asarray(y2))[0])
-    except Exception:
-        r = 0.0
-    if copula == "frank":
-        rho_u0 = max(0.5, r * 4.0)  # conservative positive start
-    elif copula == "normal":
-        rho_u0 = float(0.5 * np.arctanh(max(min(r, 0.9), -0.9))) if abs(r) > 1e-6 else 0.1
-    elif copula in ("joe", "gumbel"):
-        # theta = 1 + exp(rho_u); warm-start a modest positive dependence
-        # (theta ~ 1.2-1.8) scaled by the empirical correlation.
-        rho_u0 = float(np.log(max(0.2, 2.0 * max(r, 0.0))))
-    else:  # kimeldorf
-        rho_u0 = max(0.1, float(np.log(1.0 + max(r, 0.0))))
+    # Warm-start rho_u from the empirical Pearson correlation of the two
+    # responses using the shared family-specific mapping.
+    rho_u0 = _copula_rho_start(copula, y1, y2)
     init = init.at[k1 + k2].set(rho_u0)
 
     used_method = method
+    scipy_starts = 1
+    scipy_start_logliks: list = []
+    rho_lb = rho_ub = float("nan")
     if method == "jax-bfgs":
         try:
             from jaxopt import BFGS
@@ -769,6 +1368,9 @@ def fit_copula_bivariate_nb(
             res = solver.run(init)
             params = res.params
             converged = bool(res.state.error < 1e-5)
+            message = ""
+            iterations = int(getattr(res.state, "iter_num", -1))
+            at_bound = False
         except Exception:
             used_method = "scipy-lbfgsb"
 
@@ -776,34 +1378,54 @@ def fit_copula_bivariate_nb(
         g = jax.jit(jax.grad(neg_ll))
         # Bound rho_u to a safe interval; for each copula this maps to the
         # allowed dependence range.  Other parameters are unbounded.
-        if copula == "frank":
-            rho_lb, rho_ub = -8.0, 8.0
-        elif copula == "normal":
-            rho_lb, rho_ub = -3.0, 3.0
-        elif copula in ("joe", "gumbel"):
-            # theta = 1 + exp(rho_u) in ~(1.0003, 55.6) over this interval.
-            rho_lb, rho_ub = -8.0, 4.0
-        else:  # kimeldorf
-            rho_lb, rho_ub = -8.0, 6.0
+        rho_lb, rho_ub = _copula_rho_bounds(copula)
         bounds = [(None, None)] * (k1 + k2) + [(rho_lb, rho_ub)]
         def obj(p):
             return float(neg_ll(jnp.asarray(p))), np.asarray(g(jnp.asarray(p)))
-        res = _scipy_minimize(obj, np.asarray(init), jac=True,
-                              method="L-BFGS-B", bounds=bounds,
-                              options={"maxiter": n_iter, "ftol": 1e-7})
+
+        # Deterministic multistart: the warm start plus starts that vary
+        # only the dependence parameter. Bad starts cannot lower the
+        # result because the best run wins.
+        starts = [np.asarray(init, dtype=float)]
+        rng = np.random.default_rng(0)
+        for _ in range(n_starts - 1):
+            start = np.asarray(init, dtype=float).copy()
+            start[k1 + k2] = rng.uniform(rho_lb, rho_ub)
+            starts.append(start)
+
+        best_res = None
+        best_nll = np.inf
+        start_logliks = []
+        for start in starts:
+            trial = _scipy_minimize(
+                obj, start, jac=True, method="L-BFGS-B", bounds=bounds,
+                options={"maxiter": n_iter, "ftol": 1e-7},
+            )
+            trial_nll = float(trial.fun)
+            start_logliks.append(-trial_nll)
+            if trial_nll < best_nll:
+                best_nll = trial_nll
+                best_res = trial
+        if best_res is None:
+            raise RuntimeError(
+                f"Copula fit ({copula}) failed: every optimizer run "
+                "returned a non-finite objective"
+            )
+        res = best_res
         params = jnp.asarray(res.x)
         converged = bool(res.success)
+        message = str(getattr(res, "message", ""))
+        iterations = int(getattr(res, "nit", -1))
+        rho_u_fit = float(res.x[k1 + k2])
+        at_bound = bool(
+            abs(rho_u_fit - rho_lb) < 1e-3 or abs(rho_u_fit - rho_ub) < 1e-3
+        )
+        scipy_starts = len(starts)
+        scipy_start_logliks = start_logliks
 
     pp = np.asarray(params)
     b1 = pp[:k1]; b2 = pp[k1: k1 + k2]; rho_u = float(pp[k1 + k2])
-    if copula == "frank":
-        rho = rho_u
-    elif copula == "normal":
-        rho = (np.exp(2.0 * rho_u) - 1.0) / (np.exp(2.0 * rho_u) + 1.0)
-    elif copula in ("joe", "gumbel"):
-        rho = float(1.0 + np.exp(rho_u))          # theta >= 1
-    else:  # kimeldorf
-        rho = float(np.exp(rho_u) - 1.0)
+    rho = float(_dependence_from_raw(copula, rho_u))
     ll_val = -float(neg_ll(jnp.asarray(pp)))
     kpar = len(pp)
 
@@ -811,15 +1433,41 @@ def fit_copula_bivariate_nb(
     se_1 = se_full[:k1]
     se_2 = se_full[k1: k1 + k2]
     se_rho_u = float(se_full[k1 + k2])
-    if copula == "frank":
-        se_rho = se_rho_u
-    elif copula == "normal":
-        se_rho = se_rho_u * (1.0 - rho ** 2)
-    elif copula in ("joe", "gumbel"):
-        # theta = 1 + exp(rho_u)  =>  d theta / d rho_u = exp(rho_u) = theta - 1
-        se_rho = se_rho_u * (rho - 1.0)
-    else:  # kimeldorf
-        se_rho = se_rho_u * (rho + 1.0)
+    se_rho = float(_rho_se_from_raw(copula, rho, se_rho_u))
+
+    health = copula_cell_health(
+        y1, y2, x1, x2, offset1, offset2,
+        pp, copula=copula, alpha_1=float(alpha_1), alpha_2=float(alpha_2),
+    )
+    health.update({
+        "optimizer": str(used_method),
+        "optimizer_success": bool(converged),
+        "optimizer_message": message,
+        "optimizer_iterations": iterations,
+        "n_starts": int(scipy_starts),
+        "start_logliks": list(scipy_start_logliks) or [ll_val],
+        "rho_u_at_bound": at_bound,
+        "rho_u_lower_bound": float(rho_lb),
+        "rho_u_upper_bound": float(rho_ub),
+    })
+    failure = None
+    if not converged:
+        failure = (
+            f"Copula fit ({copula}) did not converge: "
+            f"{message or 'no message'}"
+        )
+    elif not health["valid"]:
+        failure = (
+            f"Copula fit ({copula}) is numerically invalid: "
+            f"{health['floored_cell_mass']} floored and "
+            f"{health['nonpositive_cell_mass']} non-positive cell masses, "
+            f"{health['cdf_underflow_cells']} CDF underflows"
+        )
+    if failure is not None:
+        if on_failure == "raise":
+            raise RuntimeError(failure)
+        if on_failure == "warn":
+            warnings.warn(failure, RuntimeWarning, stacklevel=2)
 
     return BivariateCopulaFit(
         copula=copula,
@@ -833,6 +1481,7 @@ def fit_copula_bivariate_nb(
         feature_names_1=list(feature_names_1 or [f"x1_{i}" for i in range(k1)]),
         feature_names_2=list(feature_names_2 or [f"x2_{i}" for i in range(k2)]),
         se_1=se_1, se_2=se_2, se_rho=float(se_rho),
+        numerical_health=health,
     )
 
 
@@ -1079,6 +1728,65 @@ def compare_bivariate_copulas(
     return pd.DataFrame(rows), fits
 
 
+def compare_ifm_vs_joint_mle(
+    y1, y2, x1, x2, offset1, offset2,
+    copula="frank",
+    feature_names_1=None, feature_names_2=None,
+    n_iter=500, n_starts=3, on_failure="warn",
+    method="scipy-lbfgsb",
+):
+    """Compare IFM and full joint MLE on identical samples and margins.
+
+    Both estimators use the same bivariate NB marginals. IFM fixes each
+    margin's coefficients and alpha at the univariate fit and optimises
+    only the copula parameter. Joint MLE re-optimises the linear
+    predictors, both alphas and the copula parameter together.
+
+    Returns ``(dataframe, fits)`` where ``fits`` has keys ``"ifm"`` and
+    ``"joint"``.  ``loglik_gain_vs_ifm`` is zero for IFM and
+    ``joint.loglik - ifm.loglik`` for joint MLE.
+    """
+    import pandas as pd
+
+    rows = []
+    fits = {}
+    order = (("ifm", "IFM (margins fixed)"), ("joint", "Joint MLE"))
+    for key, label in order:
+        fit = fit_copula_bivariate_nb(
+            y1, y2, x1, x2, offset1, offset2,
+            copula=copula,
+            feature_names_1=feature_names_1,
+            feature_names_2=feature_names_2,
+            method=method,
+            n_iter=n_iter,
+            n_starts=n_starts,
+            on_failure=on_failure,
+            estimation=key,
+        )
+        fits[key] = fit
+        health = fit.numerical_health
+        rows.append({
+            "estimator": label,
+            "copula": fit.copula,
+            "n": fit.n,
+            "k": fit.k,
+            "loglik": fit.loglik,
+            "AIC": fit.aic,
+            "BIC": fit.bic,
+            "rho": fit.rho,
+            "alpha_1": fit.alpha_1,
+            "alpha_2": fit.alpha_2,
+            "converged": fit.converged,
+            "valid": bool(health.get("valid", False)),
+            "floored_cell_mass": int(health.get("floored_cell_mass", 0)),
+            "n_starts": int(health.get("n_starts", 0)),
+        })
+    df = pd.DataFrame(rows)
+    gain = float(fits["joint"].loglik - fits["ifm"].loglik)
+    df["loglik_gain_vs_ifm"] = [0.0, gain]
+    return df, fits
+
+
 # ---------------------------------------------------------------------------
 # 13.  Public API short-cut
 # ---------------------------------------------------------------------------
@@ -1102,7 +1810,8 @@ class BivariateCopulaNB:
 
     def fit(self, y1, y2, x1, x2, offset1, offset2,
             feature_names_1=None, feature_names_2=None,
-            alpha_1=None, alpha_2=None, n_iter=500):
+            alpha_1=None, alpha_2=None, n_iter=500,
+            n_starts=1, on_failure="warn", estimation="two-stage"):
         if self.copula == "famoye":
             return fit_famoye_nb(y1, y2, x1, x2, offset1, offset2,
                                  feature_names_1, feature_names_2,
@@ -1112,12 +1821,16 @@ class BivariateCopulaNB:
                                          feature_names_1, feature_names_2,
                                          alpha=None, method=self.method,
                                          n_iter=n_iter)
-        return fit_copula_bivariate_nb(y1, y2, x1, x2, offset1, offset2,
-                                       copula=self.copula,
-                                       feature_names_1=feature_names_1,
-                                       feature_names_2=feature_names_2,
-                                       alpha_1=alpha_1, alpha_2=alpha_2,
-                                       method=self.method, n_iter=n_iter)
+        return fit_copula_bivariate_nb(
+            y1, y2, x1, x2, offset1, offset2,
+            copula=self.copula,
+            feature_names_1=feature_names_1,
+            feature_names_2=feature_names_2,
+            alpha_1=alpha_1, alpha_2=alpha_2,
+            method=self.method, n_iter=n_iter,
+            n_starts=n_starts, on_failure=on_failure,
+            estimation=estimation,
+        )
 
 
 __all__ = [
@@ -1127,6 +1840,8 @@ __all__ = [
     "joe_logcdf",
     "gumbel_logcdf",
     "COPULA_LOGS",
+    "SUPPORTED_COPULAS",
+    "copula_cell_health",
     "nb_log_pmf",
     "univariate_nb_loglik",
     "bivariate_copula_loglik",
@@ -1137,6 +1852,7 @@ __all__ = [
     "fit_famoye_nb",
     "fit_marshall_olkin_nb",
     "compare_bivariate_copulas",
+    "compare_ifm_vs_joint_mle",
     "BivariateCopulaNB",
     "BivariateCopulaFit",
 ]

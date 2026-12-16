@@ -312,7 +312,7 @@ estimators for specialised data structures:
 
 | Estimator | What it models | Import |
 | --- | --- | --- |
-| `BivariateCopulaNB` | Two correlated counts, such as crashes and near-misses, with Frank, Normal, or Kimeldorf-Sampson dependence | `from metacountregressor import BivariateCopulaNB` |
+| `BivariateCopulaNB` | Two correlated counts, such as crashes and near-misses, with Frank, Gaussian, Kimeldorf-Sampson, Joe, or Gumbel dependence; supports two-stage, IFM, and joint MLE fits | `from metacountregressor import BivariateCopulaNB` |
 | `MultivariateCountRegressor` | Several correlated activity counts per person with NB or Poisson marginals and a Gaussian or vine copula | `from metacountregressor import MultivariateCountRegressor` |
 | `PavementCLROptimizer` | Clusterwise log-log pavement deterioration with OLS, AR(1), AR(2), random-walk, or near-unit-root errors | `from metacountregressor import PavementCLROptimizer` |
 | `TemporalRandomParameterRegressor` | Random-parameter models with AR(1), AR(2), random-walk, or random-walk-with-drift dependence | `from metacountregressor import TemporalRandomParameterRegressor` |
@@ -322,6 +322,35 @@ estimators for specialised data structures:
 These estimators are documented in their module docstrings and in the worked
 examples. The core search remains the recommended path when you want the
 package to discover the specification.
+
+### Bivariate copula numerical checks
+
+Use `compare_ifm_vs_joint_mle(y1, y2, x1, x2, offset1, offset2, copula=...)`
+to fit IFM and full joint MLE on identical samples and marginal models. IFM
+fixes both univariate NB margins and estimates only the dependence parameter.
+Joint MLE re-estimates both linear predictors, both alphas, and dependence.
+The helper returns a comparison table and a dictionary with `"ifm"` and
+`"joint"` fits. Each fit exposes `numerical_health` with cell-mass floors,
+non-positive masses, CDF underflows/overflows, and a `valid` flag.
+
+Numerical tolerances checked by the stress tests (`tests/test_copula_stress.py`):
+
+* Copula log-CDF against mpmath (60 decimal digits): absolute error <= `1e-8`
+  for all five families, including rare negative Gaussian lower tails.
+* Joint cell log-probabilities against mpmath: absolute error <= `1e-8`.
+* Normalization over the truncated NB support: `|sum p - 1| <= 1e-8` when the
+  omitted marginal tail is below `1e-12`.
+* NB tail log-CDF against mpmath: absolute error <= `1e-10`.
+* IFM vs joint MLE: joint maximized log-likelihood is at least the IFM value
+  minus `1e-6` on identical samples and margins.
+* Valid fits have zero floored cell masses, zero non-positive cell masses, and
+  zero interior CDF underflows/overflows. Unrepresentable extreme tails are
+  flagged invalid and obey `on_failure="warn"|"raise"|"ignore"`.
+
+A fully synthetic, reproducible example (known-parameter scenarios, zero
+inflation, large-count tails, normalization, IFM vs joint MLE, and fail-loud
+extreme-tail auditing) is in
+`metacountregressor/examples/joint_hb_crash_example.py`.
 
 ---
 
