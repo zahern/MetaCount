@@ -21,6 +21,20 @@ from scipy.stats import chi2
 
 from . import GA_CMF_AADT_JAX as G
 from .metaheuristics import SparseEA_AGDS
+try:
+    from .search_errors import (
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        failure_fingerprint,
+    )
+except ImportError:  # flat import fallback
+    from search_errors import (
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        failure_fingerprint,
+    )
 
 DISTS = ("normal", "uniform", "triangular", "lognormal")
 RHOS = (0.0, 0.3, 0.6)
@@ -626,6 +640,7 @@ class CMFAGDSObjective:
         if self.max_insig is not None and self.max_insig < 0:
             raise ValueError("max_insig must be non-negative or None")
         self.cache = {}
+        self.failure_tracker = SearchFailureTracker()
         K = self.K
         # One slot domain per tier: 0 absent from that tier, 1 fixed, 2.. random
         # with each mixing distribution.  This is the same code space the
@@ -1292,6 +1307,8 @@ class CMFAGDSObjective:
         # tier now, so each half is passed its own rather than one shared copy.
         dists_all = list(dist_u) + list(dist_l)
         coefficients = {}
+        fp = failure_fingerprint(sp)
+        failed = False
         try:
             fit, info = G.evaluate_model(
                 sol, self.data, self.variables, self.variables,
@@ -1308,22 +1325,45 @@ class CMFAGDSObjective:
                 n_insig = 1e12
             else:
                 n_insig = int(n_insig)
-            if self.min_elasticity_spread > 0:
-                spread = (info or {}).get("elasticity_spread")
-                if (spread is None or not np.isfinite(spread)
-                        or spread < self.min_elasticity_spread):
-                    fit = 1e12
-            if self.max_insig is not None and n_insig > self.max_insig:
+            if not np.isfinite(fit):
+                self.failure_tracker.record(
+                    NumericalEstimationError(
+                        f"non-finite BIC from CMF fit (value={fit!r})"
+                    ),
+                    fingerprint=fp,
+                )
                 fit = 1e12
-        except Exception:
+                n_insig = 1e12
+                failed = True
+            else:
+                if self.min_elasticity_spread > 0:
+                    spread = (info or {}).get("elasticity_spread")
+                    if (spread is None or not np.isfinite(spread)
+                            or spread < self.min_elasticity_spread):
+                        fit = 1e12
+                if self.max_insig is not None and n_insig > self.max_insig:
+                    fit = 1e12
+        except Exception as exc:
+            expected = expected_failure(exc, context="CMF AGDS evaluation")
+            if expected is None and isinstance(exc, RuntimeError):
+                # A CMF estimator RuntimeError is a recoverable candidate-fit
+                # failure (the legacy objective contract).  Programming errors
+                # such as AttributeError/TypeError/IndexError still propagate.
+                expected = NumericalEstimationError(f"CMF estimator failed: {exc}")
+            if expected is None:
+                raise
+            self.failure_tracker.record(expected, fingerprint=fp)
             fit = 1e12
             n_insig = 1e12
-        if not np.isfinite(fit):
-            fit = 1e12
+            coefficients = {}
+            failed = True
         result = {"layout": list(layout), "bic": fit, "n_insig": n_insig}
         if coefficients:
             result["coefficients"] = coefficients
-        self.cache[key] = dict(result)
+        if not failed:
+            # Keep successful fits and deterministic rule-rejections cached,
+            # but never cache a failed estimation as a successful fitness.
+            self.cache[key] = dict(result)
         self.Last_Sol = dict(result)
         return result
 
@@ -1358,6 +1398,8 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
         agds = SparseEA_AGDS(obj, _pop_size=pop_size, _max_iter=generations,
                              _patience=patience)
         res = agds.run()
+        obj.failure_tracker.summarize()
+        diag = obj.failure_tracker.diagnostics()
         convergence = {}
         if obj.is_multi:
             layout, best_struct, pareto_memory, history = res
@@ -1399,7 +1441,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "convergence": convergence,
                         "selected_n_insig": int(selected["n_insig"]),
                         "pareto_front": front,
-                        "pareto_size": len(front)})
+                        "pareto_size": len(front),
+                        "failure_counts": dict(diag["failure_counts"]),
+                        "failures": [dict(f) for f in diag["failures"]],
+                        "failure_diagnostics": diag})
             print(f"[search] seed {s}: Pareto={len(front)} "
                   f"selected BIC={fit:.3f} n_insig={selected['n_insig']} "
                   f"({len(convergence.get('generation', []))} generations)")
@@ -1418,7 +1463,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
             out.append({"seed": s, "fitness": float(fit), "layout": list(layout),
                         "layout_encoding": obj.encoding,
                         "spec": obj.spec(layout), "n_evaluated": len(obj.cache),
-                        "convergence": convergence})
+                        "convergence": convergence,
+                        "failure_counts": dict(diag["failure_counts"]),
+                        "failures": [dict(f) for f in diag["failures"]],
+                        "failure_diagnostics": diag})
             if convergence:
                 print(f"[search] seed {s}: best={float(fit):.3f} "
                       f"({len(convergence['generation'])} generations)")

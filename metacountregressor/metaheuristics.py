@@ -34,6 +34,23 @@ except ImportError:
     print
     from solution import ObjectiveFunction
 
+try:
+    from .search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        expected_failure,
+        get_failure_tracker,
+        failure_fingerprint,
+    )
+except ImportError:  # flat import fallback
+    from search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        expected_failure,
+        get_failure_tracker,
+        failure_fingerprint,
+    )
+
 
 HarmonySearchResults = namedtuple('HarmonySearchResults',
                                   ['elapsed_time', 'best_harmony', 'best_fitness', 'harmony_memories',
@@ -47,6 +64,72 @@ SimulatedAnnealingResults = namedtuple('SimulatedAnnealingResults',
 
 DifferentialEvolutionMulti = namedtuple('DifferentialEvolutionMulti',
                                         ['elapsed_time', 'best_solutions', 'population_solutions'])
+
+
+def _legacy_failure_penalty(obj_fun, layout):
+    """Penalty dict matching the legacy objective protocol."""
+    obj1 = getattr(obj_fun, "_obj_1", None) or getattr(obj_fun, "obj_1", "bic")
+    out = {"layout": list(layout) if layout is not None else [], obj1: 10 ** 9}
+    if getattr(obj_fun, "is_multi", False):
+        obj2 = getattr(obj_fun, "_obj_2", None) or "MSE"
+        if obj2 and obj2 != obj1:
+            out[obj2] = 10 ** 9
+    return out
+
+
+def _legacy_record_failure(obj_fun, exc, layout=None):
+    tracker = getattr(obj_fun, "failure_tracker", None)
+    if tracker is None and hasattr(obj_fun, "evaluator"):
+        tracker = get_failure_tracker(obj_fun.evaluator)
+    if tracker is not None and isinstance(
+        exc, (InvalidSpecificationError, NumericalEstimationError)
+    ):
+        try:
+            tracker.record(
+                exc,
+                fingerprint=failure_fingerprint(list(layout)) if layout is not None else None,
+            )
+        except Exception:
+            pass
+
+
+def _legacy_get_fitness(obj_fun, layout, *args, **kwargs):
+    """Evaluate a legacy objective with expected-failure handling.
+
+    Expected failures become the legacy penalty dict and are recorded;
+    environment failures are fatal; programming errors propagate unchanged.
+    """
+    try:
+        fitness = obj_fun.get_fitness(layout, *args, **kwargs)
+    except Exception as exc:
+        expected = expected_failure(
+            exc, context="metaheuristic objective evaluation"
+        )
+        if expected is None:
+            raise
+        _legacy_record_failure(obj_fun, expected, layout)
+        return _legacy_failure_penalty(obj_fun, layout)
+
+    if isinstance(fitness, dict):
+        key = getattr(obj_fun, "_obj_1", "bic")
+        value = fitness.get(key)
+        if value is None:
+            exc = NumericalEstimationError(
+                f"objective value {key!r} missing from evaluator result"
+            )
+            _legacy_record_failure(obj_fun, exc, layout)
+            return _legacy_failure_penalty(obj_fun, layout)
+        try:
+            finite = np.isfinite(float(value))
+        except (TypeError, ValueError):
+            raise
+        if not finite:
+            exc = NumericalEstimationError(
+                f"non-finite objective value returned by evaluator: {value!r}"
+            )
+            _legacy_record_failure(obj_fun, exc, layout)
+            return _legacy_failure_penalty(obj_fun, layout)
+    return fitness
 
 
 # helper function to plot the bic
@@ -470,18 +553,18 @@ class Metaheuristic(object):
         print('number of initial solns', self._num_intl_slns)
         for i in range(0, self._num_intl_slns):
             print('evaluating initial sln', i)
-            try:
-                fitness = self._obj_fun.get_fitness(initial_slns[i], multi=self.pf.get_objective_is_multi(),
-                                                    max_routine=2)
-                if self.pf.get_objective_is_multi():
-                    self.pf.add_Structs(fitness)
-                else:
-                    if np.isnan(fitness[self._obj_fun._obj_1]):
-                        fitness = 10 ** 9
-            except Exception as e:
-                fitness = 10 ** 9
-                print(e, 'fitness eror meta')
-                # print('solution struct', initial_slns[i])
+            fitness = _legacy_get_fitness(
+                self._obj_fun, initial_slns[i],
+                multi=self.pf.get_objective_is_multi(), max_routine=2,
+            )
+            if not isinstance(fitness, dict):
+                exc = NumericalEstimationError(
+                    f"objective returned {type(fitness).__name__}, expected dict"
+                )
+                _legacy_record_failure(self._obj_fun, exc, initial_slns[i])
+                fitness = _legacy_failure_penalty(self._obj_fun, initial_slns[i])
+            if self.pf.get_objective_is_multi():
+                self.pf.add_Structs(fitness)
             print('the final fitness is', fitness)
             if self.pf.get_objective_is_multi():
                 initial_list.append((initial_slns[i], fitness))
@@ -717,24 +800,20 @@ class DifferentialEvolution(object):
                 else:
                     trial = self.crossover(mutated, self._population[j]['layout'], len(self._population[j]['layout']),
                                            self.cr)
-                try:
-                    obj_trial = self._obj_fun.get_fitness(trial, self.pf.get_objective_is_multi())
-                    if not self.pf.get_objective_is_multi():
-                        average_iteration += obj_trial[self._obj_fun._obj_1]
-                        try:
-
-                            logger(i, obj_trial, None, True, self.get_instance_name(), 1)
-                        except:
-                            pass
-                    else:
-                        try:
-                            logger(i, obj_trial, None, True, self.get_instance_name(), self.pf.get_objective_is_multi())
-                        except:    
-                            pass
-                except Exception as e:
-                    print('why is there an exception')
-                    print(e)
-                    continue
+                obj_trial = _legacy_get_fitness(
+                    self._obj_fun, trial, self.pf.get_objective_is_multi()
+                )
+                if not self.pf.get_objective_is_multi():
+                    average_iteration += obj_trial[self._obj_fun._obj_1]
+                    try:
+                        logger(i, obj_trial, None, True, self.get_instance_name(), 1)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        logger(i, obj_trial, None, True, self.get_instance_name(), self.pf.get_objective_is_multi())
+                    except Exception:
+                        pass
 
                 i += 1
                 if self.pf.get_objective_is_multi():
@@ -870,7 +949,10 @@ class DifferentialEvolution(object):
 
         for i in range(0, self._pop_size):
 
-            fitness = self._obj_fun.get_fitness(initial_slns[i], self.pf.get_objective_is_multi(), max_routine=2)
+            fitness = _legacy_get_fitness(
+                self._obj_fun, initial_slns[i],
+                self.pf.get_objective_is_multi(), max_routine=2,
+            )
 
             if i % 10 == 10:
                 print('evaluating initial sln', i)
@@ -1014,7 +1096,9 @@ class SimulatedAnnealing(object):
                 # print('the current struct is ' ,self.current_struct)
                 nbr_struct = self._get_neighbour(self.current_struct,
                                                  round(self._crossover_perc * len(self.current_struct)))
-                nbr_energy = self._obj_fun.get_fitness(nbr_struct, multi=self.pf.get_objective_is_multi())
+                nbr_energy = _legacy_get_fitness(
+                    self._obj_fun, nbr_struct, multi=self.pf.get_objective_is_multi()
+                )
 
                 # Acceptance Criteria
                 if random.uniform(0, 1) <= self.Energy_Acceptance_Criteria(nbr_energy, self._current_energy,
@@ -1060,7 +1144,10 @@ class SimulatedAnnealing(object):
             iterations_without_improvement += 1
         acceptance_rate = self.accept / iteration
         print('the acceptance rate is', acceptance_rate * 100, '%')
-        self._obj_fun.get_fitness(self.best_struct, multi=self.pf.get_objective_is_multi(), verbose=True)
+        _legacy_get_fitness(
+            self._obj_fun, self.best_struct,
+            multi=self.pf.get_objective_is_multi(), verbose=True,
+        )
         print('best', self.best_struct)
         output_step = list()
         output_energy = list()
@@ -1229,18 +1316,18 @@ class SimulatedAnnealing(object):
         print('number of initial solns', self._NUM_INITIAL_SLNS)
         for i in range(0, self._NUM_INITIAL_SLNS):
             print('evaluating initial sln', i)
-            try:
-                fitness = self._obj_fun.get_fitness(initial_slns[i], multi=self.pf.get_objective_is_multi(),
-                                                    max_routine=2)
-                if self.pf.get_objective_is_multi():
-                    self.pf.add_Structs(fitness)
-                else:
-                    if np.isnan(fitness[self._obj_fun._obj_1]):
-                        fitness = 10 ** 9
-            except Exception as e:
-                fitness = 10 ** 9
-                print(e, 'sa here co')
-                # print('solution struct', initial_slns[i])
+            fitness = _legacy_get_fitness(
+                self._obj_fun, initial_slns[i],
+                multi=self.pf.get_objective_is_multi(), max_routine=2,
+            )
+            if not isinstance(fitness, dict):
+                exc = NumericalEstimationError(
+                    f"objective returned {type(fitness).__name__}, expected dict"
+                )
+                _legacy_record_failure(self._obj_fun, exc, initial_slns[i])
+                fitness = _legacy_failure_penalty(self._obj_fun, initial_slns[i])
+            if self.pf.get_objective_is_multi():
+                self.pf.add_Structs(fitness)
             print('the final fitness is', fitness)
             if self.pf.get_objective_is_multi():
                 initial_list.append((initial_slns[i], fitness))
@@ -1498,12 +1585,11 @@ class HarmonySearch(object):
                     appear = self.does_it_appear(harmony)
 
             if self.pf.get_objective_is_multi():
-                fitness = self._obj_fun.get_fitness(harmony, multi=self.pf.get_objective_is_multi())
-
-
+                fitness = _legacy_get_fitness(
+                    self._obj_fun, harmony, multi=self.pf.get_objective_is_multi()
+                )
             else:
-
-                fitness = self._obj_fun.get_fitness(harmony)
+                fitness = _legacy_get_fitness(self._obj_fun, harmony)
 
             iterations_without_improvement = self._update_harmony_memory(harmony, fitness,
                                                                          iterations_without_improvement,
@@ -1585,7 +1671,7 @@ class HarmonySearch(object):
             # self._plot_harmony_history()
             iterations_for_plotting, incumbent_for_plotting, best_for_plotting = self._retrieve_results()
             print('best harmony', best_harmony)
-            self._obj_fun.get_fitness(best_harmony, verbose=True)
+            _legacy_get_fitness(self._obj_fun, best_harmony, verbose=True)
         if self.pf.get_objective_is_multi():
 
             self._pareto_harmony_memory = self.pf.pareto_run(self._pareto_harmony_memory)
@@ -1730,7 +1816,10 @@ class HarmonySearch(object):
 
         for i in range(0, self._obj_fun.get_hms()):
             # print(initial_harmonies[i])
-            fitness = self._obj_fun.get_fitness(initial_harmonies[i], self.pf.get_objective_is_multi(), max_routine=2)
+            fitness = _legacy_get_fitness(
+                self._obj_fun, initial_harmonies[i],
+                self.pf.get_objective_is_multi(), max_routine=2,
+            )
             # print(initial_harmonies[i])
             if self.pf.get_objective_is_multi():
 
@@ -2077,26 +2166,56 @@ class SparseEA_AGDS(object):
             pen[self.obj_2] = 10 ** 9
         return pen
 
+    def _record_objective_failure(self, exc, layout):
+        tracker = getattr(self._obj_fun, "failure_tracker", None)
+        if tracker is None:
+            evaluator = getattr(self._obj_fun, "evaluator", None)
+            tracker = get_failure_tracker(evaluator if evaluator is not None else self._obj_fun)
+        if tracker is not None:
+            try:
+                tracker.record(exc, fingerprint=failure_fingerprint(list(layout)))
+            except Exception:
+                pass
+
     def _evaluate(self, layout):
         try:
             fitness = self._obj_fun.get_fitness(
                 layout, multi=self._obj_fun.is_multi, max_routine=2)
-            if not isinstance(fitness, dict):
-                return self._penalty_struct(layout)
-            if self.obj_1 not in fitness or fitness[self.obj_1] is None \
-                    or (isinstance(fitness[self.obj_1], float) and np.isnan(fitness[self.obj_1])):
-                return self._penalty_struct(layout)
-            if 'layout' not in fitness:
-                fitness['layout'] = list(layout)
-            try:
-                self._sa_memory.append(self._obj_fun.Last_Sol)
-            except Exception:
-                pass
-            return fitness
-        except Exception as e:
+        except Exception as exc:
+            expected = expected_failure(
+                exc, context="SparseEA_AGDS evaluation"
+            )
+            if expected is None:
+                raise
+            self._record_objective_failure(expected, layout)
             if self.print_verbose:
-                print('agds fitness error', e)
+                print('agds fitness error', expected)
             return self._penalty_struct(layout)
+
+        if not isinstance(fitness, dict):
+            return self._penalty_struct(layout)
+        value = fitness.get(self.obj_1)
+        bad = value is None
+        if not bad:
+            try:
+                bad = not np.isfinite(float(value))
+            except (TypeError, ValueError):
+                raise
+        if bad:
+            self._record_objective_failure(
+                NumericalEstimationError(
+                    f"non-finite objective value returned by evaluator: {value!r}"
+                ),
+                layout,
+            )
+            return self._penalty_struct(layout)
+        if 'layout' not in fitness:
+            fitness['layout'] = list(layout)
+        try:
+            self._sa_memory.append(self._obj_fun.Last_Sol)
+        except Exception:
+            pass
+        return fitness
 
     def _obj_vector(self, struct):
         if self._obj_fun.is_multi:
@@ -2384,7 +2503,10 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
 
     def calculate_fitness(self, args):
         i, initial_slns = args
-        return self._obj_fun.get_fitness(initial_slns[i], self.pf.get_objective_is_multi(), max_routine=2)
+        return _legacy_get_fitness(
+            self._obj_fun, initial_slns[i],
+            self.pf.get_objective_is_multi(), max_routine=2,
+        )
 
     def run_hs_mp(self, initial_harmonies=None, mod_init=None):
         """
@@ -2537,7 +2659,7 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
             print('I Belive this falls over')
             print('best harmony', best_harmony)
             print('best_fitness,', best_fitness)
-            self._obj_fun.get_fitness(best_harmony, verbose=True)
+            _legacy_get_fitness(self._obj_fun, best_harmony, verbose=True)
         if self.pf.get_objective_is_multi():
 
             self._pareto_harmony_memory = self.pf.pareto_run(self._pareto_harmony_memory)
@@ -2667,7 +2789,10 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                 iterations_without_improvement += 1
         acceptance_rate = self.accept / iteration
         print('the acceptance rate is', acceptance_rate * 100, '%')
-        self._obj_fun.get_fitness(self.best_struct, multi=self.pf.get_objective_is_multi(), verbose=True)
+        _legacy_get_fitness(
+            self._obj_fun, self.best_struct,
+            multi=self.pf.get_objective_is_multi(), verbose=True,
+        )
         print('best', self.best_struct)
 
         return {'elapsed_time': elapsed_time, }

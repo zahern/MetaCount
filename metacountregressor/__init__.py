@@ -60,6 +60,12 @@ __all__ = [
     "boundary_lrt",
     "ExperimentBuilder",
     "StructureEvaluatorLC",
+    # Search failure classification and diagnostics
+    "InvalidSpecificationError",
+    "NumericalEstimationError",
+    "EnvironmentDependencyError",
+    "FailureRecord",
+    "SearchFailureTracker",
     # Experiment copilot / CLI
     "ExperimentCopilot",
     "OpenAICompatibleAdvisor",
@@ -284,6 +290,11 @@ _EXPORTS = {
     "CMFFamilySearchProblem": ("family_search", "CMFFamilySearchProblem"),
     "DurationSearchProblem": ("family_search", "DurationSearchProblem"),
     "ExperimentBuilder": ("experiment_package", "ExperimentBuilder"),
+    "InvalidSpecificationError": ("search_errors", "InvalidSpecificationError"),
+    "NumericalEstimationError": ("search_errors", "NumericalEstimationError"),
+    "EnvironmentDependencyError": ("search_errors", "EnvironmentDependencyError"),
+    "FailureRecord": ("search_errors", "FailureRecord"),
+    "SearchFailureTracker": ("search_errors", "SearchFailureTracker"),
     "LinearSearchProblem": ("family_search", "LinearSearchProblem"),
     "MultivariateSearchProblem": ("family_search", "MultivariateSearchProblem"),
     # Survival / hazard.  AFT_FAMILIES report time ratios (exp(beta)); the

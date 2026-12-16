@@ -9,6 +9,23 @@ import numpy as np
 import pandas as pd
 
 try:
+    from .search_errors import (
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        attach_failure_diagnostics,
+        failure_fingerprint,
+    )
+except ImportError:  # flat import fallback
+    from search_errors import (
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        attach_failure_diagnostics,
+        failure_fingerprint,
+    )
+
+try:
     from .cmf_package import CMFExperimentBuilder
     from .duration_main import (
         estimate_model,
@@ -115,6 +132,7 @@ class CMFMetaheuristicObjective:
         self._max_characteristics = len(self.baseline_vars) + len(self.local_vars)
         self._discrete_values = [[0, 1]] * self.get_num_parameters()
         self._cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        self.failure_tracker = SearchFailureTracker()
 
     def get_num_parameters(self) -> int:
         return 2 * (len(self.baseline_vars) + len(self.local_vars)) + 2
@@ -216,20 +234,44 @@ class CMFMetaheuristicObjective:
         # GA_CMF_AADT_JAX.evaluate_model returns (bic, std_info); the search
         # objective needs the scalar BIC and keeps the standard-error block
         # for downstream reporting.
-        score, std_info = evaluate_model(
-            vec,
-            self.df.rename(columns={"Y": "FREQ"}) if "FREQ" not in self.df.columns and "Y" in self.df.columns else self.df,
-            self.baseline_vars,
-            self.local_vars,
-            use_halton=decoded["use_halton"],
-            model=decoded["model"],
-            rand_baseline_all=decoded["rand_baseline_all"],
-            rand_local_all=decoded["rand_local_all"],
-            R=self.R,
-        )
+        try:
+            score, std_info = evaluate_model(
+                vec,
+                self.df.rename(columns={"Y": "FREQ"}) if "FREQ" not in self.df.columns and "Y" in self.df.columns else self.df,
+                self.baseline_vars,
+                self.local_vars,
+                use_halton=decoded["use_halton"],
+                model=decoded["model"],
+                rand_baseline_all=decoded["rand_baseline_all"],
+                rand_local_all=decoded["rand_local_all"],
+                R=self.R,
+            )
+            score = float(score)
+            if not np.isfinite(score):
+                raise NumericalEstimationError(
+                    f"non-finite BIC from CMF family fit (value={score!r})"
+                )
+        except Exception as exc:
+            expected = expected_failure(exc, context="CMF family search")
+            if expected is None:
+                raise
+            self.failure_tracker.record(
+                expected, fingerprint=failure_fingerprint(vec.tolist())
+            )
+            return {
+                "bic": 1e12,
+                "std_info": None,
+                "layout": vec.tolist(),
+                "fixed_fit": None,
+                "rdm_fit": None,
+                "rdm_cor_fit": None,
+                "zi_fit": None,
+                "family": "cmf",
+                **decoded,
+            }
 
         result = {
-            "bic": float(score),
+            "bic": score,
             "std_info": std_info,
             "layout": vec.tolist(),
             "fixed_fit": None,
@@ -589,6 +631,7 @@ class CMFFamilySearchProblem:
                 )
                 output["fit_result"] = fit_result
 
+            attach_failure_diagnostics(output, objective, summarize=True)
             return output
 
         if self.id_col is None:
@@ -863,6 +906,7 @@ class MultivariateCountObjective:
         self._dim = self.M * self.D + 2
         self._discrete_values = [[0, 1]] * self._dim
         self._cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        self.failure_tracker = SearchFailureTracker()
 
         # Legacy interface slots expected by some metaheuristic drivers
         self.is_multi = False
@@ -1017,6 +1061,7 @@ class MultivariateCountObjective:
 
         bic = 1e20
         aic = 1e20
+        failed = False
         try:
             try:
                 from .multivariate_count_regressor import fit_multivariate_activity_model
@@ -1036,7 +1081,24 @@ class MultivariateCountObjective:
             )
             bic = float(fit.bic)
             aic = float(fit.aic)
+            if not np.isfinite(bic):
+                raise NumericalEstimationError(
+                    f"non-finite BIC from multivariate fit (value={bic!r})"
+                )
         except Exception as exc:
+            expected = expected_failure(exc, context="multivariate family search")
+            if expected is None and isinstance(exc, RuntimeError):
+                expected = NumericalEstimationError(
+                    f"multivariate estimator failed: {exc}"
+                )
+            if expected is None:
+                raise
+            self.failure_tracker.record(
+                expected, fingerprint=failure_fingerprint(vec.tolist())
+            )
+            bic = 1e20
+            aic = 1e20
+            failed = True
             if self.verbose:
                 warnings.warn(
                     f"MultivariateCountObjective: fit failed for key={key}: {exc}",
@@ -1064,7 +1126,8 @@ class MultivariateCountObjective:
             # Store as JSON string so pandas logger never sees a list-of-lists
             "selected_per_activity": _json.dumps(decoded["selected_per_activity"]),
         }
-        self._cache[key] = result
+        if not failed:
+            self._cache[key] = result
         # SA driver reads Last_Sol immediately after get_fitness() returns;
         # must be the full fitness dict so pareto_run can index by string key.
         self.Last_Sol = result
@@ -1220,7 +1283,7 @@ class MultivariateSearchProblem:
             if cached is not None:
                 best_bic = float(cached.get("bic", 1e20))
 
-        return {
+        result = {
             "driver":              "metaheuristic",
             "algorithm":           algo,
             "family":              "multivariate",
@@ -1233,3 +1296,5 @@ class MultivariateSearchProblem:
                 "covariate_cols": self.covariate_cols,
             },
         }
+        attach_failure_diagnostics(result, objective, summarize=True)
+        return result

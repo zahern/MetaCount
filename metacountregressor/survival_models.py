@@ -49,10 +49,23 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-import jax
-import jax.numpy as jnp
-import jax.scipy as jsp
-from jaxopt import LBFGS
+try:
+    from .search_errors import expected_failure
+except ImportError:  # flat import fallback
+    from search_errors import expected_failure
+
+try:
+    import jax
+    import jax.numpy as jnp
+    import jax.scipy as jsp
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
+try:
+    from jaxopt import LBFGS
+except (ImportError, OSError) as _jaxopt_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jaxopt_exc, context="loading jaxopt", dependency="jaxopt")
+    raise
 
 try:
     from ._jax_config import configure_jax
