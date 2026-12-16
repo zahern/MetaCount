@@ -239,6 +239,15 @@ __all__ = [
     "AFT_FAMILIES",
     "PH_FAMILIES",
     "ALL_SURVIVAL_FAMILIES",
+    # Deterministic validation folds
+    "Fold",
+    "ValidationFolds",
+    "make_folds",
+    # Nested selection, fit and predict
+    "CountModelCandidate",
+    "NestedFoldFit",
+    "NestedValidationResult",
+    "nested_select_fit_predict",
 ]
 
 _EXPORTS = {
@@ -323,6 +332,15 @@ _EXPORTS = {
     "extract_summary": ("experiment_package", "extract_summary"),
     "extract_search_best": ("experiment_package", "extract_search_best"),
     "compare_models": ("experiment_package", "compare_models"),
+    # Validation folds
+    "Fold": ("validation", "Fold"),
+    "ValidationFolds": ("validation", "ValidationFolds"),
+    "make_folds": ("validation", "make_folds"),
+    # Nested selection, fit and predict
+    "CountModelCandidate": ("nested_validation", "CountModelCandidate"),
+    "NestedFoldFit": ("nested_validation", "NestedFoldFit"),
+    "NestedValidationResult": ("nested_validation", "NestedValidationResult"),
+    "nested_select_fit_predict": ("nested_validation", "nested_select_fit_predict"),
     # Synthetic data generation
     "make_synthetic_count_data": ("experiment_package", "make_synthetic_count_data"),
     # Fit inspection

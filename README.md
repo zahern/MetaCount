@@ -382,6 +382,7 @@ Extended walkthroughs:
 | Batch and HPC deep dive | Markdown | [Tutorial_Batch.md](https://github.com/zahern/MetaCount/blob/main/Tutorial_Batch.md) |
 | Hierarchical CMF tutorial | Python script | [manual_hierarchical_cmf_tutorial.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/manual_hierarchical_cmf_tutorial.py) |
 | Hierarchical CMF narrative guide | Markdown | [TUTORIAL_HIERARCHICAL_CMF.md](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/TUTORIAL_HIERARCHICAL_CMF.md) |
+| Grouped-fold nested model search | Python script | [grouped_fold_model_search.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/grouped_fold_model_search.py) |
 | CMF versus count for a non-technical audience | Notebook | [cmf_vs_count_general_audience.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_general_audience.ipynb) |
 | CMF versus count slide deck | Markdown | [cmf_vs_count_comparison_slides.md](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_comparison_slides.md) |
 
@@ -461,6 +462,50 @@ builder.describe()
 
 For a first run, keep the search small: `default_roles=[0, 1, 2]`, `R=50`,
 `max_iter=20`. Refit the winner with a larger `R` for final standard errors.
+
+### Validation and nested selection
+
+```python
+from metacountregressor import (
+    CountModelCandidate,
+    make_folds,
+    nested_select_fit_predict,
+)
+
+folds = make_folds(
+    df, groups=df['spatial_block'], n_splits=10, random_state=42,
+)
+candidates = (
+    CountModelCandidate('main', ('speed_kmh', 'curves_per_km')),
+    CountModelCandidate(
+        'main_nb', ('speed_kmh', 'curves_per_km'), family='nb',
+    ),
+)
+result = nested_select_fit_predict(
+    df, 'crashes',
+    candidates=candidates,
+    folds=folds,
+    groups=df['spatial_block'],
+    inner_splits=5,
+    offset='log_exposure',
+    random_state=42,
+)
+result.selection_counts      # winning candidates across outer folds
+result.predictions           # held-out mean per row, row labels kept
+result.logpmf                # held-out log PMF per row
+result.fits[0].dispersion_parameterisation
+```
+
+`make_folds` accepts explicit fold IDs, train/test row IDs, groups, or
+seeded random folds. The nested workflow fits transforms on outer-train
+rows only, cross-fits generated features on inner folds, and reads the
+test response only after the test predictions are made. It supports
+Poisson and NB2 here. `result.fits` records fit diagnostics and metadata
+such as family, dispersion, offset, convergence, seed and package
+version.
+
+The grouped-fold example runs a full search with no test outcome access:
+[grouped_fold_model_search.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/grouped_fold_model_search.py).
 
 ### ExperimentBuilder API
 
