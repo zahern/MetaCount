@@ -491,10 +491,10 @@ def test_de_hs_parallel_search_merges_failure_counts(
     assert result["failure_diagnostics"]["total_failures"] == 8
     assert len(result["failures"]) == 1
     record = result["failures"][0]
-    assert record.category == "numerical_estimation"
-    assert record.exception_type == "NumericalEstimationError"
-    assert record.short_message == "optimizer did not converge"
-    assert record.count == 8
+    assert record["category"] == "numerical_estimation"
+    assert record["exception_type"] == "NumericalEstimationError"
+    assert record["short_message"] == "optimizer did not converge"
+    assert record["count"] == 8
     assert ev.failure_tracker.counts().get("numerical_estimation") == 8
     assert ev.cache == {}
 

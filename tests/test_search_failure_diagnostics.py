@@ -101,7 +101,7 @@ def test_attach_failure_diagnostics_puts_category_counts_in_result():
     }
 
 
-def test_failure_record_rejects_removed_constructor_aliases():
+def test_failure_record_rejects_removed_aliases_and_mapping_access():
     record = FailureRecord(
         category="numerical_estimation",
         exception_type="NumericalEstimationError",
@@ -111,6 +111,8 @@ def test_failure_record_rejects_removed_constructor_aliases():
     )
     assert record.fingerprint == "123"
     assert record.count == 2
+    for removed in ("message", "exception", "get", "__getitem__"):
+        assert not hasattr(record, removed)
     with pytest.raises(TypeError):
         FailureRecord(category="numerical_estimation", message="bad fit")
 

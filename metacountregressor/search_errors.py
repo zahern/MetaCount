@@ -128,22 +128,6 @@ class FailureRecord:
         """Alias for :attr:`fingerprint` (effective-spec fingerprint if known)."""
         return self.fingerprint
 
-    @property
-    def message(self) -> str:
-        return self.short_message
-
-    @property
-    def exception(self) -> str:
-        return self.exception_type
-
-    # Mapping-style access keeps diagnostics friendly to JSON/dict consumers
-    # while attribute access remains available for structured use.
-    def __getitem__(self, key: str) -> Any:
-        return self.to_dict()[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.to_dict().get(key, default)
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "category": self.category,
@@ -979,13 +963,14 @@ def attach_failure_diagnostics(
     if summarize:
         for tr in collected:
             tr.summarize(stream=stream, print_summary=True)
+    failure_dicts = [rec.to_dict() for rec in record_objs]
     diagnostics = {
         "failure_counts": counts,
-        "failures": [rec.to_dict() for rec in record_objs],
+        "failures": failure_dicts,
         "total_failures": total,
         "summary": [ln for tr in collected for ln in tr.summary_lines()],
     }
     result["failure_counts"] = counts
-    result["failures"] = record_objs
+    result["failures"] = failure_dicts
     result["failure_diagnostics"] = diagnostics
     return result
