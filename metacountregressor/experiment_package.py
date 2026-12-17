@@ -1726,13 +1726,23 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
     # ── Build helper maps ─────────────────────────────────────────────
     var_names    = self.evaluator.vars
     active_idx   = [i for i in range(D) if roles[i] != 0]
-    banned_vars  = getattr(self.evaluator, "_banned_variables", set())
     force_inc    = getattr(self.evaluator, "_force_included_vars", set())
+    banned_vars  = getattr(self.evaluator, "_banned_variables", set()) - force_inc
+    allowed_map  = self.evaluator.allowed_roles
+    non_zero_roles = {
+        i: [r for r in allowed_map.get(var_names[i], [0]) if r != 0]
+        for i in range(D)
+    }
+    droppable_active = [
+        i for i in active_idx
+        if 0 in allowed_map.get(var_names[i], [0])
+    ]
     excluded_idx = [
         i for i in range(D)
-        if roles[i] == 0 and var_names[i] not in (banned_vars - force_inc)
+        if roles[i] == 0
+        and var_names[i] not in banned_vars
+        and non_zero_roles[i]
     ]
-    allowed_map  = self.evaluator.allowed_roles
     has_lc       = getattr(self.evaluator, "max_latent_classes", 1) > 1
 
     # ── Move-type weights ─────────────────────────────────────────────
@@ -1762,26 +1772,19 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
         # ── FORWARD SELECTION ─────────────────────────────────────
         if move == "forward" and excluded_idx:
             i = np.random.choice(excluded_idx)
-            allowed = allowed_map.get(var_names[i], [0])
-            non_zero = [r for r in allowed if r != 0]
-            if non_zero:
-                neighbor[i] = np.random.choice(non_zero)
-            else:
-                neighbor[i] = 1  # default to fixed
+            neighbor[i] = np.random.choice(non_zero_roles[i])
 
         # ── BACKWARD ELIMINATION ──────────────────────────────────
-        elif move == "backward" and active_idx:
-            i = np.random.choice(active_idx)
+        elif move == "backward" and droppable_active:
+            i = np.random.choice(droppable_active)
             neighbor[i] = 0
 
         # ── STEPWISE SWAP ─────────────────────────────────────────
-        elif move == "stepwise" and active_idx and excluded_idx:
-            i_out = np.random.choice(active_idx)
+        elif move == "stepwise" and droppable_active and excluded_idx:
+            i_out = np.random.choice(droppable_active)
             i_in  = np.random.choice(excluded_idx)
             neighbor[i_out] = 0
-            allowed_in = allowed_map.get(var_names[i_in], [0])
-            non_zero_in = [r for r in allowed_in if r != 0]
-            neighbor[i_in] = np.random.choice(non_zero_in) if non_zero_in else 1
+            neighbor[i_in] = np.random.choice(non_zero_roles[i_in])
 
         # ── ROLE PROMOTION (upgrade complexity) ───────────────────
         elif move == "promote" and active_idx:
@@ -1849,9 +1852,13 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
             step = np.random.choice([-1, 1])
             neighbor[lc_idx] = int(np.clip(int(neighbor[lc_idx]) + step, 0, max_code))
             # When stepping to LC=1, clear membership roles (7,8) and het-var (9)
+            # unless role 0 is not allowed for that variable.
             if neighbor[lc_idx] == 0:
                 for i in range(D):
-                    if int(neighbor[i]) in (7, 8, 9):
+                    if (
+                        int(neighbor[i]) in (7, 8, 9)
+                        and 0 in allowed_map.get(var_names[i], [0])
+                    ):
                         neighbor[i] = 0
             # When stepping from LC=1 to LC>=2, also randomise class masks
             if neighbor[lc_idx] > 0 and has_lc and len(neighbor) > 2 * D + 2:
@@ -1861,16 +1868,14 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
 
         # ── HETEROGENEITY IN VARIANCES (role 9) ─────────────────
         elif move == "het_var":
-            # Toggle or assign role 9
-            # Can add het-var to variables that are random-capable (allowed roles include 2,3,4)
-            random_capable = [i for i in range(D)
-                              if 9 in allowed_map.get(var_names[i], []) and
-                              any(r in allowed_map.get(var_names[i], []) for r in (2, 3, 4))]
-            # Can also add het-var to excluded variables that could become random
-            excluded_het = [i for i in excluded_idx
-                            if 9 in allowed_map.get(var_names[i], []) and
-                            any(r in allowed_map.get(var_names[i], []) for r in (2, 3, 4))]
-            candidates = random_capable + excluded_het
+            # Toggle or assign role 9 on non-banned variables that are
+            # random-capable (allowed roles include 2, 3 or 4).
+            candidates = [
+                i for i in range(D)
+                if var_names[i] not in banned_vars
+                and 9 in allowed_map.get(var_names[i], [])
+                and any(r in allowed_map.get(var_names[i], []) for r in (2, 3, 4))
+            ]
             if candidates:
                 i = np.random.choice(candidates)
                 if int(neighbor[i]) == 9:
@@ -1931,10 +1936,16 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
         n_roles = neighbor[:D]
         active_now = np.sum(n_roles != 0)
         if active_now < min_active:
-            zeros = np.where(n_roles == 0)[0]
-            if len(zeros) > 0:
+            eligible_zeros = [
+                j for j in range(D)
+                if int(neighbor[j]) == 0
+                and non_zero_roles[j]
+                and var_names[j] not in banned_vars
+            ]
+            need = min(min_active - active_now, len(eligible_zeros))
+            if need > 0:
                 activate = np.random.choice(
-                    zeros, size=min_active - active_now, replace=False
+                    eligible_zeros, size=need, replace=False
                 )
                 for j in activate:
                     neighbor[j] = self.sample_allowed_role(j, force_active=True)
@@ -1943,35 +1954,58 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
         if has_lc and len(neighbor) > 2 * D + 1:
             if int(neighbor[2 * D + 1]) == 0:
                 for i in range(D):
-                    if int(neighbor[i]) in (7, 8, 9):
+                    if (
+                        int(neighbor[i]) in (7, 8, 9)
+                        and 0 in allowed_map.get(var_names[i], [0])
+                    ):
                         neighbor[i] = 0
 
         neighbor = self.repair(neighbor)
+        if self.evaluator.build_spec(neighbor) is None:
+            continue
         if self.is_same(neighbor, solution):
             continue
         return neighbor
 
-    # Fallback — always return something different
+    # Fallback — return a valid neighbor, even if it stays the same.
     neighbor = solution.copy()
-    if len(active_idx) > 0 and len(excluded_idx) > 0:
-        # Swap one active for one excluded
-        neighbor[np.random.choice(active_idx)] = 0
+    # A role change to 0 is allowed only if it stays above min_active.
+    keep_active = len(active_idx) > min_active
+    toggle_options = {}
+    for i in active_idx:
+        options = [
+            r for r in allowed_map.get(var_names[i], [0])
+            if r != int(neighbor[i]) and (r != 0 or keep_active)
+        ]
+        if options:
+            toggle_options[i] = options
+
+    if droppable_active and excluded_idx:
+        # Swap one droppable active for one excluded.
+        neighbor[np.random.choice(droppable_active)] = 0
         in_idx = np.random.choice(excluded_idx)
-        allowed = allowed_map.get(var_names[in_idx], [0])
-        non_zero = [r for r in allowed if r != 0]
-        neighbor[in_idx] = np.random.choice(non_zero) if non_zero else 1
-    elif len(active_idx) >= 2:
-        # Toggle the role of one active variable
-        i = np.random.choice(active_idx)
-        allowed = allowed_map.get(var_names[i], range(10))
-        old = int(neighbor[i])
-        possible = [r for r in allowed if r != old]
-        neighbor[i] = np.random.choice(possible) if possible else 0
-    else:
-        # Activate at least min_active
-        zero_idx = np.where(neighbor[:D] == 0)[0]
-        activate = np.random.choice(zero_idx, size=min_active, replace=False)
-        neighbor[activate] = np.random.randint(1, 10, size=len(activate))
+        neighbor[in_idx] = np.random.choice(non_zero_roles[in_idx])
+    elif toggle_options:
+        # Toggle the role of one active variable to an allowed alternative.
+        i = np.random.choice(list(toggle_options))
+        neighbor[i] = np.random.choice(toggle_options[i])
+    elif excluded_idx:
+        # Activate variables that have a non-zero role available.
+        n_activate = min(
+            max(min_active - len(active_idx), 1),
+            len(excluded_idx),
+        )
+        activate = np.random.choice(
+            excluded_idx, size=n_activate, replace=False
+        )
+        for i in activate:
+            i = int(i)
+            neighbor[i] = np.random.choice(non_zero_roles[i])
+
+    # Keep the fallback valid if repair or constraints reject the change.
+    neighbor = self.repair(neighbor)
+    if self.evaluator.build_spec(neighbor) is None:
+        return solution.copy()
     return neighbor
 
 
