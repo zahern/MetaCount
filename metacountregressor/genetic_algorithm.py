@@ -394,14 +394,10 @@ class GeneticAlgorithmSearch:
         child = parent_a.copy()
 
         D = self.dim_core
-        if D > 2:
+        if D >= 2:
             cuts = sorted(self._rng.choice(np.arange(1, D), size=2, replace=False))
             lo, hi = int(cuts[0]), int(cuts[1])
             child[lo:hi] = parent_b[lo:hi]
-        elif D == 2:
-            # A single legal cut point: swap the second role (and its
-            # trailing genes) from parent B.  ``choice(..., 2)`` would fail.
-            child[1:] = parent_b[1:]
 
         # Per-variable auxiliary genes follow the role gene they belong to.
         aux_lo = D

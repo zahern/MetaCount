@@ -15,6 +15,7 @@ from metacountregressor.search_errors import (
     InvalidSpecificationError,
     NumericalEstimationError,
     SearchFailureTracker,
+    check_optimizer_convergence,
     evaluate_safely,
     translate_estimation_exception,
     validate_specification,
@@ -215,6 +216,161 @@ def test_count_model_fit_validates_nonfinite_and_nonconvergence(monkeypatch):
     model.objective = lambda p: float("nan")
     with pytest.raises(NumericalEstimationError, match="non-finite"):
         model.fit(use_prefit=False)
+
+
+@pytest.mark.parametrize(
+    "error_kwargs",
+    [{}, {"error": None}],
+)
+def test_optimizer_convergence_check_handles_missing_gradient_norm(
+    error_kwargs,
+):
+    state = SimpleNamespace(success=True, iter_num=500, **error_kwargs)
+    check_optimizer_convergence(
+        SimpleNamespace(state=state),
+        maxiter=500,
+        tol=1e-3,
+        context="test fit",
+    )
+
+
+@pytest.mark.parametrize(
+    "success, error, iter_num, match",
+    [
+        (False, 0.0, 10, "reported non-convergence"),
+        (True, 5.0, 500, "reached max iterations"),
+        (True, float("nan"), 10, "non-finite optimizer gradient norm"),
+    ],
+)
+def test_lc_polish_detects_nonconvergence(
+    monkeypatch, success, error, iter_num, match
+):
+    import metacountregressor.experiment_package as experiment_package
+
+    builder = ExperimentBuilder(
+        df=_toy(), id_col="ID", y_col="Y", offset_col="OFFSET"
+    )
+    c = ModelConstraints()
+    c.set_roles("AADT", [0, 1])
+    c.set_roles("X", [0, 1])
+    c.force_include("AADT")
+    ev = builder.build_evaluator(
+        variables=["AADT", "X"],
+        constraints=c,
+        default_roles=[0, 1],
+        max_latent_classes=2,
+        R=20,
+    )
+    # roles [AADT fixed, X fixed] + dists + dispersion + lc_code=1 (2 classes)
+    decision = np.array([1, 1, 0, 0, 0, 1], dtype=int)
+    assert ev.build_spec(decision)["latent_classes"] == 2
+
+    def fake_fit(self, *args, **kwargs):
+        return SimpleNamespace(
+            params=np.zeros(self.param_index["total_params"])
+        )
+
+    monkeypatch.setattr(CountModel, "fit", fake_fit)
+
+    def fake_seed(theta_1, data, spec_1, C, K_base, rng=None, class_K_base=None):
+        sizes = class_K_base or [K_base] * C
+        return [np.zeros(int(k)) for k in sizes]
+
+    monkeypatch.setattr(
+        experiment_package, "_seed_classes_from_clusters", fake_seed
+    )
+
+    def fake_fit_em(init_params, *args, **kwargs):
+        return np.asarray(init_params, dtype=float)
+
+    monkeypatch.setattr(experiment_package, "fit_em", fake_fit_em)
+
+    class FakeLBFGS:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, params):
+            return SimpleNamespace(
+                params=np.asarray(params),
+                state=SimpleNamespace(
+                    success=success, error=error, iter_num=iter_num
+                ),
+            )
+
+    monkeypatch.setattr(experiment_package, "LBFGS", FakeLBFGS)
+
+    with pytest.raises(NumericalEstimationError, match=match):
+        ev.fitness(decision)
+
+
+@pytest.mark.parametrize(
+    "success, error, iter_num, objective_value, match",
+    [
+        (False, 0.0, 10, 1.0, "reported non-convergence"),
+        (True, 5.0, 1500, 1.0, "reached max iterations"),
+        (True, float("nan"), 10, 1.0, "non-finite optimizer gradient norm"),
+        (True, 0.0, 10, float("nan"), "non-finite log-likelihood"),
+    ],
+)
+def test_survival_fit_detects_nonconvergence(
+    monkeypatch, success, error, iter_num, objective_value, match
+):
+    import metacountregressor.survival_models as survival_models
+    from metacountregressor.survival_models import (
+        SurvivalModel,
+        _build_survival_data_simple,
+    )
+
+    df = pd.DataFrame(
+        {
+            "ID": ["a", "b", "c", "d"],
+            "dur": [1.0, 2.0, 3.0, 4.0],
+            "evt": [1, 1, 0, 1],
+            "x": [0.1, 0.2, 0.3, 0.4],
+        }
+    )
+    data, spec = _build_survival_data_simple(
+        df=df,
+        id_col="ID",
+        duration_col="dur",
+        event_col="evt",
+        fixed_cols=["x"],
+        random_ind_cols=[],
+        random_cor_cols=[],
+        hetro_cols=[],
+        R=4,
+        family="lognormal",
+    )
+
+    class FakeLBFGS:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, params):
+            return SimpleNamespace(
+                params=np.asarray(params),
+                state=SimpleNamespace(
+                    success=success,
+                    error=error,
+                    iter_num=iter_num,
+                    value=1.0,
+                ),
+            )
+
+    monkeypatch.setattr(survival_models, "LBFGS", FakeLBFGS)
+    monkeypatch.setattr(survival_models.jax, "jit", lambda fn: fn)
+
+    model = SurvivalModel(
+        spec=spec,
+        data=data,
+        family="lognormal",
+        maxiter=1500,
+        n_restarts=1,
+    )
+    model._objective = lambda p: objective_value
+
+    with pytest.raises(NumericalEstimationError, match=match):
+        model.fit()
 
 
 class _FakeEvaluator:

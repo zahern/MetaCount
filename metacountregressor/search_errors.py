@@ -41,6 +41,7 @@ __all__ = [
     "invalid_error_from",
     "translate_estimation_exception",
     "expected_failure",
+    "check_optimizer_convergence",
     "validate_specification",
     "failure_fingerprint",
     "candidate_fingerprint",
@@ -409,6 +410,65 @@ def expected_failure(
             translated = translated.with_traceback(exc.__traceback__)
         return translated
     return None
+
+
+def check_optimizer_convergence(
+    result: Any,
+    *,
+    maxiter: int,
+    tol: float,
+    context: str,
+    subject: Optional[str] = None,
+    check_maxiter: bool = True,
+) -> None:
+    """Raise ``NumericalEstimationError`` for a non-converged optimizer state.
+
+    The rule is shared by count, latent-class and survival fits: reject a
+    non-finite gradient norm, an explicit ``success=False``, and an
+    iteration-limit stop whose gradient norm is still above
+    ``max(tol * 10, 1.0)``.
+    """
+    state = getattr(result, "state", None)
+    if state is None:
+        return
+    subject = subject or "optimizer"
+
+    err = getattr(state, "error", None)
+    err_val = None
+    if err is not None:
+        try:
+            import numpy as _np
+        except Exception:  # pragma: no cover
+            _np = None
+        if _np is not None:
+            try:
+                err_arr = _np.asarray(err, dtype=float).reshape(-1)
+                err_val = float(err_arr[0]) if err_arr.size else None
+            except Exception:
+                err_val = None
+        if err_val is not None and not bool(_np.isfinite(err_val)):
+            raise NumericalEstimationError(
+                f"non-finite optimizer gradient norm after {context}"
+            )
+
+    success = getattr(state, "success", None)
+    if success is not None and not bool(success):
+        raise NumericalEstimationError(
+            f"{subject} reported non-convergence (success=False)"
+        )
+
+    iter_num = getattr(state, "iter_num", None)
+    if (
+        check_maxiter
+        and iter_num is not None
+        and err_val is not None
+        and int(iter_num) >= int(maxiter)
+        and err_val > max(float(tol) * 10.0, 1.0)
+    ):
+        raise NumericalEstimationError(
+            f"{subject} reached max iterations ({iter_num}) without convergence; "
+            f"gradient norm={err_val:.3g}"
+        )
 
 
 def validate_specification(

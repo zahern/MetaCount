@@ -379,6 +379,7 @@ try:
         InvalidSpecificationError,
         NumericalEstimationError,
         expected_failure,
+        check_optimizer_convergence,
         validate_specification,
         evaluate_safely,
         attach_failure_diagnostics,
@@ -389,6 +390,7 @@ except ImportError:  # flat import fallback
         InvalidSpecificationError,
         NumericalEstimationError,
         expected_failure,
+        check_optimizer_convergence,
         validate_specification,
         evaluate_safely,
         attach_failure_diagnostics,
@@ -1525,9 +1527,12 @@ class StructureEvaluatorLC(StructureEvaluator):
                         raise
 
                 # Step 4 — MLE polish (JAX-native optimizer with L2 penalty)
+                polish_maxiter = 500
+                polish_tol = 1e-3
                 polish = LBFGS(
                     fun=lambda p: mixed_model_loglik_reg(p, data_train, spec_c),
-                    maxiter=500,
+                    maxiter=polish_maxiter,
+                    tol=polish_tol,
                 )
                 try:
                     result_c = run_with_oom_recovery(
@@ -1541,23 +1546,13 @@ class StructureEvaluatorLC(StructureEvaluator):
                         raise _expected from _polish_exc
                     raise
                 params_c = np.array(result_c.params)
-                state_c = getattr(result_c, "state", None)
-                if state_c is not None:
-                    err_c = getattr(state_c, "error", None)
-                    if err_c is not None:
-                        try:
-                            err_val = float(np.asarray(err_c, dtype=float).reshape(-1)[0])
-                        except Exception:
-                            err_val = None
-                        if err_val is not None and not np.isfinite(err_val):
-                            raise NumericalEstimationError(
-                                "non-finite optimizer gradient norm after LC polish"
-                            )
-                    success_c = getattr(state_c, "success", None)
-                    if success_c is not None and not bool(success_c):
-                        raise NumericalEstimationError(
-                            "LC polish optimizer reported non-convergence"
-                        )
+                check_optimizer_convergence(
+                    result_c,
+                    maxiter=polish_maxiter,
+                    tol=polish_tol,
+                    context="LC polish",
+                    subject="LC polish optimizer",
+                )
                 try:
                     ll = -float(mixed_model_loglik(params_c, data_train, spec_c))  # unregularised LL
                 except Exception as _ll_exc:
@@ -2861,11 +2856,20 @@ class ExperimentBuilder:
                         de_report_lc["seed_obj"] = None
                     de_report["latent_class_attempts"].append(de_report_lc)
 
+                    manual_polish_tol = 1e-3
                     polish = LBFGS(
                         fun=lambda p: mixed_model_loglik(p, data, spec_c),
                         maxiter=polish_maxiter,
+                        tol=manual_polish_tol,
                     )
                     candidate = polish.run(jnp.array(polish_seed))
+                    check_optimizer_convergence(
+                        candidate,
+                        maxiter=polish_maxiter,
+                        tol=manual_polish_tol,
+                        context="manual latent-class polish",
+                        subject="manual latent-class polish optimizer",
+                    )
 
                     params_np = np.asarray(candidate.params)
                     value = float(mixed_model_loglik(jnp.array(params_np), data, spec_c))

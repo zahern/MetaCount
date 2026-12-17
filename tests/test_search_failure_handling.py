@@ -32,17 +32,21 @@ def _toy(n=240, seed=0):
     )
 
 
-def _evaluator(df=None, seed=0):
+def _evaluator(df=None, seed=0, n_vars=2):
     df = _toy(seed=seed) if df is None else df
+    if n_vars == 3 and "Z" not in df.columns:
+        rng = np.random.default_rng(seed + 1000)
+        df = df.assign(Z=rng.normal(size=len(df)))
+    variables = ["AADT", "X", "Z"][:n_vars]
     builder = ExperimentBuilder(
         df=df, id_col="ID", y_col="Y", offset_col="OFFSET"
     )
     c = ModelConstraints()
-    c.set_roles("AADT", [0, 1])
-    c.set_roles("X", [0, 1])
+    for var in variables:
+        c.set_roles(var, [0, 1])
     c.force_include("AADT")
     ev = builder.build_evaluator(
-        variables=["AADT", "X"],
+        variables=variables,
         constraints=c,
         default_roles=[0, 1],
         max_latent_classes=1,
@@ -179,7 +183,9 @@ def test_valid_fixed_seed_search_is_unchanged_and_has_no_failures():
 
 
 def test_ga_search_records_numerical_failure_and_continues(monkeypatch):
-    builder, ev = _evaluator(seed=2)
+    from metacountregressor.genetic_algorithm import MultiStartGA
+
+    _, ev = _evaluator(seed=2, n_vars=3)
     original_fit = CountModel.fit
     calls = {"n": 0}
 
@@ -191,19 +197,21 @@ def test_ga_search_records_numerical_failure_and_continues(monkeypatch):
 
     monkeypatch.setattr(CountModel, "fit", flaky_fit)
 
-    result = builder.run(
-        ev,
-        algo="ga",
-        max_iter=1,
-        population_size=4,
+    solver = MultiStartGA(
+        evaluator=ev,
+        dimension=2 * len(ev.vars) + 1,
         n_starts=1,
-        seed=0,
-        refit=False,
+        population_size=4,
+        max_iter=1,
+        min_active=3,
     )
+    solutions, scores = solver.optimize()
+    result = solver.results[0]
 
     assert calls["n"] >= 2
     assert np.isfinite(result["best_score"])
     assert result["best_score"] < 1e12
+    assert np.isclose(float(np.min(scores)), result["best_score"])
     assert result["failure_counts"].get("numerical_estimation", 0) >= 1
     assert all(
         f["category"] == "numerical_estimation" for f in result["failures"]

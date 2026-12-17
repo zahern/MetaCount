@@ -4,6 +4,7 @@ try:
         NumericalEstimationError,
         SearchFailureTracker,
         expected_failure,
+        check_optimizer_convergence,
         validate_specification,
         evaluate_safely,
         attach_failure_diagnostics,
@@ -15,6 +16,7 @@ except ImportError:  # flat import (script run from inside the package dir)
         NumericalEstimationError,
         SearchFailureTracker,
         expected_failure,
+        check_optimizer_convergence,
         validate_specification,
         evaluate_safely,
         attach_failure_diagnostics,
@@ -5389,37 +5391,14 @@ class CountModel:
                 f"non-finite log-likelihood after fit (value={final_obj!r})"
             )
 
-        state = getattr(result, "state", None)
-        if state is not None:
-            err = getattr(state, "error", None)
-            err_val = None
-            if err is not None:
-                try:
-                    err_arr = np.asarray(err, dtype=float).reshape(-1)
-                    err_val = float(err_arr[0]) if err_arr.size else None
-                except Exception:
-                    err_val = None
-                if err_val is not None and not np.isfinite(err_val):
-                    raise NumericalEstimationError(
-                        "non-finite optimizer gradient norm after fit"
-                    )
-            success = getattr(state, "success", None)
-            if success is not None and not bool(success):
-                raise NumericalEstimationError(
-                    "optimizer reported non-convergence (success=False)"
-                )
-            iter_num = getattr(state, "iter_num", None)
-            if (
-                iter_num is not None
-                and not getattr(self, "_use_slsqp", False)
-                and err_val is not None
-                and int(iter_num) >= int(lbfgs_maxiter)
-                and err_val > max(float(lbfgs_tol) * 10.0, 1.0)
-            ):
-                raise NumericalEstimationError(
-                    f"optimizer reached max iterations ({iter_num}) without convergence; "
-                    f"gradient norm={err_val:.3g}"
-                )
+        check_optimizer_convergence(
+            result,
+            maxiter=lbfgs_maxiter,
+            tol=lbfgs_tol,
+            context="fit",
+            subject="optimizer",
+            check_maxiter=not getattr(self, "_use_slsqp", False),
+        )
 
         try:
             self.last_de_report["final_obj"] = final_obj
@@ -6520,7 +6499,7 @@ def decode_best_solution(best_solution, evaluator):
         dist = None
         if var in evaluator.allowed_distributions:
             allowed = evaluator.allowed_distributions[var]
-            dist = allowed[int(dists[i]) % len(allowed)]
+            dist = allowed[dists[i] % len(allowed)]
 
         # ASCII arrow: a cp1252 console cannot encode U+2192 and would raise
         # UnicodeEncodeError here, turning a successful search into a crash.
