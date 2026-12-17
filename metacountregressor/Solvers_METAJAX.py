@@ -83,6 +83,7 @@ from joblib import Parallel, delayed
 
 
 import pickle
+import traceback
 
 
 import numpy as np
@@ -1570,8 +1571,20 @@ class NSGA2Engine:
     @staticmethod
     def _evaluate_worker(evaluator, decision):
         tracker = SearchFailureTracker()
-        score = evaluate_safely(evaluator, decision, tracker=tracker)
-        return score, tracker.diagnostics()["failures"]
+        try:
+            score = evaluate_safely(evaluator, decision, tracker=tracker)
+        except Exception as exc:
+            # Return unexpected errors as data so the parent can merge every
+            # completed worker's failure records before re-raising.  The rest
+            # of this generation finishes; the search stops before the next.
+            worker_tb = traceback.format_exc()
+            try:
+                pickle.dumps(exc)
+                packed = exc
+            except Exception:
+                packed = RuntimeError(f"{type(exc).__name__}: {exc}")
+            return None, tracker.diagnostics()["failures"], (packed, worker_tb)
+        return score, tracker.diagnostics()["failures"], None
 
     def evaluate_population(self, pop):
 
@@ -1587,10 +1600,25 @@ class NSGA2Engine:
             for ind in pop
         )
         scores = []
-        for score, failures in results:
+        worker_error = None
+        for score, failures, error in results:
             if tracker is not None and failures:
                 tracker.merge_records(failures)
+            if error is not None:
+                if worker_error is None:
+                    worker_error = error
+                continue
             scores.append(score)
+        if worker_error is not None:
+            exc, worker_tb = worker_error
+            note = f"Remote worker traceback:\n{worker_tb}"
+            if hasattr(exc, "add_note"):
+                exc.add_note(note)
+            elif getattr(exc, "__cause__", None) is None:
+                # Python 3.10 has no exception notes; an explicit cause makes
+                # the remote traceback visible in the normal traceback output.
+                exc.__cause__ = RuntimeError(note)
+            raise exc
         return np.array(scores)
 
     # =========================================================

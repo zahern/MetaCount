@@ -499,6 +499,97 @@ def test_de_hs_parallel_search_merges_failure_counts(
     assert ev.cache == {}
 
 
+class _ParallelUnexpectedEvaluator(_ParallelFlakyEvaluator):
+    def structural_signature(self, spec):
+        return ("parallel-unexpected", tuple(spec.get("fixed_terms", [])))
+
+    def fitness(self, decision):
+        if int(decision[0]) == 99:
+            raise AttributeError("boom parallel worker")
+        return super().fitness(decision)
+
+
+@pytest.mark.parametrize("algo", ["de", "hs"])
+def test_de_hs_parallel_search_keeps_failures_when_worker_raises(
+    monkeypatch, algo, tmp_path
+):
+    from metacountregressor.Solvers_METAJAX import NSGA2Engine
+
+    monkeypatch.chdir(tmp_path)
+    _disable_nsga_output(monkeypatch)
+    builder = ExperimentBuilder(
+        df=_toy(), id_col="ID", y_col="Y", offset_col="OFFSET"
+    )
+    ev = _ParallelUnexpectedEvaluator()
+
+    def fixed_population(self):
+        pop = np.zeros((self.pop_size, self.dim), dtype=int)
+        pop[:, 0] = 1
+        pop[2, 0] = 99
+        return pop
+
+    monkeypatch.setattr(NSGA2Engine, "_initialise_start_pop", fixed_population)
+
+    with pytest.raises(AttributeError, match="boom parallel worker") as excinfo:
+        builder.run(
+            ev,
+            algo=algo,
+            population_size=4,
+            max_iter=1,
+            n_jobs=2,
+            seed=0,
+            refit=False,
+        )
+
+    assert ev.failure_tracker.counts().get("numerical_estimation") == 3
+    assert ev.failure_tracker.total == 3
+    record = ev.failure_tracker.records()[0]
+    assert record.category == "numerical_estimation"
+    assert record.short_message == "optimizer did not converge"
+    assert record.count == 3
+    assert ev.cache == {}
+    formatted = "".join(
+        traceback.format_exception(
+            type(excinfo.value), excinfo.value, excinfo.tb
+        )
+    )
+    assert "fitness" in formatted
+
+
+def test_parallel_worker_wraps_unpicklable_unexpected_error():
+    from metacountregressor.Solvers_METAJAX import NSGA2Engine
+
+    class UnpicklableError(Exception):
+        def __reduce__(self):
+            raise TypeError("cannot pickle this error")
+
+    class UnpicklableEvaluator:
+        mode = "single"
+
+        def __init__(self):
+            self.failure_tracker = SearchFailureTracker()
+            self.cache = {}
+
+        def build_spec(self, decision):
+            return {"fixed_terms": ["AADT"]}
+
+        def fitness(self, decision):
+            raise UnpicklableError("unpicklable boom")
+
+    ev = UnpicklableEvaluator()
+    score, failures, error = NSGA2Engine._evaluate_worker(
+        ev, np.zeros(5, dtype=int)
+    )
+
+    assert score is None
+    assert failures == []
+    assert error is not None
+    exc, worker_tb = error
+    assert isinstance(exc, RuntimeError)
+    assert "UnpicklableError: unpicklable boom" in str(exc)
+    assert "fitness" in worker_tb
+
+
 def test_agds_search_records_numerical_failure_without_caching(
     monkeypatch, tmp_path
 ):
