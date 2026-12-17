@@ -12,6 +12,7 @@ from metacountregressor.search_errors import (
     attach_failure_diagnostics,
     evaluate_safely,
     failure_fingerprint,
+    get_failure_tracker,
 )
 
 
@@ -100,6 +101,50 @@ def test_attach_failure_diagnostics_puts_category_counts_in_result():
     }
 
 
+def test_failure_record_rejects_removed_constructor_aliases():
+    record = FailureRecord(
+        category="numerical_estimation",
+        exception_type="NumericalEstimationError",
+        short_message="bad fit",
+        fingerprint=123,
+        count="2",
+    )
+    assert record.fingerprint == "123"
+    assert record.count == 2
+    with pytest.raises(TypeError):
+        FailureRecord(category="numerical_estimation", message="bad fit")
+
+
+def test_summarize_propagates_stream_errors():
+    class BrokenStream:
+        def write(self, _text):
+            raise OSError("stream closed")
+
+    tracker = SearchFailureTracker()
+    tracker.record(
+        NumericalEstimationError("failed to converge"), fingerprint="fp"
+    )
+    with pytest.raises(OSError, match="stream closed"):
+        tracker.summarize(stream=BrokenStream())
+    buf = io.StringIO()
+    assert len(tracker.summarize(stream=buf)) == 1
+    assert "failed to converge" in buf.getvalue()
+
+
+def test_get_failure_tracker_propagates_attachment_errors():
+    class Slotted:
+        __slots__ = ()
+
+    with pytest.raises(AttributeError):
+        get_failure_tracker(Slotted())
+
+    class WrongTracker:
+        failure_tracker = "not a tracker"
+
+    with pytest.raises(TypeError, match="SearchFailureTracker"):
+        get_failure_tracker(WrongTracker())
+
+
 def test_failure_fingerprint_is_deterministic_for_equivalent_specs():
     a = {"fixed_terms": ["X"], "rdm_terms": [], "dispersion": 0}
     b = {"dispersion": 0, "rdm_terms": [], "fixed_terms": ["X"]}
@@ -107,6 +152,61 @@ def test_failure_fingerprint_is_deterministic_for_equivalent_specs():
     assert failure_fingerprint(a) == failure_fingerprint(a)
     assert len(failure_fingerprint(a)) == 16
     assert failure_fingerprint(None) is None
+
+
+def test_tracker_pickle_and_merge_records_preserve_existing_groups():
+    import pickle
+
+    parent = SearchFailureTracker()
+    parent.record(
+        NumericalEstimationError("failed to converge"), fingerprint="a"
+    )
+    parent.record(
+        NumericalEstimationError("failed to converge"), fingerprint="a"
+    )
+
+    worker = SearchFailureTracker()
+    worker.record(
+        NumericalEstimationError("failed to converge"), fingerprint="a"
+    )
+    worker.record(
+        InvalidSpecificationError("unknown model 'z'"), fingerprint="b"
+    )
+    worker.record(
+        InvalidSpecificationError("unknown model 'z'"), fingerprint="b"
+    )
+    clone = pickle.loads(pickle.dumps(worker))
+
+    parent.merge_records(clone.diagnostics()["failures"])
+    parent.merge_records(
+        [
+            {
+                "category": "numerical_estimation",
+                "exception_type": "NumericalEstimationError",
+                "short_message": "singular Hessian",
+                "fingerprint": "c",
+                "count": 1,
+            }
+        ]
+    )
+
+    assert parent.total == 6
+    assert parent.counts() == {
+        "numerical_estimation": 4,
+        "invalid_specification": 2,
+    }
+    records = {
+        (r.category, r.short_message): r for r in parent.records()
+    }
+    numeric = records[("numerical_estimation", "failed to converge")]
+    assert numeric.count == 3
+    assert numeric.fingerprint == "a"
+    invalid = records[("invalid_specification", "unknown model 'z'")]
+    assert invalid.count == 2
+    assert invalid.fingerprint == "b"
+    diagnostics = parent.diagnostics()
+    assert diagnostics["failure_counts"] == parent.counts()
+    assert diagnostics["total_failures"] == 6
 
 
 def test_evaluate_safely_keeps_traceback_in_debug_log(caplog):

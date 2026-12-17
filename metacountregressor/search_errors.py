@@ -14,6 +14,7 @@ to the caller with their original traceback.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -111,18 +112,7 @@ class FailureRecord:
         short_message: Optional[str] = None,
         fingerprint: Optional[str] = None,
         count: int = 1,
-        **kwargs: Any,
     ) -> None:
-        if fingerprint is None:
-            fingerprint = kwargs.pop("effective_spec_fingerprint", None)
-        if short_message is None:
-            short_message = kwargs.pop("message", None)
-        if exception_type is None:
-            exception_type = kwargs.pop("exception", None)
-        if kwargs:
-            raise TypeError(
-                f"Unexpected FailureRecord keyword argument(s): {', '.join(sorted(kwargs))}"
-            )
         if exception_type is None:
             exception_type = "Exception"
         if short_message is None:
@@ -659,35 +649,46 @@ class SearchFailureTracker:
                 detail = f"{exc_type}: {short}"
 
         fp = _normalize_fingerprint(fingerprint)
-        key = (cat, exc_type, short)
         with self._lock:
-            rec = self._records.get(key)
-            if rec is None:
-                rec = FailureRecord(
-                    category=cat,
-                    exception_type=exc_type,
-                    short_message=short,
-                    fingerprint=fp,
-                    count=1,
-                )
-                self._records[key] = rec
-                self._order.append(key)
-            else:
-                rec.count += 1
-                if rec.fingerprint is None and fp is not None:
-                    rec.fingerprint = fp
-            self.total += 1
-            count = rec.count
+            rec = self._accumulate_record(cat, exc_type, short, fp, 1)
             logger.debug(
                 "Search failure [%s] %s: %s (fingerprint=%s, count=%d)\n%s",
                 cat,
                 exc_type,
                 short,
                 rec.fingerprint,
-                count,
+                rec.count,
                 detail,
             )
             return rec
+
+    def _accumulate_record(
+        self,
+        category: str,
+        exception_type: str,
+        short_message: str,
+        fingerprint: Optional[str],
+        count: int,
+    ) -> FailureRecord:
+        """Add *count* to a grouped record while the caller holds the lock."""
+        key = (category, exception_type, short_message)
+        rec = self._records.get(key)
+        if rec is None:
+            rec = FailureRecord(
+                category=category,
+                exception_type=exception_type,
+                short_message=short_message,
+                fingerprint=fingerprint,
+                count=count,
+            )
+            self._records[key] = rec
+            self._order.append(key)
+        else:
+            rec.count += count
+            if rec.fingerprint is None and fingerprint is not None:
+                rec.fingerprint = fingerprint
+        self.total += count
+        return rec
 
     def records(self) -> list[FailureRecord]:
         with self._lock:
@@ -717,14 +718,15 @@ class SearchFailureTracker:
                 out[rec.category] = out.get(rec.category, 0) + int(rec.count)
         return out
 
+    @staticmethod
+    def _format_record(record: FailureRecord) -> str:
+        return (
+            f"[search failures] {record.category}: {record.exception_type}: "
+            f"{record.short_message} (x{record.count})"
+        )
+
     def summary_lines(self) -> list[str]:
-        lines: list[str] = []
-        for rec in self.records():
-            lines.append(
-                f"[search failures] {rec.category}: {rec.exception_type}: "
-                f"{rec.short_message} (x{rec.count})"
-            )
-        return lines
+        return [self._format_record(rec) for rec in self.records()]
 
     def summarize(
         self,
@@ -735,24 +737,21 @@ class SearchFailureTracker:
     ) -> list[str]:
         """Print one console line per repeated failure group (new/changed only)."""
         lines: list[str] = []
+        pending: list[tuple[tuple[str, str, str], int]] = []
         with self._lock:
             for key in self._order:
                 rec = self._records[key]
                 previous = self._reported.get(key)
                 if force or previous != rec.count:
-                    line = (
-                        f"[search failures] {rec.category}: {rec.exception_type}: "
-                        f"{rec.short_message} (x{rec.count})"
-                    )
-                    lines.append(line)
-                    self._reported[key] = rec.count
+                    lines.append(self._format_record(rec))
+                    pending.append((key, rec.count))
         if print_summary and lines:
             out = stream if stream is not None else sys.stdout
             for line in lines:
-                try:
-                    print(line, file=out)
-                except Exception:
-                    pass
+                print(line, file=out)
+        with self._lock:
+            for key, count in pending:
+                self._reported[key] = count
         return lines
 
     def diagnostics(self) -> dict[str, Any]:
@@ -762,6 +761,51 @@ class SearchFailureTracker:
             "failures": [r.to_dict() for r in records],
             "total_failures": int(self.total),
         }
+
+    def __getstate__(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "_records": copy.deepcopy(self._records),
+                "_order": list(self._order),
+                "_reported": dict(self._reported),
+                "total": int(self.total),
+            }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._lock = threading.RLock()
+        self.__dict__.update(state)
+
+    def merge_records(self, records: Sequence[Any]) -> None:
+        """Merge failure records from another process without losing counts."""
+        with self._lock:
+            for item in records or ():
+                if isinstance(item, Mapping):
+                    category = item.get("category")
+                    exception_type = item.get("exception_type") or "Exception"
+                    short_message = item.get("short_message") or "unknown failure"
+                    fingerprint = _normalize_fingerprint(item.get("fingerprint"))
+                    count = int(item.get("count", 1))
+                else:
+                    category = getattr(item, "category", None)
+                    exception_type = getattr(item, "exception_type", None) or "Exception"
+                    short_message = getattr(item, "short_message", None) or "unknown failure"
+                    fingerprint = _normalize_fingerprint(
+                        getattr(item, "fingerprint", None)
+                    )
+                    count = int(getattr(item, "count", 1))
+                if category not in EXPECTED_FAILURE_CATEGORIES:
+                    raise ValueError(
+                        f"Unknown or fatal failure category: {category!r}"
+                    )
+                if count <= 0:
+                    continue
+                self._accumulate_record(
+                    category,
+                    exception_type,
+                    short_message,
+                    fingerprint,
+                    count,
+                )
 
     def reset(self) -> None:
         with self._lock:
@@ -778,16 +822,16 @@ def get_failure_tracker(obj: Any) -> Optional[SearchFailureTracker]:
     if isinstance(obj, SearchFailureTracker):
         return obj
     tracker = getattr(obj, "failure_tracker", None)
+    if tracker is None:
+        tracker = SearchFailureTracker()
+        setattr(obj, "failure_tracker", tracker)
+        return tracker
     if isinstance(tracker, SearchFailureTracker):
         return tracker
-    if tracker is None:
-        try:
-            tracker = SearchFailureTracker()
-            setattr(obj, "failure_tracker", tracker)
-        except Exception:
-            return None
-        return tracker
-    return None
+    raise TypeError(
+        f"failure_tracker on {type(obj).__name__} must be a SearchFailureTracker, "
+        f"got {type(tracker).__name__}"
+    )
 
 
 def candidate_fingerprint(evaluator: Any, decision: Any = None) -> Optional[str]:

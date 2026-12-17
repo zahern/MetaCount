@@ -10,6 +10,7 @@ import pandas as pd
 
 try:
     from .search_errors import (
+        InvalidSpecificationError,
         NumericalEstimationError,
         SearchFailureTracker,
         expected_failure,
@@ -18,6 +19,7 @@ try:
     )
 except ImportError:  # flat import fallback
     from search_errors import (
+        InvalidSpecificationError,
         NumericalEstimationError,
         SearchFailureTracker,
         expected_failure,
@@ -130,6 +132,11 @@ class CMFMetaheuristicObjective:
         self._max_time = max_time
         self._max_iterations_improvement = termination_iter
         self._max_characteristics = len(self.baseline_vars) + len(self.local_vars)
+        self._characteristics = self._max_characteristics
+        self._min_characteristics = 0
+        self.solution_analyst = None
+        self.complexity_level = "cmf"
+        self.Last_Sol = None
         self._discrete_values = [[0, 1]] * self.get_num_parameters()
         self._cache: dict[tuple[int, ...], dict[str, Any]] = {}
         self.failure_tracker = SearchFailureTracker()
@@ -191,6 +198,32 @@ class CMFMetaheuristicObjective:
     def _get_obj2(self):
         return self._obj_2
 
+    def use_random_seed(self) -> bool:
+        return False
+
+    def set_random_seed(self) -> None:
+        return None
+
+    def maximize(self) -> bool:
+        return False
+
+    def nbr_routine(self, vector) -> None:
+        return None
+
+    def modulo_or_divisor(self, dividend: int, divisor: int) -> int:
+        result = dividend % divisor
+        return divisor if result == 0 else result
+
+    def modify_initial_fit(self, data):
+        return data
+
+    def reconstruct_vector(self, data):
+        if isinstance(data, (list, np.ndarray)):
+            return list(data)
+        if isinstance(data, dict) and "layout" in data:
+            return list(data["layout"])
+        return list(data) if data is not None else [0] * self.get_num_parameters()
+
     def decode_solution(self, vector):
         k_base = len(self.baseline_vars)
         k_loc = len(self.local_vars)
@@ -221,13 +254,14 @@ class CMFMetaheuristicObjective:
 
     def get_fitness(self, vector, multi=False, verbose=False, max_routine=3):
         try:
-            from .GA_CMF_AADT_JAX import evaluate_model
+            from .GA_CMF_AADT_JAX import check_exposure_terms, evaluate_model
         except ImportError:
-            from GA_CMF_AADT_JAX import evaluate_model
+            from GA_CMF_AADT_JAX import check_exposure_terms, evaluate_model
         vec = np.asarray(vector, dtype=int)
         key = tuple(int(v) for v in vec.tolist())
         self._last_vector = vec
         if key in self._cache:
+            self.Last_Sol = self._cache[key]
             return self._cache[key]
 
         decoded = self.decode_solution(vec)
@@ -235,6 +269,17 @@ class CMFMetaheuristicObjective:
         # objective needs the scalar BIC and keeps the standard-error block
         # for downstream reporting.
         try:
+            try:
+                check_exposure_terms(
+                    decoded["selected_baseline"],
+                    decoded["selected_local"],
+                    "log_length",
+                )
+            except ValueError as spec_exc:
+                raise InvalidSpecificationError(
+                    "Invalid model specification during CMF family search: "
+                    f"{spec_exc}"
+                ) from spec_exc
             score, std_info = evaluate_model(
                 vec,
                 self.df.rename(columns={"Y": "FREQ"}) if "FREQ" not in self.df.columns and "Y" in self.df.columns else self.df,
@@ -258,7 +303,7 @@ class CMFMetaheuristicObjective:
             self.failure_tracker.record(
                 expected, fingerprint=failure_fingerprint(vec.tolist())
             )
-            return {
+            result = {
                 "bic": 1e12,
                 "std_info": None,
                 "layout": vec.tolist(),
@@ -269,6 +314,8 @@ class CMFMetaheuristicObjective:
                 "family": "cmf",
                 **decoded,
             }
+            self.Last_Sol = result
+            return result
 
         result = {
             "bic": score,
@@ -282,6 +329,7 @@ class CMFMetaheuristicObjective:
             **decoded,
         }
         self._cache[key] = result
+        self.Last_Sol = result
         return result
 
 

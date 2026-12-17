@@ -23,6 +23,7 @@ from . import GA_CMF_AADT_JAX as G
 from .metaheuristics import SparseEA_AGDS
 try:
     from .search_errors import (
+        InvalidSpecificationError,
         NumericalEstimationError,
         SearchFailureTracker,
         expected_failure,
@@ -30,6 +31,7 @@ try:
     )
 except ImportError:  # flat import fallback
     from search_errors import (
+        InvalidSpecificationError,
         NumericalEstimationError,
         SearchFailureTracker,
         expected_failure,
@@ -1287,17 +1289,21 @@ class CMFAGDSObjective:
                tuple(d for d, r in zip(sp["dist_upper"], sp["rand_upper"]) if r),
                tuple(d for d, r in zip(sp["dist_lower"], sp["rand_lower"]) if r),
                sp["model"], sp["rho"])
-        def invalid():
-            out = {"layout": list(layout), "bic": 1e12, "n_insig": 1e12}
-            self.cache[key] = out
-            return out
-
         if key in self.cache:
             out = dict(self.cache[key])
             out["layout"] = list(layout)
             return out
-        if self.constraint_violations(sp):
-            return invalid()
+        violations = self.constraint_violations(sp)
+        if violations:
+            out = {"layout": list(layout), "bic": 1e12, "n_insig": 1e12}
+            self.failure_tracker.record(
+                InvalidSpecificationError(
+                    "Invalid CMF specification: " + "; ".join(violations)
+                ),
+                fingerprint=failure_fingerprint(sp),
+            )
+            self.Last_Sol = dict(out)
+            return out
         (base_m, loc_m, rand_u, rand_l, dist_u, dist_l, model, rho) = \
             self.decode(layout)
         K = self.K
@@ -1360,9 +1366,9 @@ class CMFAGDSObjective:
         result = {"layout": list(layout), "bic": fit, "n_insig": n_insig}
         if coefficients:
             result["coefficients"] = coefficients
-        if not failed:
-            # Keep successful fits and deterministic rule-rejections cached,
-            # but never cache a failed estimation as a successful fitness.
+        if not failed and float(fit) < 1e12:
+            # Keep successful fits cached, but never cache failed estimates or
+            # rule-rejected penalty values as successful fitness.
             self.cache[key] = dict(result)
         self.Last_Sol = dict(result)
         return result

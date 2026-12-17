@@ -1,12 +1,14 @@
 import numpy as np
 try:
     from .search_errors import (
+        SearchFailureTracker,
         evaluate_safely,
         get_failure_tracker,
         expected_failure,
     )
 except ImportError:  # flat import (script run from inside the package dir)
     from search_errors import (
+        SearchFailureTracker,
         evaluate_safely,
         get_failure_tracker,
         expected_failure,
@@ -1565,6 +1567,12 @@ class NSGA2Engine:
     # =========================================================
     # Evaluation
     # =========================================================
+    @staticmethod
+    def _evaluate_worker(evaluator, decision):
+        tracker = SearchFailureTracker()
+        score = evaluate_safely(evaluator, decision, tracker=tracker)
+        return score, tracker.diagnostics()["failures"]
+
     def evaluate_population(self, pop):
 
         if self.n_jobs == 1:
@@ -1573,12 +1581,17 @@ class NSGA2Engine:
                 for ind in pop
             ])
 
-        return np.array(
-            Parallel(n_jobs=self.n_jobs)(
-                delayed(evaluate_safely)(self.evaluator, ind)
-                for ind in pop
-            )
+        tracker = get_failure_tracker(self.evaluator)
+        results = Parallel(n_jobs=self.n_jobs)(
+            delayed(self._evaluate_worker)(self.evaluator, ind)
+            for ind in pop
         )
+        scores = []
+        for score, failures in results:
+            if tracker is not None and failures:
+                tracker.merge_records(failures)
+            scores.append(score)
+        return np.array(scores)
 
     # =========================================================
     def is_multiobjective(self, scores):
