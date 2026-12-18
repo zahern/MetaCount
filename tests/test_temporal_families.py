@@ -19,6 +19,7 @@ from metacountregressor.temporal_families import (
     TemporalBaseline,
     TemporalDesignConfig,
     TemporalModelHistory,
+    TemporalSearchResult,
     TemporalSpec,
     build_temporal_design,
     candidates,
@@ -830,6 +831,52 @@ def test_convergence_failure_retries_once_from_fresh_start(monkeypatch):
     assert calls == [True, False]
     assert model.state.fit_summary["loglik"] is not None
     assert np.isfinite(model.predict(small)).all()
+
+
+def test_fitted_model_and_search_result_predict_honor_patched_hook(
+    monkeypatch,
+):
+    panel = _synthetic_panel(with_event_effect=True)
+    small = panel[
+        panel["fixture_id"].isin(["F0", "F1", "F2"])
+    ].reset_index(drop=True)
+    spec = TemporalSpec("none", calendar="none", event="none")
+    model = fit_temporal_model(
+        small,
+        "speeding",
+        spec,
+        exposure_col="exposure",
+        base_terms=["spatial_x"],
+        fixture_col="fixture_id",
+        segment_col="segment_id",
+        family="poisson",
+        R=2,
+    )
+    result = TemporalSearchResult(
+        outcome_col="speeding",
+        selected_spec=spec,
+        selected_model_hash=model.model_hash,
+        records=[],
+        rejected=[],
+        history=TemporalModelHistory(),
+        folds=None,
+        fitted_model=model,
+    )
+    original_predict = temporal_families_module._predict_from_state
+    calls = []
+
+    def zero_predict(*args, **kwargs):
+        calls.append(True)
+        prediction = original_predict(*args, **kwargs)
+        return np.zeros_like(np.asarray(prediction, dtype=float))
+
+    monkeypatch.setattr(
+        temporal_families_module, "_predict_from_state", zero_predict
+    )
+    zeros = np.zeros(len(small), dtype=float)
+    assert np.array_equal(model.predict(small), zeros)
+    assert np.array_equal(result.predict(small), zeros)
+    assert len(calls) == 2
 
 
 def test_min_improvement_selects_simpler_model_within_tolerance(
