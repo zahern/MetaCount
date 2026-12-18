@@ -1,5 +1,23 @@
 import numpy as np
-import jax
+try:
+    from .search_errors import (
+        SearchFailureTracker,
+        evaluate_safely,
+        get_failure_tracker,
+        expected_failure,
+    )
+except ImportError:  # flat import (script run from inside the package dir)
+    from search_errors import (
+        SearchFailureTracker,
+        evaluate_safely,
+        get_failure_tracker,
+        expected_failure,
+    )
+try:
+    import jax
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
 import gc
 
 plt = None
@@ -65,6 +83,7 @@ from joblib import Parallel, delayed
 
 
 import pickle
+import traceback
 
 
 import numpy as np
@@ -681,14 +700,14 @@ class AdvancedSimulatedAnnealing:
 
         deltas = []
 
-        f_current = self.evaluator.fitness(solution)
+        f_current = evaluate_safely(self.evaluator, solution)
         if not np.isfinite(f_current):
             return 1.0
 
         for _ in range(samples):
 
             neighbor = self.generate_neighbor(solution)
-            f_neighbor = self.evaluator.fitness(neighbor)
+            f_neighbor = evaluate_safely(self.evaluator, neighbor)
             if not np.isfinite(f_neighbor):
                 continue
 
@@ -711,12 +730,12 @@ class AdvancedSimulatedAnnealing:
 
         deltas = []
 
-        f_current = self.evaluator.fitness(solution)
+        f_current = evaluate_safely(self.evaluator, solution)
 
         for _ in range(samples):
 
             neighbor = self.generate_neighbor(solution)
-            f_neighbor = self.evaluator.fitness(neighbor)
+            f_neighbor = evaluate_safely(self.evaluator, neighbor)
 
             if self.dominates(f_current, f_neighbor):
                 # neighbor is worse
@@ -736,7 +755,7 @@ class AdvancedSimulatedAnnealing:
                      samples=100,
                      target_accept=0.8):
 
-        score = self.evaluator.fitness(solution)
+        score = evaluate_safely(self.evaluator, solution)
 
         if isinstance(score, np.ndarray):
             return self.estimate_initial_temperature_multi(
@@ -767,14 +786,14 @@ class AdvancedSimulatedAnnealing:
     
     def auto_temperature(self, solution, samples=25, target_accept=0.8):
         
-        f_current = self.evaluator.fitness(solution)
+        f_current = evaluate_safely(self.evaluator, solution)
         deltas = []
 
         for _ in range(samples):
 
             neighbor = self.generate_neighbor(solution)
             neighbor = self.repair(neighbor)
-            f_neighbor = self.evaluator.fitness(neighbor)
+            f_neighbor = evaluate_safely(self.evaluator, neighbor)
             if not self.is_valid_fitness(f_neighbor, max_allowed=1e20):
                 continue
 
@@ -885,7 +904,7 @@ class AdvancedSimulatedAnnealing:
                         solution[j] = np.random.randint(0, _max_lc + 1)
 
                 solution = self.repair(solution)
-                score    = self.evaluator.fitness(solution)
+                score    = evaluate_safely(self.evaluator, solution)
 
                 if self.is_valid_fitness(score):
                     score_str = " ".join(f"{v:.1f}" for v in np.asarray(score).ravel())
@@ -1043,7 +1062,7 @@ class AdvancedSimulatedAnnealing:
             # Warm start (e.g. best structure from a previous cached run):
             # repair it first so an orphan interaction cannot be kept.
             current = self.repair(np.asarray(self.init_solution, dtype=int).copy())
-            current_score = self.evaluator.fitness(current)
+            current_score = evaluate_safely(self.evaluator, current)
             if not np.isfinite(current_score).all() or float(
                 np.max(np.asarray(current_score, dtype=float))
             ) >= 1e12:
@@ -1097,7 +1116,7 @@ class AdvancedSimulatedAnnealing:
 
             neighbor = self.generate_neighbor(current, T)
             neighbor = self.repair(neighbor)
-            neighbor_score = self.evaluator.fitness(neighbor)
+            neighbor_score = evaluate_safely(self.evaluator, neighbor)
             print(f'gen{gen}, nbr fitness:{neighbor_score}')
 
             accept = False
@@ -1197,7 +1216,7 @@ class AdvancedSimulatedAnnealing:
                 current = np.concatenate(parts)[: self.dim]
                 if current.size < self.dim:
                     current = np.pad(current, (0, self.dim - current.size))
-                current_score = self.evaluator.fitness(current)
+                current_score = evaluate_safely(self.evaluator, current)
                 no_improve = 0
 
             # [OK] Hypervolume tracking
@@ -1390,6 +1409,14 @@ class MultiStartSA:
                 all_solutions.append(s)
                 all_scores.append(sc)
 
+        tracker = get_failure_tracker(self.evaluator)
+        if tracker is not None:
+            tracker.summarize()
+            diag = tracker.diagnostics()
+            for r in results:
+                r["failure_counts"] = dict(diag["failure_counts"])
+                r["failures"] = [dict(f) for f in diag["failures"]]
+
         return np.array(all_solutions), np.array(all_scores)
     
     def plot_convergence(self):
@@ -1541,20 +1568,58 @@ class NSGA2Engine:
     # =========================================================
     # Evaluation
     # =========================================================
+    @staticmethod
+    def _evaluate_worker(evaluator, decision):
+        tracker = SearchFailureTracker()
+        try:
+            score = evaluate_safely(evaluator, decision, tracker=tracker)
+        except Exception as exc:
+            # Return unexpected errors as data so the parent can merge every
+            # completed worker's failure records before re-raising.  The rest
+            # of this generation finishes; the search stops before the next.
+            worker_tb = traceback.format_exc()
+            try:
+                pickle.dumps(exc)
+                packed = exc
+            except Exception:
+                packed = RuntimeError(f"{type(exc).__name__}: {exc}")
+            return None, tracker.diagnostics()["failures"], (packed, worker_tb)
+        return score, tracker.diagnostics()["failures"], None
+
     def evaluate_population(self, pop):
 
         if self.n_jobs == 1:
             return np.array([
-                self.evaluator.fitness(ind)
+                evaluate_safely(self.evaluator, ind)
                 for ind in pop
             ])
 
-        return np.array(
-            Parallel(n_jobs=self.n_jobs)(
-                delayed(self.evaluator.fitness)(ind)
-                for ind in pop
-            )
+        tracker = get_failure_tracker(self.evaluator)
+        results = Parallel(n_jobs=self.n_jobs)(
+            delayed(self._evaluate_worker)(self.evaluator, ind)
+            for ind in pop
         )
+        scores = []
+        worker_error = None
+        for score, failures, error in results:
+            if tracker is not None and failures:
+                tracker.merge_records(failures)
+            if error is not None:
+                if worker_error is None:
+                    worker_error = error
+                continue
+            scores.append(score)
+        if worker_error is not None:
+            exc, worker_tb = worker_error
+            note = f"Remote worker traceback:\n{worker_tb}"
+            if hasattr(exc, "add_note"):
+                exc.add_note(note)
+            elif getattr(exc, "__cause__", None) is None:
+                # Python 3.10 has no exception notes; an explicit cause makes
+                # the remote traceback visible in the normal traceback output.
+                exc.__cause__ = RuntimeError(note)
+            raise exc
+        return np.array(scores)
 
     # =========================================================
     def is_multiobjective(self, scores):

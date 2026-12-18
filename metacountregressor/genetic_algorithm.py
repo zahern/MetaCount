@@ -43,6 +43,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
+try:
+    from .search_errors import evaluate_safely, get_failure_tracker
+except ImportError:  # flat import fallback
+    from search_errors import evaluate_safely, get_failure_tracker
+
 # Prior mass used when seeding a role gene.  Mirrors Solvers_METAJAX's
 # ROLE_PROBS so a GA started from scratch explores a comparable region of
 # the space to the SA it sits beside (exclusion is the most likely single
@@ -463,17 +468,17 @@ class GeneticAlgorithmSearch:
         if key in self._cache:
             return self._cache[key]
 
-        try:
-            raw = self.evaluator.fitness(np.asarray(individual, dtype=int))
-        except Exception:
-            # A structure the evaluator cannot build is simply a bad
-            # structure; the search repairs and moves on.
-            self._cache[key] = _BAD_FITNESS
-            return _BAD_FITNESS
+        raw = evaluate_safely(
+            self.evaluator,
+            np.asarray(individual, dtype=int),
+            context="genetic algorithm fitness evaluation",
+        )
 
         score = _scalar_score(raw)
         if not is_valid_fitness(raw):
-            score = _BAD_FITNESS
+            # Failed/invalid candidates get the bad-fitness penalty and are
+            # NOT cached as successful scores.
+            return _BAD_FITNESS
         self._cache[key] = score
         return score
 
@@ -672,6 +677,14 @@ class MultiStartGA:
         for r in results:
             solutions.extend(np.asarray(r["archive"]).tolist())
             scores.extend(np.asarray(r["scores"], dtype=float).ravel().tolist())
+
+        tracker = get_failure_tracker(self.evaluator)
+        if tracker is not None:
+            tracker.summarize()
+            diag = tracker.diagnostics()
+            for r in results:
+                r["failure_counts"] = dict(diag["failure_counts"])
+                r["failures"] = [dict(f) for f in diag["failures"]]
 
         return np.asarray(solutions, dtype=float), np.asarray(scores, dtype=float)
 

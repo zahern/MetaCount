@@ -45,16 +45,24 @@ from functools import partial
 from scipy.optimize import minimize
 from scipy.stats import norm
 from scipy.stats import qmc
-from jax.scipy.stats import norm as norm_jax
+try:
+    from .search_errors import expected_failure
+except ImportError:  # flat import fallback
+    from search_errors import expected_failure
 try:
     from .Solvers_METAJAX import MultiStartSA
 except ImportError:
     from Solvers_METAJAX import MultiStartSA
 
-import jax
-import jax.numpy as jnp
-from jax.scipy.special import gammaln, logsumexp
-from jaxopt import ScipyMinimize as JaxoptMinimize
+try:
+    import jax
+    import jax.numpy as jnp
+    from jax.scipy.stats import norm as norm_jax
+    from jax.scipy.special import gammaln, logsumexp
+    from jaxopt import ScipyMinimize as JaxoptMinimize
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
 
 # Enable 64-bit floats â€” essential for numerical optimisation
 try:

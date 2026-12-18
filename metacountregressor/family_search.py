@@ -9,6 +9,25 @@ import numpy as np
 import pandas as pd
 
 try:
+    from .search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        attach_failure_diagnostics,
+        failure_fingerprint,
+    )
+except ImportError:  # flat import fallback
+    from search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        attach_failure_diagnostics,
+        failure_fingerprint,
+    )
+
+try:
     from .cmf_package import CMFExperimentBuilder
     from .duration_main import (
         estimate_model,
@@ -113,8 +132,14 @@ class CMFMetaheuristicObjective:
         self._max_time = max_time
         self._max_iterations_improvement = termination_iter
         self._max_characteristics = len(self.baseline_vars) + len(self.local_vars)
+        self._characteristics = self._max_characteristics
+        self._min_characteristics = 0
+        self.solution_analyst = None
+        self.complexity_level = "cmf"
+        self.Last_Sol = None
         self._discrete_values = [[0, 1]] * self.get_num_parameters()
         self._cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        self.failure_tracker = SearchFailureTracker()
 
     def get_num_parameters(self) -> int:
         return 2 * (len(self.baseline_vars) + len(self.local_vars)) + 2
@@ -173,6 +198,32 @@ class CMFMetaheuristicObjective:
     def _get_obj2(self):
         return self._obj_2
 
+    def use_random_seed(self) -> bool:
+        return False
+
+    def set_random_seed(self) -> None:
+        return None
+
+    def maximize(self) -> bool:
+        return False
+
+    def nbr_routine(self, vector) -> None:
+        return None
+
+    def modulo_or_divisor(self, dividend: int, divisor: int) -> int:
+        result = dividend % divisor
+        return divisor if result == 0 else result
+
+    def modify_initial_fit(self, data):
+        return data
+
+    def reconstruct_vector(self, data):
+        if isinstance(data, (list, np.ndarray)):
+            return list(data)
+        if isinstance(data, dict) and "layout" in data:
+            return list(data["layout"])
+        return list(data) if data is not None else [0] * self.get_num_parameters()
+
     def decode_solution(self, vector):
         k_base = len(self.baseline_vars)
         k_loc = len(self.local_vars)
@@ -203,33 +254,71 @@ class CMFMetaheuristicObjective:
 
     def get_fitness(self, vector, multi=False, verbose=False, max_routine=3):
         try:
-            from .GA_CMF_AADT_JAX import evaluate_model
+            from .GA_CMF_AADT_JAX import check_exposure_terms, evaluate_model
         except ImportError:
-            from GA_CMF_AADT_JAX import evaluate_model
+            from GA_CMF_AADT_JAX import check_exposure_terms, evaluate_model
         vec = np.asarray(vector, dtype=int)
         key = tuple(int(v) for v in vec.tolist())
         self._last_vector = vec
         if key in self._cache:
+            self.Last_Sol = self._cache[key]
             return self._cache[key]
 
         decoded = self.decode_solution(vec)
         # GA_CMF_AADT_JAX.evaluate_model returns (bic, std_info); the search
         # objective needs the scalar BIC and keeps the standard-error block
         # for downstream reporting.
-        score, std_info = evaluate_model(
-            vec,
-            self.df.rename(columns={"Y": "FREQ"}) if "FREQ" not in self.df.columns and "Y" in self.df.columns else self.df,
-            self.baseline_vars,
-            self.local_vars,
-            use_halton=decoded["use_halton"],
-            model=decoded["model"],
-            rand_baseline_all=decoded["rand_baseline_all"],
-            rand_local_all=decoded["rand_local_all"],
-            R=self.R,
-        )
+        try:
+            try:
+                check_exposure_terms(
+                    decoded["selected_baseline"],
+                    decoded["selected_local"],
+                    "log_length",
+                )
+            except ValueError as spec_exc:
+                raise InvalidSpecificationError(
+                    "Invalid model specification during CMF family search: "
+                    f"{spec_exc}"
+                ) from spec_exc
+            score, std_info = evaluate_model(
+                vec,
+                self.df.rename(columns={"Y": "FREQ"}) if "FREQ" not in self.df.columns and "Y" in self.df.columns else self.df,
+                self.baseline_vars,
+                self.local_vars,
+                use_halton=decoded["use_halton"],
+                model=decoded["model"],
+                rand_baseline_all=decoded["rand_baseline_all"],
+                rand_local_all=decoded["rand_local_all"],
+                R=self.R,
+            )
+            score = float(score)
+            if not np.isfinite(score):
+                raise NumericalEstimationError(
+                    f"non-finite BIC from CMF family fit (value={score!r})"
+                )
+        except Exception as exc:
+            expected = expected_failure(exc, context="CMF family search")
+            if expected is None:
+                raise
+            self.failure_tracker.record(
+                expected, fingerprint=failure_fingerprint(vec.tolist())
+            )
+            result = {
+                "bic": 1e12,
+                "std_info": None,
+                "layout": vec.tolist(),
+                "fixed_fit": None,
+                "rdm_fit": None,
+                "rdm_cor_fit": None,
+                "zi_fit": None,
+                "family": "cmf",
+                **decoded,
+            }
+            self.Last_Sol = result
+            return result
 
         result = {
-            "bic": float(score),
+            "bic": score,
             "std_info": std_info,
             "layout": vec.tolist(),
             "fixed_fit": None,
@@ -240,6 +329,7 @@ class CMFMetaheuristicObjective:
             **decoded,
         }
         self._cache[key] = result
+        self.Last_Sol = result
         return result
 
 
@@ -589,6 +679,7 @@ class CMFFamilySearchProblem:
                 )
                 output["fit_result"] = fit_result
 
+            attach_failure_diagnostics(output, objective, summarize=True)
             return output
 
         if self.id_col is None:
@@ -863,6 +954,7 @@ class MultivariateCountObjective:
         self._dim = self.M * self.D + 2
         self._discrete_values = [[0, 1]] * self._dim
         self._cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        self.failure_tracker = SearchFailureTracker()
 
         # Legacy interface slots expected by some metaheuristic drivers
         self.is_multi = False
@@ -1017,6 +1109,7 @@ class MultivariateCountObjective:
 
         bic = 1e20
         aic = 1e20
+        failed = False
         try:
             try:
                 from .multivariate_count_regressor import fit_multivariate_activity_model
@@ -1036,7 +1129,24 @@ class MultivariateCountObjective:
             )
             bic = float(fit.bic)
             aic = float(fit.aic)
+            if not np.isfinite(bic):
+                raise NumericalEstimationError(
+                    f"non-finite BIC from multivariate fit (value={bic!r})"
+                )
         except Exception as exc:
+            expected = expected_failure(exc, context="multivariate family search")
+            if expected is None and isinstance(exc, RuntimeError):
+                expected = NumericalEstimationError(
+                    f"multivariate estimator failed: {exc}"
+                )
+            if expected is None:
+                raise
+            self.failure_tracker.record(
+                expected, fingerprint=failure_fingerprint(vec.tolist())
+            )
+            bic = 1e20
+            aic = 1e20
+            failed = True
             if self.verbose:
                 warnings.warn(
                     f"MultivariateCountObjective: fit failed for key={key}: {exc}",
@@ -1064,7 +1174,8 @@ class MultivariateCountObjective:
             # Store as JSON string so pandas logger never sees a list-of-lists
             "selected_per_activity": _json.dumps(decoded["selected_per_activity"]),
         }
-        self._cache[key] = result
+        if not failed:
+            self._cache[key] = result
         # SA driver reads Last_Sol immediately after get_fitness() returns;
         # must be the full fitness dict so pareto_run can index by string key.
         self.Last_Sol = result
@@ -1220,7 +1331,7 @@ class MultivariateSearchProblem:
             if cached is not None:
                 best_bic = float(cached.get("bic", 1e20))
 
-        return {
+        result = {
             "driver":              "metaheuristic",
             "algorithm":           algo,
             "family":              "multivariate",
@@ -1233,3 +1344,5 @@ class MultivariateSearchProblem:
                 "covariate_cols": self.covariate_cols,
             },
         }
+        attach_failure_diagnostics(result, objective, summarize=True)
+        return result

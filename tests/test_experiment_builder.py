@@ -285,8 +285,31 @@ def test_cmf_default_driver_uses_main_jax_count_architecture():
     assert "x_member" in cmf_problem.evaluator.vars
 
 
+def make_manual_fit_df():
+    # The 12-row fixture above can make the random-parameter NB fit hit the
+    # L-BFGS iteration limit on Linux.  This larger, well-conditioned sample
+    # gives the same model a clear optimum and a small final gradient.
+    n = 240
+    rng = np.random.default_rng(20240517)
+    x_fixed = rng.normal(0.0, 1.0, n)
+    x_rnd_ind = rng.normal(0.0, 1.0, n)
+    x_hetero = rng.normal(0.0, 1.0, n)
+    eta = 0.3 + 0.5 * x_fixed + 0.4 * x_rnd_ind + 0.15 * x_rnd_ind * x_hetero
+    return pd.DataFrame(
+        {
+            "ID": np.arange(n),
+            "Y": rng.poisson(np.exp(np.clip(eta, -2.0, 2.0))),
+            "OFFSET": np.zeros(n),
+            "FC": np.arange(n) % 3,
+            "x_fixed": np.round(x_fixed, 3),
+            "x_rnd_ind": np.round(x_rnd_ind, 3),
+            "x_hetero": np.round(x_hetero, 3),
+        }
+    )
+
+
 def test_manual_spec_helper_preserves_roles_and_model_fit():
-    df = make_panel_df()
+    df = make_manual_fit_df()
     builder = ExperimentBuilder(
         df=df,
         id_col="ID",
