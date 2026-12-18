@@ -2547,6 +2547,8 @@ class ExperimentBuilder:
         use_prefit_start: bool = True,
         continuous_de_warm_start: bool = True,
         use_slsqp: bool = True,
+        standardize: bool = True,
+        init_params: Optional[np.ndarray] = None,
         de_maxiter: int = 12,
         de_popsize: int = 8,
         de_rel_span: float = 1.5,
@@ -2569,6 +2571,8 @@ class ExperimentBuilder:
         # not the builder; copy it in unless the spec sets one.
         if self.group_id_col is not None and "group_id_col" not in manual_spec:
             manual_spec = {**manual_spec, "group_id_col": self.group_id_col}
+        if init_params is not None and int(manual_spec.get("latent_classes", 1)) > 1:
+            raise ValueError("init_params is supported for single-class fits only.")
         data, spec = build_model_from_manual_spec(
             df=df_fit,
             manual_spec=manual_spec,
@@ -2577,6 +2581,7 @@ class ExperimentBuilder:
             offset_col=self.offset_col,
             R=R,
             event_col=self.event_col,
+            standardize=standardize,
         )
         spec = replace(spec, model=model)
 
@@ -2934,6 +2939,17 @@ class ExperimentBuilder:
             spec = spec_c
         else:
             fitted = CountModel(spec, data)
+            if init_params is not None:
+                init_array = np.asarray(init_params, dtype=float).reshape(-1)
+                expected = int(build_param_index(spec)["total_params"])
+                if init_array.size != expected:
+                    raise ValueError(
+                        "init_params has length "
+                        f"{init_array.size}; expected {expected}."
+                    )
+                if not np.isfinite(init_array).all():
+                    raise ValueError("init_params must contain only finite values.")
+                fitted._init_params = init_array
             if model == "tobit":
                 # OLS warm-start + direct LBFGS — bypasses Poisson-style prefit.
                 _K = build_base_index(spec)["total_params"]
