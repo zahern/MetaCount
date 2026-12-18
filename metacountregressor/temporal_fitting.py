@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Hashable, Mapping, Optional, Sequence
 
@@ -127,7 +128,7 @@ class TemporalFittedModel:
             drop_constant=False,
             check_rank=False,
         )
-        return _predict_from_state(
+        return _active_predict_from_state()(
             self.state,
             design,
             frame,
@@ -589,6 +590,22 @@ def _predict_from_state(
     return prediction
 
 
+_ORIGINAL_PREDICT_FROM_STATE = _predict_from_state
+
+
+def _active_predict_from_state() -> Callable[..., np.ndarray]:
+    """Return the active prediction hook, including a facade monkeypatch."""
+    name = (
+        f"{__package__}.temporal_families"
+        if __package__
+        else "temporal_families"
+    )
+    facade_hook = getattr(sys.modules.get(name), "_predict_from_state", None)
+    if callable(facade_hook) and facade_hook is not _ORIGINAL_PREDICT_FROM_STATE:
+        return facade_hook
+    return _predict_from_state
+
+
 def _is_convergence_failure(error: BaseException) -> bool:
     message = f"{type(error).__name__}: {error}".lower()
     return any(
@@ -665,7 +682,6 @@ def _fit_outcome_on_train(
     warm_start: bool,
     fold_id: Optional[Hashable],
     role: str,
-    predict_from_state: Callable[..., np.ndarray] = _predict_from_state,
 ) -> _OutcomeFitResult:
     spec.validate()
     if family not in _COUNT_FAMILIES:
@@ -869,7 +885,7 @@ def _fit_outcome_on_train(
                 drop_constant=False,
                 check_rank=False,
             )
-            prediction = predict_from_state(
+            prediction = _active_predict_from_state()(
                 state,
                 test_design,
                 test_frame,
@@ -946,7 +962,6 @@ class _FitContext:
     history: Optional[TemporalModelHistory]
     use_cache: bool
     warm_start: bool
-    predict_from_state: Callable[..., np.ndarray] = _predict_from_state
 
     def fit(
         self,
@@ -975,7 +990,6 @@ class _FitContext:
             warm_start=self.warm_start,
             fold_id=fold_id,
             role=role,
-            predict_from_state=self.predict_from_state,
         )
 
 
@@ -1169,15 +1183,9 @@ def fit_temporal_model(
     history: Optional[TemporalModelHistory] = None,
     use_cache: bool = True,
     warm_start: bool = True,
-    _predict_from_state_fn: Optional[Callable[..., np.ndarray]] = None,
 ) -> TemporalFittedModel:
     """Fit one temporal specification with the production count likelihood."""
     cfg = design_config if design_config is not None else TemporalDesignConfig()
-    predict_from_state = (
-        _predict_from_state
-        if _predict_from_state_fn is None
-        else _predict_from_state_fn
-    )
     if not isinstance(spec, TemporalSpec):
         raise TypeError("spec must be a TemporalSpec")
     if fixture_col not in frame.columns:
@@ -1195,7 +1203,6 @@ def fit_temporal_model(
         history=history,
         use_cache=use_cache,
         warm_start=warm_start,
-        predict_from_state=predict_from_state,
     )
     record, state, design, _, _ = fit_context.fit(
         frame, spec=spec, role="full-fit"
@@ -1242,7 +1249,6 @@ def fit_temporal_search(
     min_improvement: float = 1e-9,
     expand_neighbours: bool = False,
     _default_specs_fn: Optional[Callable[..., list[TemporalSpec]]] = None,
-    _predict_from_state_fn: Optional[Callable[..., np.ndarray]] = None,
 ) -> TemporalSearchResult:
     """Compare temporal specifications with fixture-disjoint held-out data.
 
@@ -1262,11 +1268,6 @@ def fit_temporal_search(
         default_temporal_specs
         if _default_specs_fn is None
         else _default_specs_fn
-    )
-    predict_from_state = (
-        _predict_from_state
-        if _predict_from_state_fn is None
-        else _predict_from_state_fn
     )
     if not isinstance(frame, pd.DataFrame):
         raise TypeError("frame must be a pandas DataFrame")
@@ -1332,7 +1333,6 @@ def fit_temporal_search(
         history=history,
         use_cache=use_cache,
         warm_start=warm_start,
-        predict_from_state=predict_from_state,
     )
 
     if specs is None:

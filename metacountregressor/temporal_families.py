@@ -69,7 +69,7 @@ try:
     from .temporal_fitting import (
         TemporalFittedModel,
         TemporalSearchResult,
-        _predict_from_state,
+        _predict_from_state,  # monkeypatch hook kept on this facade
         fit_temporal_model as _fit_temporal_model,
         fit_temporal_search as _fit_temporal_search,
     )
@@ -102,7 +102,7 @@ except ImportError:  # flat module imports
     from temporal_fitting import (
         TemporalFittedModel,
         TemporalSearchResult,
-        _predict_from_state,
+        _predict_from_state,  # monkeypatch hook kept on this facade
         fit_temporal_model as _fit_temporal_model,
         fit_temporal_search as _fit_temporal_search,
     )
@@ -174,7 +174,6 @@ def fit_temporal_model(
         history=history,
         use_cache=use_cache,
         warm_start=warm_start,
-        _predict_from_state_fn=_predict_from_state,
     )
 
 
@@ -236,5 +235,4 @@ def fit_temporal_search(
         min_improvement=min_improvement,
         expand_neighbours=expand_neighbours,
         _default_specs_fn=default_temporal_specs,
-        _predict_from_state_fn=_predict_from_state,
     )
