@@ -170,7 +170,17 @@ def installed_wheel(wheel_path, tmp_path_factory):
 
 
 def test_trimmed_wheel_imports_outside_the_repo(installed_wheel, tmp_path):
+    # Host installs can add meta path finders that redirect package imports to
+    # another source tree.  Keep only Python's own finders so the wheel is the
+    # package under test.
     code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(installed_wheel)!r})\n"
+        "standard = {'BuiltinImporter', 'FrozenImporter', 'PathFinder'}\n"
+        "sys.meta_path[:] = [\n"
+        "    finder for finder in sys.meta_path\n"
+        "    if getattr(finder, '__name__', type(finder).__name__) in standard\n"
+        "]\n"
         "import metacountregressor\n"
         "import metacountregressor.cmf_package\n"
         "import metacountregressor.cmf_hierarchy\n"
@@ -202,26 +212,54 @@ def sdist_path(tmp_path_factory):
     # A stale egg-info/SOURCES.txt leaks removed trees into the sdist.
     shutil.rmtree(build_dir, ignore_errors=True)
     shutil.rmtree(egg_info, ignore_errors=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "build",
+        "--sdist",
+        "--outdir",
+        str(out),
+    ]
+    isolated_proc = None
     try:
         proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "build",
-                "--sdist",
-                "--outdir",
-                str(out),
-            ],
+            cmd,
             cwd=REPO,
             capture_output=True,
             text=True,
             timeout=600,
         )
+        output = proc.stdout + proc.stderr
+        if proc.returncode != 0 and "Failed to create venv" in output:
+            # `build` makes an isolated venv with ensurepip.  Some hosts have
+            # a broken ensurepip; build from this environment instead when
+            # the backend is already installed.
+            isolated_proc = proc
+            cmd.insert(3, "--no-isolation")
+            proc = subprocess.run(
+                cmd,
+                cwd=REPO,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if proc.returncode != 0 and "Missing dependencies" in (
+                proc.stdout + proc.stderr
+            ):
+                pytest.skip(
+                    "cannot build sdist: isolated venv creation failed and "
+                    "no local build backend is available"
+                )
     finally:
         shutil.rmtree(build_dir, ignore_errors=True)
         shutil.rmtree(egg_info, ignore_errors=True)
     if proc.returncode != 0:
         tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-30:])
+        if isolated_proc is not None:
+            isolated_tail = "\n".join(
+                (isolated_proc.stdout + isolated_proc.stderr).splitlines()[-10:]
+            )
+            tail = f"{tail}\n\nisolated build output:\n{isolated_tail}"
         pytest.fail(f"`python -m build --sdist` failed (exit {proc.returncode}):\n{tail}")
     sdists = sorted(out.glob("*.tar.gz"))
     assert len(sdists) == 1, f"expected one sdist, built {sdists}"
