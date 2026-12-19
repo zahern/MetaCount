@@ -67,7 +67,12 @@ def _deserialise_warm_state(payload: Mapping[str, Any]) -> WarmStartState:
 
 
 class TemporalModelHistory:
-    """Persistent model-history cache for temporal candidate estimates."""
+    """Persistent model-history cache for temporal candidate estimates.
+
+    A cache hit returns the stored record and held-out predictions without
+    calling the prediction hook.  Use ``use_cache=False`` or a fresh history
+    when a patched hook must run on held-out predictions.
+    """
 
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
