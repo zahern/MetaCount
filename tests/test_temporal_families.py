@@ -940,6 +940,18 @@ def test_search_refit_held_out_predictions_honor_patched_hook(monkeypatch):
         cached.held_out_predictions[key].loc[test_labels].to_numpy(), 3.0
     )
 
+    # use_cache=False reruns the patched hook with the same history.
+    rerun = fit_temporal_search(
+        small, "speeding", **{**search_kwargs, "use_cache": False}
+    )
+    assert rerun.fitted_model is not None
+    assert len(calls) == calls_before_cache + len(result.folds)
+    assert rerun.selected_spec == spec
+    assert all(record["cache_hits"] == 0 for record in rerun.records)
+    np.testing.assert_allclose(
+        rerun.held_out_predictions[key].loc[test_labels].to_numpy(), 3.0
+    )
+
 
 def test_min_improvement_selects_simpler_model_within_tolerance(
     search_bundle,
