@@ -730,6 +730,8 @@ def _fit_outcome_on_train(
     if use_cache and history is not None:
         cached = history.get(cache_key)
         if cached is not None:
+            # Cache hits reuse stored predictions; they do not call the
+            # active prediction hook.  use_cache=False reruns the hook.
             state = history.get_state(cache_key)
             predictions = history.get_predictions(cache_key)
             return cached, state, design, predictions, None
@@ -1262,6 +1264,10 @@ def fit_temporal_search(
     one-group perturbations from :func:`temporal_neighbours`.  Models whose
     held-out deviance is within ``min_improvement`` of the best deviance are
     compared by complexity, so a simpler specification wins ties.
+
+    A cache hit reuses the stored fold predictions and fitted state without
+    calling ``_predict_from_state``.  Pass ``use_cache=False`` or a fresh
+    history to run a patched prediction hook on held-out predictions again.
     """
     cfg = design_config if design_config is not None else TemporalDesignConfig()
     default_specs = (

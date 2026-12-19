@@ -879,6 +879,68 @@ def test_fitted_model_and_search_result_predict_honor_patched_hook(
     assert len(calls) == 2
 
 
+def test_search_refit_held_out_predictions_honor_patched_hook(monkeypatch):
+    panel = _synthetic_panel(with_event_effect=True)
+    small = panel[
+        panel["fixture_id"].isin(["F0", "F1", "F2"])
+    ].reset_index(drop=True)
+    train_ids = small.index[small["fixture_id"] != "F2"].tolist()
+    test_ids = small.index[small["fixture_id"] == "F2"].tolist()
+    folds = make_folds(
+        small,
+        test_ids=test_ids,
+        train_ids=train_ids,
+        groups=small["fixture_id"],
+    )
+    spec = TemporalSpec("none", calendar="none", event="none")
+    original_predict = temporal_families_module._predict_from_state
+    calls = []
+
+    def constant_predict(*args, **kwargs):
+        calls.append(True)
+        prediction = original_predict(*args, **kwargs)
+        return np.full(np.asarray(prediction).shape, 3.0, dtype=float)
+
+    monkeypatch.setattr(
+        temporal_families_module, "_predict_from_state", constant_predict
+    )
+    history = TemporalModelHistory()
+    search_kwargs = {
+        "specs": [spec],
+        "exposure_col": "exposure",
+        "base_terms": ["spatial_x"],
+        "fixture_col": "fixture_id",
+        "segment_col": "segment_id",
+        "family": "poisson",
+        "R": 3,
+        "folds": folds,
+        "history": history,
+        "refit": True,
+    }
+    result = fit_temporal_search(small, "speeding", **search_kwargs)
+    assert result.fitted_model is not None
+    assert calls == [True] * len(result.folds)
+    key = result.selected_spec.canonical_hash()
+    test_labels = small.index[small["fixture_id"] == "F2"]
+    heldout = result.held_out_predictions[key]
+    assert heldout.index.equals(small.index)
+    assert heldout.drop(index=test_labels).isna().all()
+    np.testing.assert_allclose(heldout.loc[test_labels].to_numpy(), 3.0)
+
+    # A cache hit reuses stored predictions and does not call the hook.
+    calls_before_cache = len(calls)
+    cached = fit_temporal_search(small, "speeding", **search_kwargs)
+    assert len(calls) == calls_before_cache
+    assert cached.selected_spec == spec
+    assert all(
+        record["cache_hits"] == len(result.folds)
+        for record in cached.records
+    )
+    np.testing.assert_allclose(
+        cached.held_out_predictions[key].loc[test_labels].to_numpy(), 3.0
+    )
+
+
 def test_min_improvement_selects_simpler_model_within_tolerance(
     search_bundle,
 ):

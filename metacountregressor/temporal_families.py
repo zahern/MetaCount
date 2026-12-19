@@ -22,8 +22,10 @@ The temporal decisions are explicit and independently selectable:
 The design builder records parent terms and reference levels.  The search
 rejects invalid specifications, duplicate canonical specifications and
 equivalent (aliased) design matrices.  It caches estimates and aligns warm
-starts by coefficient name.  All synthetic examples in the test suite are
-clearly labelled as synthetic.
+starts by coefficient name.  A cache hit returns stored held-out predictions
+without calling the prediction hook; pass ``use_cache=False`` or a fresh
+history to run a patched hook again.  All synthetic examples in the test
+suite are clearly labelled as synthetic.
 
 Downstream comparison boundary
 ------------------------------
@@ -212,6 +214,10 @@ def fit_temporal_search(
     one-group perturbations from :func:`temporal_neighbours`.  Models whose
     held-out deviance is within ``min_improvement`` of the best deviance are
     compared by complexity, so a simpler specification wins ties.
+
+    A cache hit reuses the stored fold predictions and fitted state without
+    calling ``_predict_from_state``.  Pass ``use_cache=False`` or a fresh
+    history to run a patched prediction hook on held-out predictions again.
     """
     return _fit_temporal_search(
         frame,
