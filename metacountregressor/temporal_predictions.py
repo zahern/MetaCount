@@ -55,13 +55,17 @@ def export_segment_bin_predictions(
     bin_col: str = "bin",
     level: float = 0.90,
     include_uncertainty: bool = True,
+    forecast_issue_time: Any = None,
+    feature_provenance: Any = None,
+    target_time: Any = None,
 ) -> pd.DataFrame:
     """Export segment-by-bin speeding and hard-braking predictions.
 
     The returned table contains ``fixture_id,segment_id,bin,pred_speeding,
     pred_braking`` plus observation-level predictive bounds when requested.
     Zero-exposure rows receive zero predictions; exposure is never used as a
-    predictor.
+    predictor.  When ``forecast_issue_time`` or ``feature_provenance`` is
+    supplied, each model validates feature availability before prediction.
     """
     speeding = _coerce_fitted_model(speeding_model, role="speeding")
     braking = _coerce_fitted_model(braking_model, role="braking")
@@ -75,8 +79,18 @@ def export_segment_bin_predictions(
             "speeding_model and braking_model must fit different outcome columns"
         )
     output = frame[[fixture_col, segment_col, bin_col]].reset_index(drop=True).copy()
-    speeding_mean = speeding.predict(frame)
-    braking_mean = braking.predict(frame)
+    speeding_mean = speeding.predict(
+        frame,
+        forecast_issue_time=forecast_issue_time,
+        feature_provenance=feature_provenance,
+        target_time=target_time,
+    )
+    braking_mean = braking.predict(
+        frame,
+        forecast_issue_time=forecast_issue_time,
+        feature_provenance=feature_provenance,
+        target_time=target_time,
+    )
     output["pred_speeding"] = speeding_mean
     output["pred_braking"] = braking_mean
     if include_uncertainty:
@@ -486,6 +500,9 @@ def compare_temporal_model_surfaces(
     speeding_weight: float = 1.0,
     braking_weight: float = 1.0,
     baseline: Optional[str] = None,
+    forecast_issue_time: Any = None,
+    feature_provenance: Any = None,
+    target_time: Any = None,
 ) -> dict[str, Any]:
     """Export fitted model pairs and compare their forecast decisions.
 
@@ -496,7 +513,9 @@ def compare_temporal_model_surfaces(
     Each pair is exported with :func:`export_segment_bin_predictions`, then
     compared with :func:`compare_temporal_forecast_surfaces` using the same
     decision policy.  Pass a held-out frame and models fitted on training data
-    to compare held-out decisions; this helper does not refit models.
+    to compare held-out decisions; this helper does not refit models.  When
+    supplied, issue-time and provenance arguments are forwarded to every
+    exported surface's production prediction path.
     """
     if not isinstance(models, Mapping):
         raise TypeError(
@@ -537,6 +556,9 @@ def compare_temporal_model_surfaces(
             bin_col=bin_col,
             level=level,
             include_uncertainty=include_uncertainty,
+            forecast_issue_time=forecast_issue_time,
+            feature_provenance=feature_provenance,
+            target_time=target_time,
         )
     return compare_temporal_forecast_surfaces(
         exported,

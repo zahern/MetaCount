@@ -45,7 +45,7 @@ original import path.
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import pandas as pd
 
@@ -82,6 +82,11 @@ try:
         export_segment_bin_predictions,
     )
     from .validation import ValidationFolds
+    from .temporal_validation import (
+        TemporalFeatureProvenance,
+        TemporalLeakageError,
+        validate_temporal_features,
+    )
 except ImportError:  # flat module imports
     from experiment_package import ExperimentBuilder
     from temporal_design import (
@@ -115,6 +120,11 @@ except ImportError:  # flat module imports
         export_segment_bin_predictions,
     )
     from validation import ValidationFolds
+    from temporal_validation import (
+        TemporalFeatureProvenance,
+        TemporalLeakageError,
+        validate_temporal_features,
+    )
 
 __all__ = [
     "GENERAL_FAMILIES",
@@ -125,6 +135,8 @@ __all__ = [
     "TemporalBaseline",
     "TemporalDesignConfig",
     "TemporalFamilyDesign",
+    "TemporalFeatureProvenance",
+    "TemporalLeakageError",
     "TemporalSpec",
     "TemporalModelHistory",
     "TemporalSearchResult",
@@ -140,6 +152,7 @@ __all__ = [
     "fit_temporal_model",
     "fit_temporal_search",
     "temporal_neighbours",
+    "validate_temporal_features",
 ]
 
 
@@ -159,8 +172,14 @@ def fit_temporal_model(
     history: Optional[TemporalModelHistory] = None,
     use_cache: bool = True,
     warm_start: bool = True,
+    forecast_issue_time: Any = None,
+    feature_provenance: Any = None,
 ) -> TemporalFittedModel:
-    """Fit one temporal specification with the production count likelihood."""
+    """Fit one temporal specification with the production count likelihood.
+
+    When ``forecast_issue_time`` or ``feature_provenance`` is supplied, model
+    features must be available at the forecast issue time.
+    """
     return _fit_temporal_model(
         frame,
         outcome_col,
@@ -176,6 +195,8 @@ def fit_temporal_model(
         history=history,
         use_cache=use_cache,
         warm_start=warm_start,
+        forecast_issue_time=forecast_issue_time,
+        feature_provenance=feature_provenance,
     )
 
 
@@ -201,6 +222,8 @@ def fit_temporal_search(
     refit: bool = True,
     min_improvement: float = 1e-9,
     expand_neighbours: bool = False,
+    forecast_issue_time: Any = None,
+    feature_provenance: Any = None,
 ) -> TemporalSearchResult:
     """Compare temporal specifications with fixture-disjoint held-out data.
 
@@ -240,5 +263,7 @@ def fit_temporal_search(
         refit=refit,
         min_improvement=min_improvement,
         expand_neighbours=expand_neighbours,
+        forecast_issue_time=forecast_issue_time,
+        feature_provenance=feature_provenance,
         _default_specs_fn=default_temporal_specs,
     )

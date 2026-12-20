@@ -233,6 +233,8 @@ __all__ = [
     "TemporalBaseline",
     "TemporalDesignConfig",
     "TemporalFamilyDesign",
+    "TemporalFeatureProvenance",
+    "TemporalLeakageError",
     "build_temporal_design",
     "default_temporal_specs",
     "temporal_candidates",
@@ -246,6 +248,7 @@ __all__ = [
     "export_segment_bin_predictions",
     "compare_temporal_forecast_surfaces",
     "compare_temporal_model_surfaces",
+    "validate_temporal_features",
     # Pavement structure -> Approximate Bayesian Computation (ABC)
     "export_pavement_bayes",
     "export_pavement_structure",
@@ -495,6 +498,10 @@ _EXPORTS = {
     "TemporalDesignConfig": ("temporal_families", "TemporalDesignConfig"),
     "TemporalFamilyDesign": (
         "temporal_families", "TemporalFamilyDesign"),
+    "TemporalFeatureProvenance": (
+        "temporal_families", "TemporalFeatureProvenance"),
+    "TemporalLeakageError": (
+        "temporal_families", "TemporalLeakageError"),
     "build_temporal_design": (
         "temporal_families", "build_temporal_design"),
     "default_temporal_specs": (
@@ -517,6 +524,8 @@ _EXPORTS = {
         "temporal_families", "compare_temporal_forecast_surfaces"),
     "compare_temporal_model_surfaces": (
         "temporal_families", "compare_temporal_model_surfaces"),
+    "validate_temporal_features": (
+        "temporal_families", "validate_temporal_features"),
     # Pavement structure -> Approximate Bayesian Computation (ABC)
     "export_pavement_bayes": ("pavement_bayes", "export_search_result"),
     "export_pavement_structure": ("pavement_bayes", "export_structure"),

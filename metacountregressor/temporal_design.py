@@ -16,6 +16,21 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+try:
+    from .temporal_validation import (
+        TemporalFeatureProvenance,
+        TemporalLeakageError,
+        normalise_feature_provenance,
+        validate_temporal_features,
+    )
+except ImportError:  # flat module imports
+    from temporal_validation import (
+        TemporalFeatureProvenance,
+        TemporalLeakageError,
+        normalise_feature_provenance,
+        validate_temporal_features,
+    )
+
 __all__ = [
     "GENERAL_FAMILIES",
     "CALENDAR_FAMILIES",
@@ -25,6 +40,8 @@ __all__ = [
     "TemporalBaseline",
     "TemporalDesignConfig",
     "TemporalFamilyDesign",
+    "TemporalFeatureProvenance",
+    "TemporalLeakageError",
     "TemporalSpec",
     "build_temporal_design",
     "candidates",
@@ -32,6 +49,7 @@ __all__ = [
     "design",
     "extended_candidates",
     "temporal_neighbours",
+    "validate_temporal_features",
 ]
 
 
@@ -422,10 +440,12 @@ def _build_feature_frame(
     }
     parents: dict[str, tuple[str, ...]] = {}
     external_parents: dict[str, tuple[str, ...]] = {}
+    feature_sources: dict[str, tuple[str, ...]] = {}
     metadata: dict[str, Any] = {
         "spec": spec.to_dict(),
         "config": config.to_dict(),
         "external_parents": external_parents,
+        "feature_sources": feature_sources,
     }
 
     if spec.general == "fourier":
@@ -436,6 +456,8 @@ def _build_feature_frame(
             features[sin_name] = np.sin(angle).astype(float)
             features[cos_name] = np.cos(angle).astype(float)
             groups["general"].extend([sin_name, cos_name])
+            feature_sources[sin_name] = (config.hour_col,)
+            feature_sources[cos_name] = (config.hour_col,)
     elif spec.general == "hour_dummies":
         hour_index = np.floor(hour).astype(int)
         for level in range(24):
@@ -444,6 +466,7 @@ def _build_feature_frame(
             name = f"hour_{level}"
             features[name] = (hour_index == level).astype(float)
             groups["general"].append(name)
+            feature_sources[name] = (config.hour_col,)
         external_parents["hour"] = (config.hour_col,)
 
     if spec.calendar == "weekday":
@@ -453,6 +476,7 @@ def _build_feature_frame(
             name = f"weekday_{level}"
             features[name] = (weekday_int == level).astype(float)
             groups["calendar"].append(name)
+            feature_sources[name] = (config.weekday_col,)
 
     phase_arrays: dict[str, np.ndarray] = {}
     if spec.event == "phases":
@@ -462,9 +486,12 @@ def _build_feature_frame(
         features["pre_game"] = pre
         features["post_game"] = post
         groups["event"].extend(["pre_game", "post_game"])
+        feature_sources["pre_game"] = (config.relative_hour_col,)
+        feature_sources["post_game"] = (config.relative_hour_col,)
     elif spec.event == "relative_linear":
         features["relative_hour"] = relative.astype(float)
         groups["event"].append("relative_hour")
+        feature_sources["relative_hour"] = (config.relative_hour_col,)
     elif spec.event == "piecewise":
         pre_basis = np.minimum(relative, 0.0)
         during_basis = np.clip(relative, 0.0, config.post_start_hour)
@@ -476,23 +503,33 @@ def _build_feature_frame(
         ):
             features[name] = values.astype(float)
             groups["event"].append(name)
+            feature_sources[name] = (config.relative_hour_col,)
         external_parents["event_piecewise"] = (
             config.relative_hour_col,
             config.post_start_hour,
         )
 
-    def add_numeric_phase_terms(prefix: str, values: np.ndarray) -> None:
+    def add_numeric_phase_terms(
+        prefix: str,
+        values: np.ndarray,
+        source_columns: Sequence[str],
+    ) -> None:
         for suffix, phase_name in _PHASE_TERMS:
             name = f"{prefix}_{suffix}"
             features[name] = (values * phase_arrays[suffix]).astype(float)
             groups["interaction"].append(name)
             parents[name] = (phase_name,)
+            feature_sources[name] = tuple(source_columns)
 
     if spec.interaction == "distance_phase":
         distance = _numeric_column(
             frame, config.distance_col, context="distance_phase interaction"
         )
-        add_numeric_phase_terms("distance", distance)
+        add_numeric_phase_terms(
+            "distance",
+            distance,
+            (config.distance_col, config.relative_hour_col),
+        )
         external_parents[config.distance_col] = (config.distance_col,)
     elif spec.interaction == "lanes_clock":
         lanes = _numeric_column(
@@ -508,6 +545,8 @@ def _build_feature_frame(
             groups["interaction"].extend([sin_name, cos_name])
             parents[sin_name] = (sin_parent,)
             parents[cos_name] = (cos_parent,)
+            feature_sources[sin_name] = (config.lanes_col, config.hour_col)
+            feature_sources[cos_name] = (config.lanes_col, config.hour_col)
         external_parents[config.lanes_col] = (config.lanes_col,)
     elif spec.interaction == "road_class_phase":
         if config.road_class_col not in frame.columns:
@@ -525,7 +564,11 @@ def _build_feature_frame(
                 raise ValueError(
                     f"road_class_phase column {config.road_class_col!r} is non-finite"
                 )
-            add_numeric_phase_terms("road_class", road_class)
+            add_numeric_phase_terms(
+                "road_class",
+                road_class,
+                (config.road_class_col, config.relative_hour_col),
+            )
             external_parents[config.road_class_col] = (
                 config.road_class_col,
             )
@@ -565,6 +608,7 @@ def _build_feature_frame(
                 indicator = (series_str == level).astype(float)
                 features[main] = indicator
                 groups["interaction"].append(main)
+                feature_sources[main] = (config.road_class_col,)
                 for suffix, phase_name in _PHASE_TERMS:
                     name = f"{main}_{suffix}"
                     features[name] = (
@@ -572,6 +616,10 @@ def _build_feature_frame(
                     )
                     groups["interaction"].append(name)
                     parents[name] = (main, phase_name)
+                    feature_sources[name] = (
+                        config.road_class_col,
+                        config.relative_hour_col,
+                    )
             external_parents[config.road_class_col] = (
                 config.road_class_col,
             )
@@ -585,6 +633,10 @@ def _build_feature_frame(
         ).astype(float)
         groups["interaction"].append(name)
         parents[name] = ("post_game",)
+        feature_sources[name] = (
+            config.speed_limit_col,
+            config.relative_hour_col,
+        )
         external_parents[config.speed_limit_col] = (
             config.speed_limit_col,
         )
@@ -710,6 +762,117 @@ def _rank_drop(
     return active, dropped
 
 
+def _temporal_design_input_columns(
+    spec: TemporalSpec, config: TemporalDesignConfig
+) -> tuple[str, ...]:
+    columns = [config.hour_col, config.weekday_col, config.relative_hour_col]
+    if spec.interaction == "distance_phase":
+        columns.append(config.distance_col)
+    elif spec.interaction == "lanes_clock":
+        columns.append(config.lanes_col)
+    elif spec.interaction == "road_class_phase":
+        columns.append(config.road_class_col)
+    elif spec.interaction == "speed_limit_postgame":
+        columns.append(config.speed_limit_col)
+    return tuple(dict.fromkeys(columns))
+
+
+def _design_feature_provenance(
+    frame: pd.DataFrame,
+    features: pd.DataFrame,
+    spec: TemporalSpec,
+    config: TemporalDesignConfig,
+    feature_sources: Mapping[str, Sequence[str]],
+    *,
+    forecast_issue_time: Any,
+    target_time: Any,
+    feature_provenance: Any,
+    required_features: Sequence[str],
+) -> Optional[list[dict[str, Any]]]:
+    if forecast_issue_time is None and feature_provenance is None:
+        return None
+    provided_records = normalise_feature_provenance(feature_provenance)
+    issue_default = forecast_issue_time
+    if issue_default is None and provided_records:
+        issue_default = provided_records[0].forecast_issue_time
+    if issue_default is None:
+        raise ValueError(
+            "forecast_issue_time is required when validating temporal features"
+        )
+    by_name: dict[str, TemporalFeatureProvenance] = {}
+    for record in provided_records:
+        by_name.setdefault(record.feature_name, record)
+    required = [str(name) for name in required_features]
+    if required:
+        validate_temporal_features(
+            provided_records,
+            forecast_issue_time=forecast_issue_time,
+            n_rows=len(frame),
+            required_features=required,
+        )
+
+    input_columns = _temporal_design_input_columns(spec, config)
+    scheduled_columns = {
+        config.hour_col,
+        config.weekday_col,
+        config.relative_hour_col,
+    }
+    for column in input_columns:
+        if column in by_name:
+            continue
+        source_type = "scheduled" if column in scheduled_columns else "static"
+        by_name[column] = TemporalFeatureProvenance(
+            feature_name=column,
+            observation_time=issue_default,
+            available_at=issue_default,
+            forecast_issue_time=issue_default,
+            source_type=source_type,
+        )
+    provided_names = {record.feature_name for record in provided_records}
+    all_records = list(provided_records)
+    for column in input_columns:
+        if column not in provided_names:
+            all_records.append(by_name[column])
+    for feature_name in features.columns:
+        name = str(feature_name)
+        if name in by_name:
+            continue
+        sources = tuple(feature_sources.get(name, ()))
+        source_records = [
+            by_name[source] for source in sources if source in by_name
+        ]
+        if not source_records:
+            source_records = [
+                by_name[column]
+                for column in input_columns
+                if column in by_name
+            ][:1]
+        if len(source_records) == 1:
+            available_at = source_records[0].available_at
+            source_type = source_records[0].source_type
+        else:
+            available_at = issue_default
+            source_types = {record.source_type for record in source_records}
+            source_type = (
+                source_types.pop() if len(source_types) == 1 else "derived"
+            )
+        by_name[name] = TemporalFeatureProvenance(
+            feature_name=name,
+            observation_time=(
+                target_time if target_time is not None else issue_default
+            ),
+            available_at=available_at,
+            forecast_issue_time=issue_default,
+            source_type=source_type,
+        )
+        all_records.append(by_name[name])
+    return validate_temporal_features(
+        all_records,
+        forecast_issue_time=forecast_issue_time,
+        n_rows=len(frame),
+    )
+
+
 def build_temporal_design(
     frame: pd.DataFrame,
     spec: TemporalSpec,
@@ -718,14 +881,40 @@ def build_temporal_design(
     baseline: Optional[TemporalBaseline | Mapping[str, Any]] = None,
     drop_constant: bool = True,
     check_rank: bool = True,
+    forecast_issue_time: Any = None,
+    target_time: Any = None,
+    feature_provenance: Any = None,
+    required_features: Sequence[str] = (),
 ) -> TemporalFamilyDesign:
-    """Build a production temporal design with metadata and rank handling."""
+    """Build a production temporal design with metadata and rank handling.
+
+    When ``forecast_issue_time`` or ``feature_provenance`` is supplied, every
+    declared feature and every required feature must be available at the
+    forecast issue time.  Required deterministic design inputs that are not
+    declared explicitly are recorded as scheduled (clock/event time) or static
+    (road/segment attributes) and receive ``available_at=forecast_issue_time``.
+    Unavailable or undeclared required features raise
+    :class:`TemporalLeakageError`.
+    """
     if not isinstance(spec, TemporalSpec):
         raise TypeError("spec must be a TemporalSpec")
     cfg = config if config is not None else TemporalDesignConfig()
     features, groups, parents, references, baseline_out, metadata = (
         _build_feature_frame(frame, spec, cfg, baseline)
     )
+    provenance_metadata = _design_feature_provenance(
+        frame,
+        features,
+        spec,
+        cfg,
+        metadata.get("feature_sources", {}),
+        forecast_issue_time=forecast_issue_time,
+        target_time=target_time,
+        feature_provenance=feature_provenance,
+        required_features=required_features,
+    )
+    if provenance_metadata is not None:
+        metadata["feature_provenance"] = provenance_metadata
     collisions: list[str] = []
     for column in features.columns:
         if column not in frame.columns:

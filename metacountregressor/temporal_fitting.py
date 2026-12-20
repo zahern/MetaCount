@@ -55,6 +55,11 @@ except ImportError:  # flat module imports
     from temporal_history import TemporalModelHistory, WarmStartState
     from validation import ValidationFolds, make_folds
 
+try:
+    from .temporal_validation import validate_temporal_features
+except ImportError:  # flat module imports
+    from temporal_validation import validate_temporal_features
+
 __all__ = [
     "TemporalFittedModel",
     "TemporalSearchResult",
@@ -118,8 +123,19 @@ class TemporalFittedModel:
             for name, members in self.design.groups.items()
         }
 
-    def predict(self, frame: pd.DataFrame) -> np.ndarray:
-        """Predict expected counts on a row-level forecast frame."""
+    def predict(
+        self,
+        frame: pd.DataFrame,
+        *,
+        forecast_issue_time: Any = None,
+        feature_provenance: Any = None,
+        target_time: Any = None,
+    ) -> np.ndarray:
+        """Predict expected counts on a row-level forecast frame.
+
+        When ``forecast_issue_time`` or ``feature_provenance`` is supplied,
+        feature availability is validated before the design is built.
+        """
         design = build_temporal_design(
             frame,
             self.spec,
@@ -127,6 +143,10 @@ class TemporalFittedModel:
             baseline=self.baseline,
             drop_constant=False,
             check_rank=False,
+            forecast_issue_time=forecast_issue_time,
+            target_time=target_time,
+            feature_provenance=feature_provenance,
+            required_features=self.base_terms,
         )
         return _active_predict_from_state()(
             self.state,
@@ -143,9 +163,21 @@ class TemporalFittedModel:
         frame: pd.DataFrame,
         *,
         level: float = 0.90,
+        forecast_issue_time: Any = None,
+        feature_provenance: Any = None,
+        target_time: Any = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return observation-level predictive intervals for counts."""
-        return _predictive_interval(self.predict(frame), self.state, level=level)
+        return _predictive_interval(
+            self.predict(
+                frame,
+                forecast_issue_time=forecast_issue_time,
+                feature_provenance=feature_provenance,
+                target_time=target_time,
+            ),
+            self.state,
+            level=level,
+        )
 
 
 @dataclass
@@ -189,14 +221,36 @@ class TemporalSearchResult:
             )
         return self.fitted_model
 
-    def predict(self, frame: pd.DataFrame) -> np.ndarray:
-        return self._require_fitted_model().predict(frame)
+    def predict(
+        self,
+        frame: pd.DataFrame,
+        *,
+        forecast_issue_time: Any = None,
+        feature_provenance: Any = None,
+        target_time: Any = None,
+    ) -> np.ndarray:
+        return self._require_fitted_model().predict(
+            frame,
+            forecast_issue_time=forecast_issue_time,
+            feature_provenance=feature_provenance,
+            target_time=target_time,
+        )
 
     def predict_interval(
-        self, frame: pd.DataFrame, *, level: float = 0.90
+        self,
+        frame: pd.DataFrame,
+        *,
+        level: float = 0.90,
+        forecast_issue_time: Any = None,
+        feature_provenance: Any = None,
+        target_time: Any = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         return self._require_fitted_model().predict_interval(
-            frame, level=level
+            frame,
+            level=level,
+            forecast_issue_time=forecast_issue_time,
+            feature_provenance=feature_provenance,
+            target_time=target_time,
         )
 
 
@@ -682,6 +736,8 @@ def _fit_outcome_on_train(
     warm_start: bool,
     fold_id: Optional[Hashable],
     role: str,
+    forecast_issue_time: Any = None,
+    feature_provenance: Any = None,
 ) -> _OutcomeFitResult:
     spec.validate()
     if family not in _COUNT_FAMILIES:
@@ -690,7 +746,13 @@ def _fit_outcome_on_train(
         train_frame, outcome_col, exposure_col, fork="fit"
     )
     design = build_temporal_design(
-        train_frame, spec, design_config, baseline=None
+        train_frame,
+        spec,
+        design_config,
+        baseline=None,
+        forecast_issue_time=forecast_issue_time,
+        feature_provenance=feature_provenance,
+        required_features=tuple(base_terms),
     )
     group_id_col = _heterogeneity_group_column(
         spec,
@@ -886,6 +948,9 @@ def _fit_outcome_on_train(
                 baseline=design.baseline,
                 drop_constant=False,
                 check_rank=False,
+                forecast_issue_time=forecast_issue_time,
+                feature_provenance=feature_provenance,
+                required_features=tuple(base_terms),
             )
             prediction = _active_predict_from_state()(
                 state,
@@ -964,6 +1029,8 @@ class _FitContext:
     history: Optional[TemporalModelHistory]
     use_cache: bool
     warm_start: bool
+    forecast_issue_time: Any = None
+    feature_provenance: Any = None
 
     def fit(
         self,
@@ -992,6 +1059,8 @@ class _FitContext:
             warm_start=self.warm_start,
             fold_id=fold_id,
             role=role,
+            forecast_issue_time=self.forecast_issue_time,
+            feature_provenance=self.feature_provenance,
         )
 
 
@@ -1185,8 +1254,14 @@ def fit_temporal_model(
     history: Optional[TemporalModelHistory] = None,
     use_cache: bool = True,
     warm_start: bool = True,
+    forecast_issue_time: Any = None,
+    feature_provenance: Any = None,
 ) -> TemporalFittedModel:
-    """Fit one temporal specification with the production count likelihood."""
+    """Fit one temporal specification with the production count likelihood.
+
+    When ``forecast_issue_time`` or ``feature_provenance`` is supplied, all
+    model features must be available at the forecast issue time.
+    """
     cfg = design_config if design_config is not None else TemporalDesignConfig()
     if not isinstance(spec, TemporalSpec):
         raise TypeError("spec must be a TemporalSpec")
@@ -1205,6 +1280,8 @@ def fit_temporal_model(
         history=history,
         use_cache=use_cache,
         warm_start=warm_start,
+        forecast_issue_time=forecast_issue_time,
+        feature_provenance=feature_provenance,
     )
     record, state, design, _, _ = fit_context.fit(
         frame, spec=spec, role="full-fit"
@@ -1250,6 +1327,8 @@ def fit_temporal_search(
     refit: bool = True,
     min_improvement: float = 1e-9,
     expand_neighbours: bool = False,
+    forecast_issue_time: Any = None,
+    feature_provenance: Any = None,
     _default_specs_fn: Optional[Callable[..., list[TemporalSpec]]] = None,
 ) -> TemporalSearchResult:
     """Compare temporal specifications with fixture-disjoint held-out data.
@@ -1297,6 +1376,13 @@ def fit_temporal_search(
     working = frame.reset_index(drop=True).copy()
     # Preserve original row labels for returned held-out predictions.
     original_index = frame.index.copy()
+    if forecast_issue_time is not None or feature_provenance is not None:
+        validate_temporal_features(
+            feature_provenance,
+            forecast_issue_time=forecast_issue_time,
+            n_rows=len(working),
+            required_features=tuple(base_terms),
+        )
     if folds is None:
         folds = make_folds(
             working,
@@ -1512,6 +1598,21 @@ def fit_temporal_search(
     selected_spec = TemporalSpec.from_dict(best["spec"])
     selected_hash = str(best["spec_hash"])
     selected_groups = dict(best.get("selected_groups", {}))
+    selected_provenance: Optional[list[dict[str, Any]]] = None
+    if forecast_issue_time is not None or feature_provenance is not None:
+        selected_design_for_provenance = build_temporal_design(
+            working,
+            selected_spec,
+            cfg,
+            baseline=None,
+            forecast_issue_time=forecast_issue_time,
+            feature_provenance=feature_provenance,
+            required_features=tuple(base_terms),
+        )
+        selected_provenance = selected_design_for_provenance.metadata.get(
+            "feature_provenance"
+        )
+        best["feature_provenance"] = selected_provenance
     fitted_model: Optional[TemporalFittedModel] = None
     if refit:
         # Refit the winner on all fixtures and store it for prediction/export.
@@ -1523,6 +1624,8 @@ def fit_temporal_search(
                 "Selected temporal model failed during full-data refit: "
                 f"{final_record.get('error')}"
             )
+        if selected_provenance is not None:
+            final_design.metadata["feature_provenance"] = selected_provenance
         fitted_model = _make_fitted_model(
             final_state,
             final_design,
