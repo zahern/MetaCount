@@ -228,6 +228,27 @@ __all__ = [
     "TEMPORAL_STAGES",
     "PHASE_LEVELS",
     "DEFAULT_HARMONIC_PERIOD_MINUTES",
+    # Separable temporal families and production temporal search
+    "TemporalSpec",
+    "TemporalBaseline",
+    "TemporalDesignConfig",
+    "TemporalFamilyDesign",
+    "TemporalFeatureProvenance",
+    "TemporalLeakageError",
+    "build_temporal_design",
+    "default_temporal_specs",
+    "temporal_candidates",
+    "extended_temporal_candidates",
+    "temporal_neighbours",
+    "TemporalModelHistory",
+    "TemporalFittedModel",
+    "TemporalSearchResult",
+    "fit_temporal_model",
+    "fit_temporal_search",
+    "export_segment_bin_predictions",
+    "compare_temporal_forecast_surfaces",
+    "compare_temporal_model_surfaces",
+    "validate_temporal_features",
     # Pavement structure -> Approximate Bayesian Computation (ABC)
     "export_pavement_bayes",
     "export_pavement_structure",
@@ -471,6 +492,40 @@ _EXPORTS = {
     "PHASE_LEVELS": ("temporal_forms", "PHASE_LEVELS"),
     "DEFAULT_HARMONIC_PERIOD_MINUTES": (
         "temporal_forms", "DEFAULT_HARMONIC_PERIOD_MINUTES"),
+    # Separable temporal families and production temporal search
+    "TemporalSpec": ("temporal_families", "TemporalSpec"),
+    "TemporalBaseline": ("temporal_families", "TemporalBaseline"),
+    "TemporalDesignConfig": ("temporal_families", "TemporalDesignConfig"),
+    "TemporalFamilyDesign": (
+        "temporal_families", "TemporalFamilyDesign"),
+    "TemporalFeatureProvenance": (
+        "temporal_families", "TemporalFeatureProvenance"),
+    "TemporalLeakageError": (
+        "temporal_families", "TemporalLeakageError"),
+    "build_temporal_design": (
+        "temporal_families", "build_temporal_design"),
+    "default_temporal_specs": (
+        "temporal_families", "default_temporal_specs"),
+    "temporal_candidates": ("temporal_families", "candidates"),
+    "extended_temporal_candidates": (
+        "temporal_families", "extended_candidates"),
+    "temporal_neighbours": ("temporal_families", "temporal_neighbours"),
+    "TemporalModelHistory": (
+        "temporal_families", "TemporalModelHistory"),
+    "TemporalFittedModel": (
+        "temporal_families", "TemporalFittedModel"),
+    "TemporalSearchResult": (
+        "temporal_families", "TemporalSearchResult"),
+    "fit_temporal_model": ("temporal_families", "fit_temporal_model"),
+    "fit_temporal_search": ("temporal_families", "fit_temporal_search"),
+    "export_segment_bin_predictions": (
+        "temporal_families", "export_segment_bin_predictions"),
+    "compare_temporal_forecast_surfaces": (
+        "temporal_families", "compare_temporal_forecast_surfaces"),
+    "compare_temporal_model_surfaces": (
+        "temporal_families", "compare_temporal_model_surfaces"),
+    "validate_temporal_features": (
+        "temporal_families", "validate_temporal_features"),
     # Pavement structure -> Approximate Bayesian Computation (ABC)
     "export_pavement_bayes": ("pavement_bayes", "export_search_result"),
     "export_pavement_structure": ("pavement_bayes", "export_structure"),
