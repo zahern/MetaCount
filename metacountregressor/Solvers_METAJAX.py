@@ -119,15 +119,34 @@ def _count_mutex_violations(roles, vars_list, mutex_groups):
 
 
 def _repair_mutex(roles, vars_list, mutex_groups, rng=None, allowed_roles=None,
-                  keep_indices=None):
+                  keep_indices=None, requires=None):
     """Force at most one active variable per mutual-exclusion group.
 
-    Variables that must stay active (protected nonzero-only roles or
-    ``keep_indices``) take precedence when choosing the survivor.
+    Variables that must stay active (protected nonzero-only roles, then
+    ``keep_indices``) take precedence when choosing the survivor.  Within a
+    keep class, a variable whose heredity ancestry requires another member of
+    the same group is avoided because it cannot remain active under the
+    mutex constraint.
     """
     if rng is None:
         rng = np.random
     keep_set = {int(i) for i in (keep_indices or ())}
+
+    def _requires_group_member(idx, group):
+        if not requires:
+            return False
+        seen = set()
+        stack = [vars_list[idx]]
+        while stack:
+            child = stack.pop()
+            for parent in requires.get(child, ()) or ():
+                if parent in group:
+                    return True
+                if parent in vars_list and parent not in seen:
+                    seen.add(parent)
+                    stack.append(parent)
+        return False
+
     for group in mutex_groups:
         active = [
             i for i, v in enumerate(vars_list)
@@ -143,11 +162,13 @@ def _repair_mutex(roles, vars_list, mutex_groups, rng=None, allowed_roles=None,
             ]
         soft_kept = [i for i in active if i in keep_set]
         if hard_protected:
-            keep = hard_protected[0]
+            pool = hard_protected
         elif soft_kept:
-            keep = soft_kept[0]
+            pool = soft_kept
         else:
-            keep = active[0]
+            pool = active
+        viable = [i for i in pool if not _requires_group_member(i, group)]
+        keep = viable[0] if viable else pool[0]
         for i in active:
             if i == keep:
                 continue
@@ -522,6 +543,33 @@ class AdvancedSimulatedAnnealing:
         seen = set()
         activation_cache = {}
 
+        def _heredity_closure(idx):
+            closure = set()
+            stack = [idx]
+            while stack:
+                child = stack.pop()
+                if not requires:
+                    continue
+                for parent in requires.get(var_names[child], ()) or ():
+                    pidx = var_index.get(parent)
+                    if pidx is not None and pidx not in closure:
+                        closure.add(pidx)
+                        stack.append(pidx)
+            return closure
+
+        def _closure_mutex_conflict(idx):
+            if not mutex:
+                return False
+            closure = _heredity_closure(idx)
+            if not closure:
+                return False
+            names = {var_names[idx]}
+            names.update(var_names[j] for j in closure)
+            return any(
+                len(names.intersection(group)) > 1
+                for group in mutex
+            )
+
         def _can_activate(idx, visiting=None):
             if idx in activation_cache:
                 return activation_cache[idx]
@@ -545,6 +593,8 @@ class AdvancedSimulatedAnnealing:
                         ok = False
                         break
             visiting.discard(idx)
+            if ok and _closure_mutex_conflict(idx):
+                ok = False
             activation_cache[idx] = ok
             return ok
 
@@ -649,6 +699,7 @@ class AdvancedSimulatedAnnealing:
                     roles, var_names, mutex, rng=np.random,
                     allowed_roles=allowed_effective,
                     keep_indices=needed | extra_keep | min_keep,
+                    requires=requires,
                 )
             if tuple(int(r) for r in roles) != step_before:
                 iteration_changed = True

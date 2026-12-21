@@ -505,3 +505,26 @@ def test_sa_repair_degrade_special_role_when_support_lineage_impossible():
     assert sa.is_feasible(repaired)
     assert ev.build_spec(repaired) is not None
     assert 5 not in repaired[:3]
+
+
+
+def test_sa_repair_soft_heredity_mutex_cycle_resolves():
+    ev = _simple_evaluator(
+        {"B": [1, 5], "C": [0, 1, 3, 5], "D": [0, 3]},
+        force_include=["B"],
+        heredity=[("C", "D")],
+        mutex=[("C", "D")],
+    )
+    ev.allowed_roles["B"] = [1, 5]
+    ev.allowed_roles["C"] = [0, 1, 3, 5]
+    ev.allowed_roles["D"] = [0, 3]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([5, 3, 3, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+    assert repaired[0] != 0
+    assert not (repaired[1] != 0 and repaired[2] != 0)
+    assert repaired[1] == 0 and repaired[2] != 0
