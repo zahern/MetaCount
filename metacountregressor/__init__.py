@@ -249,23 +249,6 @@ __all__ = [
     "TEMPORAL_STAGES",
     "PHASE_LEVELS",
     "DEFAULT_HARMONIC_PERIOD_MINUTES",
-    # Shared spatial-temporal specification API (family-independent)
-    "SpatialSpec",
-    "SpatialTemporalSpec",
-    "EventSpec",
-    "EventWindow",
-    "HarmonicTerm",
-    "InteractionTerm",
-    "StochasticDependenceSpec",
-    "EstimatorCapabilities",
-    "SpecificationError",
-    "UnsupportedCapabilityError",
-    "CAPABILITY_CONTRACT",
-    "PR_A_CAPABILITIES",
-    # Explicit legacy-to-canonical temporal specification mapping
-    "legacy_to_canonical_spec",
-    "UnsupportedLegacySpecError",
-    "LEGACY_SPEC_MAPPING",
     # Separable temporal families and production temporal search
     "TemporalSpec",
     "TemporalBaseline",
@@ -551,33 +534,6 @@ _EXPORTS = {
     "PHASE_LEVELS": ("temporal_forms", "PHASE_LEVELS"),
     "DEFAULT_HARMONIC_PERIOD_MINUTES": (
         "temporal_forms", "DEFAULT_HARMONIC_PERIOD_MINUTES"),
-    # Shared spatial-temporal specification API (family-independent)
-    "SpatialSpec": ("spatial_temporal.specification", "SpatialSpec"),
-    "SpatialTemporalSpec": (
-        "spatial_temporal.specification", "SpatialTemporalSpec"),
-    "EventSpec": ("spatial_temporal.specification", "EventSpec"),
-    "EventWindow": ("spatial_temporal.specification", "EventWindow"),
-    "HarmonicTerm": ("spatial_temporal.specification", "HarmonicTerm"),
-    "InteractionTerm": (
-        "spatial_temporal.specification", "InteractionTerm"),
-    "StochasticDependenceSpec": (
-        "spatial_temporal.specification", "StochasticDependenceSpec"),
-    "EstimatorCapabilities": (
-        "spatial_temporal.specification", "EstimatorCapabilities"),
-    "SpecificationError": (
-        "spatial_temporal.specification", "SpecificationError"),
-    "UnsupportedCapabilityError": (
-        "spatial_temporal.specification", "UnsupportedCapabilityError"),
-    "CAPABILITY_CONTRACT": (
-        "spatial_temporal.specification", "CAPABILITY_CONTRACT"),
-    "PR_A_CAPABILITIES": (
-        "spatial_temporal.specification", "PR_A_CAPABILITIES"),
-    "legacy_to_canonical_spec": (
-        "temporal_spec_compat", "legacy_to_canonical_spec"),
-    "UnsupportedLegacySpecError": (
-        "temporal_spec_compat", "UnsupportedLegacySpecError"),
-    "LEGACY_SPEC_MAPPING": (
-        "temporal_spec_compat", "LEGACY_SPEC_MAPPING"),
     # Separable temporal families and production temporal search
     "TemporalSpec": ("temporal_families", "TemporalSpec"),
     "TemporalBaseline": ("temporal_families", "TemporalBaseline"),

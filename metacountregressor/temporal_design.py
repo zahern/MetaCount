@@ -173,18 +173,12 @@ def _stable_hash(payload: Any) -> str:
 
 @dataclass(frozen=True)
 class TemporalSpec:
-    """Legacy serialisable temporal search decision.
+    """One serialisable temporal search decision.
 
     ``general`` controls clock time, ``calendar`` controls weekday, ``event``
     controls fixture-relative time, ``interaction`` controls a phase/time
     interaction, and ``heterogeneity`` controls how the selected temporal terms
     enter the count model.
-
-    This class is retained for the existing temporal-family public API.  New
-    spatial-temporal code must use
-    :class:`metacountregressor.spatial_temporal.TemporalSpec`.  Use
-    :func:`metacountregressor.temporal_spec_compat.legacy_to_canonical_spec` to
-    map supported legacy decisions to the canonical specification.
     """
 
     general: str = "fourier"

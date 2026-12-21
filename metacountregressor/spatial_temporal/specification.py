@@ -10,9 +10,9 @@ The canonical :class:`TemporalSpec` is defined here and is authoritative for
 the shared spatial-temporal layer.  It describes general temporal effects;
 :class:`EventSpec` describes event-relative effects; :class:`SpatialSpec`
 describes spatial structure; and :class:`SpatialTemporalSpec` composes them.
-This package does not import legacy temporal estimators or CMF modules.
-Legacy search decisions are mapped explicitly through
-:mod:`metacountregressor.temporal_spec_compat`.
+This package is standalone: it does not import, modify or depend on legacy
+temporal implementations or CMF modules.  New development uses these canonical
+classes directly.
 
 Capability negotiation contract
 -------------------------------
@@ -55,6 +55,8 @@ __all__ = [
     "TEMPORAL_CYCLIC",
     "TEMPORAL_HARMONICS",
     "EVENT_WINDOWS",
+    "EVENT_RELATIVE_TIME",
+    "EVENT_COVARIATES",
     "INTERACTIONS",
     "LOG_EXPOSURE",
     "IDENTITY_EXPOSURE",
@@ -81,6 +83,8 @@ TEMPORAL_TREND = "temporal_trend"
 TEMPORAL_CYCLIC = "temporal_cyclic"
 TEMPORAL_HARMONICS = "temporal_harmonics"
 EVENT_WINDOWS = "event_windows"
+EVENT_RELATIVE_TIME = "event_relative_time"
+EVENT_COVARIATES = "event_covariates"
 INTERACTIONS = "interactions"
 LOG_EXPOSURE = "offset:log_exposure"
 IDENTITY_EXPOSURE = "offset:identity_exposure"
@@ -96,13 +100,20 @@ CAPABILITY_DESCRIPTIONS = MappingProxyType(
         ),
         TEMPORAL_TREND: "Compile a configured linear or quadratic time trend.",
         TEMPORAL_CYCLIC: (
-            "Compile configured cyclic categorical terms (hour_of_day, "
-            "weekday, month or quarter)."
+            "Compile configured categorical temporal terms (hour_of_day, "
+            "weekday, weekend, month or quarter)."
         ),
         TEMPORAL_HARMONICS: "Compile configured harmonic cycles with explicit period.",
         EVENT_WINDOWS: (
             "Compile event-relative indicator windows from a generic event "
             "schedule without future leakage."
+        ),
+        EVENT_RELATIVE_TIME: (
+            "Compile configured continuous event-relative time terms from a "
+            "generic event schedule without future leakage."
+        ),
+        EVENT_COVARIATES: (
+            "Compile event-specific covariates associated with event identifiers."
         ),
         INTERACTIONS: (
             "Compile configured spatial-temporal or event interactions with "
@@ -378,16 +389,23 @@ def _parse_frequency(
     return amount * _TIME_UNIT_SECONDS[unit], None
 
 
+_CANONICAL_FIXED_FREQUENCIES = {
+    1.0: "secondly",
+    60.0: "minutely",
+    3600.0: "hourly",
+    86400.0: "daily",
+    604800.0: "weekly",
+}
+
+
 def _normalise_frequency_value(
     value: Any, time_unit: str
 ) -> str:
     seconds, calendar = _parse_frequency(value, time_unit)
-    if isinstance(value, str):
-        return value.strip()
     if calendar is not None:
         return calendar
     assert seconds is not None
-    return f"{seconds:g}s"
+    return _CANONICAL_FIXED_FREQUENCIES.get(seconds, f"{seconds:g}s")
 
 
 def _normalise_reference_origin(value: Any) -> str:
@@ -436,10 +454,15 @@ def _normalise_time_zone(value: Any) -> str:
     return name
 
 
-_CYCLIC_TERMS = ("hour_of_day", "weekday", "month", "quarter")
+_CYCLIC_TERMS = ("hour_of_day", "weekday", "weekend", "month", "quarter")
+_CYCLIC_ALIASES = {
+    "weekday_weekend": "weekend",
+    "is_weekend": "weekend",
+}
 _CYCLIC_REFERENCE_BOUNDS = {
     "hour_of_day": (0, 23),
     "weekday": (0, 6),
+    "weekend": (0, 1),
     "month": (1, 12),
     "quarter": (1, 4),
 }
@@ -455,12 +478,21 @@ def _normalise_cyclic(value: Any) -> tuple[str, ...]:
         raise SpecificationError(
             "cyclic='none' cannot be combined with other cyclic terms"
         )
+    normalised: list[str] = []
+    seen: set[str] = set()
     for item in items:
-        if item not in _CYCLIC_TERMS:
+        canonical = _CYCLIC_ALIASES.get(item, item)
+        if canonical not in _CYCLIC_TERMS:
             raise SpecificationError(
                 f"cyclic term must be one of {list(_CYCLIC_TERMS)}; got {item!r}"
             )
-    return items
+        if canonical in seen:
+            raise SpecificationError(
+                f"cyclic contains duplicate term {canonical!r}"
+            )
+        seen.add(canonical)
+        normalised.append(canonical)
+    return tuple(normalised)
 
 
 def _cyclic_reference_value(term: str, value: Any) -> int:
@@ -534,7 +566,7 @@ def _normalise_harmonics(value: Any) -> tuple["HarmonicTerm", ...]:
             )
         seen_periods.add(term.period)
         result.append(term)
-    return tuple(result)
+    return tuple(sorted(result, key=lambda term: (term.period, term.order)))
 
 
 def _normalise_bool(value: Any, field_name: str) -> bool:
@@ -897,11 +929,16 @@ class TemporalSpec(_SpecBase):
             self.reference_levels, "reference_levels"
         )
         reference_levels_mutable: dict[str, Any] = {}
-        for key, value in raw_reference_levels.items():
+        for raw_key, value in raw_reference_levels.items():
+            key = _CYCLIC_ALIASES.get(raw_key, raw_key)
             if key not in cyclic:
                 raise SpecificationError(
-                    f"reference level supplied for unknown cyclic term {key!r}; "
+                    f"reference level supplied for unknown cyclic term {raw_key!r}; "
                     "add it to cyclic or remove it"
+                )
+            if key in reference_levels_mutable:
+                raise SpecificationError(
+                    f"duplicate reference level term {key!r}"
                 )
             reference_levels_mutable[key] = _cyclic_reference_value(key, value)
         reference_levels = MappingProxyType(reference_levels_mutable)
@@ -938,15 +975,28 @@ class TemporalSpec(_SpecBase):
         raw_reference_levels = _normalise_reference_levels(
             self.reference_levels, "reference_levels"
         )
-        for key, value in raw_reference_levels.items():
+        seen_reference_terms: set[str] = set()
+        for raw_key, value in raw_reference_levels.items():
+            key = _CYCLIC_ALIASES.get(raw_key, raw_key)
             if key not in cyclic:
                 raise SpecificationError(
-                    f"reference level supplied for unknown cyclic term {key!r}; "
+                    f"reference level supplied for unknown cyclic term {raw_key!r}; "
                     "add it to cyclic or remove it"
                 )
+            if key in seen_reference_terms:
+                raise SpecificationError(
+                    f"duplicate reference level term {key!r}"
+                )
+            seen_reference_terms.add(key)
             _cyclic_reference_value(key, value)
         _normalise_time_zone(self.time_zone)
         _normalise_reference_origin(self.reference_origin)
+
+    @property
+    def weekday_weekend(self) -> bool:
+        """Return True when a weekday/weekend effect is configured."""
+
+        return "weekend" in self.cyclic
 
     @property
     def frequency_seconds(self) -> Optional[float]:
@@ -1060,7 +1110,16 @@ def _normalise_event_windows(value: Any) -> tuple[EventWindow, ...]:
                 raise SpecificationError(
                     f"event windows overlap: {first.name!r} and {second.name!r}"
                 )
-    return tuple(result)
+    return tuple(
+        sorted(
+            result,
+            key=lambda window: (
+                -math.inf if window.start is None else window.start,
+                math.inf if window.end is None else window.end,
+                window.name,
+            ),
+        )
+    )
 
 
 _EVENT_OVERLAP_POLICIES = {
@@ -1077,7 +1136,7 @@ _EVENT_OVERLAP_POLICIES = {
 
 @dataclass(frozen=True)
 class EventSpec(_SpecBase):
-    """Generic event identifier, schedule columns and relative-time windows."""
+    """Generic event identifier, schedule columns, windows, relative time and covariates."""
 
     event_id_col: str = "event_id"
     start_col: str = "event_start"
@@ -1088,6 +1147,8 @@ class EventSpec(_SpecBase):
     overlap_policy: str = "error"
     priority_col: Optional[str] = None
     window_unit: Optional[str] = None
+    relative_time: str = "none"
+    covariates: tuple[str, ...] = ()
     _FIELDS: ClassVar[tuple[str, ...]] = (
         "event_id_col",
         "start_col",
@@ -1096,6 +1157,8 @@ class EventSpec(_SpecBase):
         "overlap_policy",
         "priority_col",
         "window_unit",
+        "relative_time",
+        "covariates",
     )
     _SCHEMA: ClassVar[str] = "event_spec_v1"
 
@@ -1145,6 +1208,30 @@ class EventSpec(_SpecBase):
             if self.window_unit is None
             else _normalise_time_unit(self.window_unit, "window_unit")
         )
+        if not isinstance(self.relative_time, str):
+            raise SpecificationError(
+                "relative_time must be one of none, linear or quadratic; "
+                f"got {self.relative_time!r}"
+            )
+        relative_time = self.relative_time.strip().lower()
+        if relative_time not in ("none", "linear", "quadratic"):
+            raise SpecificationError(
+                "relative_time must be one of none, linear or quadratic; "
+                f"got {self.relative_time!r}"
+            )
+        covariates = _normalise_column_tuple(self.covariates, "covariates")
+        event_columns = {event_id_col, start_col, end_col}
+        if priority_col is not None:
+            event_columns.add(priority_col)
+        overlapping_covariates = [
+            column for column in covariates if column in event_columns
+        ]
+        if overlapping_covariates:
+            raise SpecificationError(
+                "event covariates must be distinct from event identifier, schedule "
+                "and priority columns: "
+                + ", ".join(repr(column) for column in overlapping_covariates)
+            )
         object.__setattr__(self, "event_id_col", event_id_col)
         object.__setattr__(self, "start_col", start_col)
         object.__setattr__(self, "end_col", end_col)
@@ -1152,6 +1239,12 @@ class EventSpec(_SpecBase):
         object.__setattr__(self, "overlap_policy", overlap_policy)
         object.__setattr__(self, "priority_col", priority_col)
         object.__setattr__(self, "window_unit", window_unit)
+        object.__setattr__(self, "relative_time", relative_time)
+        object.__setattr__(self, "covariates", covariates)
+
+    @property
+    def has_relative_time(self) -> bool:
+        return self.relative_time != "none"
 
 
 @dataclass(frozen=True)
@@ -1260,6 +1353,8 @@ PR_A_CAPABILITIES = EstimatorCapabilities(
             TEMPORAL_CYCLIC,
             TEMPORAL_HARMONICS,
             EVENT_WINDOWS,
+            EVENT_RELATIVE_TIME,
+            EVENT_COVARIATES,
             INTERACTIONS,
             LOG_EXPOSURE,
             IDENTITY_EXPOSURE,
@@ -1343,7 +1438,11 @@ def _validate_interactions(
     if event is not None:
         event_terms.add("event")
         event_terms.update(window.name for window in event.windows)
-    allowed = spatial_terms | temporal_terms | event_terms
+        event_terms.update(event.covariates)
+        if event.relative_time != "none":
+            event_terms.add("relative_time")
+    non_spatial_terms = temporal_terms | event_terms
+    allowed = spatial_terms | non_spatial_terms
     for interaction in interactions:
         for term in (interaction.left, interaction.right):
             if term in allowed:
@@ -1355,6 +1454,7 @@ def _validate_interactions(
                 "post",
                 "pre_game",
                 "post_game",
+                "relative_time",
             }:
                 raise SpecificationError(
                     f"unsupported interaction {interaction.name!r}: term {term!r} "
@@ -1375,9 +1475,28 @@ def _validate_interactions(
                     f"unsupported interaction {interaction.name!r}: temporal "
                     "harmonics are not enabled"
                 )
+            if (
+                term == "relative_time"
+                and event is not None
+                and event.relative_time == "none"
+            ):
+                raise SpecificationError(
+                    f"unsupported interaction {interaction.name!r}: event-relative "
+                    "time is not enabled"
+                )
             raise SpecificationError(
                 f"unsupported interaction term {term!r} in {interaction.name!r}; "
                 "term is not defined by the specification"
+            )
+        left_is_spatial = interaction.left in spatial_terms
+        right_is_spatial = interaction.right in spatial_terms
+        if not (
+            (left_is_spatial and interaction.right in non_spatial_terms)
+            or (right_is_spatial and interaction.left in non_spatial_terms)
+        ):
+            raise SpecificationError(
+                f"unsupported interaction {interaction.name!r}: interactions must "
+                "combine one spatial term with one temporal or event term"
             )
 
 
@@ -1462,6 +1581,17 @@ class SpatialTemporalSpec(_SpecBase):
         feature_cols = set(spatial.fixed_effects) | set(spatial.coordinates)
         feature_cols.add(spatial.unit_col)
         reserved = feature_cols | {temporal.time_col}
+        if event is not None:
+            reserved.update(
+                {
+                    event.event_id_col,
+                    event.start_col,
+                    event.end_col,
+                    *event.covariates,
+                }
+            )
+            if event.priority_col is not None:
+                reserved.add(event.priority_col)
         if exposure_col is not None and exposure_col in reserved:
             raise SpecificationError(
                 f"invalid offset: exposure column {exposure_col!r} cannot also "
@@ -1534,6 +1664,7 @@ class SpatialTemporalSpec(_SpecBase):
             )
             if self.event.priority_col is not None:
                 columns.append(self.event.priority_col)
+            columns.extend(self.event.covariates)
         if self.exposure_col is not None:
             columns.append(self.exposure_col)
         if self.offset_col is not None:
@@ -1552,6 +1683,10 @@ class SpatialTemporalSpec(_SpecBase):
             tokens.add(TEMPORAL_HARMONICS)
         if self.event is not None:
             tokens.add(EVENT_WINDOWS)
+            if self.event.relative_time != "none":
+                tokens.add(EVENT_RELATIVE_TIME)
+            if self.event.covariates:
+                tokens.add(EVENT_COVARIATES)
         if self.interactions:
             tokens.add(INTERACTIONS)
         if self.exposure_col is not None:
