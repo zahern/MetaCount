@@ -21,6 +21,185 @@ from scipy.stats import chi2
 
 from . import GA_CMF_AADT_JAX as G
 from .metaheuristics import SparseEA_AGDS
+try:
+    from .significance import (
+        Candidate,
+        Term,
+        coerce_ranking_policy,
+        evaluate as evaluate_ranking,
+        inference_from_hessian,
+        is_boundary_term_name,
+        is_excluded_term_name,
+        rank as rank_candidates,
+        terms_from_mapping,
+    )
+except ImportError:  # flat import fallback
+    from significance import (
+        Candidate,
+        Term,
+        coerce_ranking_policy,
+        evaluate as evaluate_ranking,
+        inference_from_hessian,
+        is_boundary_term_name,
+        is_excluded_term_name,
+        rank as rank_candidates,
+        terms_from_mapping,
+    )
+
+
+def _layout_id(layout) -> str:
+    return ",".join(str(int(v)) for v in np.asarray(layout, dtype=int).reshape(-1))
+
+
+def _agds_verify_candidates(
+    data,
+    obj,
+    candidates,
+    policy,
+    *,
+    final_R: int,
+    max_candidates: int,
+):
+    """Refit top AGDS candidates and rank them under ``policy``.
+
+    ``candidates`` holds ``(layout, spec, search_score)`` tuples ordered by
+    search ranking score.  Each selected candidate is refitted at ``final_R``
+    and its covariance-based inference is passed through the same ranking
+    policy, so a failed final refit or unavailable required inference cannot
+    be returned as a significance-mode winner.
+    """
+
+    deduped = {}
+    for layout, spec, score in candidates:
+        try:
+            key = tuple(int(v) for v in np.asarray(layout, dtype=int).reshape(-1))
+            val = float(score)
+        except (TypeError, ValueError):
+            continue
+        if key not in deduped:
+            deduped[key] = (list(key), spec, val if np.isfinite(val) else float("inf"))
+    ordered = sorted(deduped.values(), key=lambda item: (item[2], item[0]))
+    if max_candidates is not None and int(max_candidates) > 0:
+        ordered = ordered[: int(max_candidates)]
+    verified = []
+    for layout, spec, search_score in ordered:
+        cid = _layout_id(layout)
+        try:
+            spec = spec or obj.spec(layout)
+            if spec is None:
+                continue
+            report = refit_and_report(
+                data,
+                spec,
+                R=int(final_R),
+                integration=obj.integration,
+                offset_mode=obj.offset_mode,
+                with_hessian=True,
+            )
+            params = np.asarray(report.result.params, dtype=float)
+            labels = tuple(str(v) for v in report.labels)
+            boundary = {n for n in labels if is_boundary_term_name(n)}
+            excluded = {n for n in labels if is_excluded_term_name(n)}
+            converged = G._optimizer_converged(report.result)
+            hessian = getattr(report, "hessian", None)
+            if hessian is None:
+                hessian = np.full((len(labels), len(labels)), np.nan)
+            inference = inference_from_hessian(
+                hessian,
+                params,
+                labels,
+                expected_sign="positive",
+                converged=converged,
+                boundary_names=boundary,
+            )
+            terms = inference.as_terms(
+                boundary_names=boundary,
+                excluded_names=excluded,
+            )
+            bic = float(report.bic)
+            if not np.isfinite(bic):
+                bic = float(search_score)
+            verified.append(
+                Candidate(
+                    id=cid,
+                    bic=bic,
+                    terms=terms,
+                    refit_ok=bool(converged),
+                    inference_scope="post_selection_refit",
+                    metadata={
+                        "layout": list(layout),
+                        "spec": spec,
+                        "converged": bool(converged),
+                        "report": report,
+                    },
+                )
+            )
+        except Exception as exc:
+            verified.append(
+                Candidate(
+                    id=cid,
+                    bic=float(search_score),
+                    terms=(),
+                    refit_ok=False,
+                    metadata={
+                        "layout": list(layout),
+                        "spec": spec,
+                        "refit_error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+            )
+    return rank_candidates(verified, policy, final=True)
+
+
+def _candidate_from_cmf_info(info, bic, candidate_id):
+    payload = dict(info or {})
+    terms = payload.get("significance_terms")
+    if terms is None:
+        p_values = payload.get("p_values")
+        if p_values:
+            keys = tuple(str(k) for k in p_values)
+            terms = terms_from_mapping(
+                p_values,
+                estimates=payload.get("coefficients"),
+                standard_errors=payload.get("standard_errors"),
+                available=payload.get("p_values_available"),
+                boundary_names={k for k in keys if is_boundary_term_name(k)},
+                excluded_names={k for k in keys if is_excluded_term_name(k)},
+            )
+        else:
+            terms = (
+                Term(
+                    name="__inference__",
+                    required=True,
+                    available=False,
+                    reason="significance inference missing from estimator result",
+                ),
+            )
+    else:
+        terms = tuple(terms)
+    return Candidate(
+        id=str(candidate_id),
+        bic=float(bic),
+        terms=terms,
+        refit_ok=None,
+        metadata={"legacy_fitness": float(payload.get("fitness", bic))},
+    )
+try:
+    from .search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        failure_fingerprint,
+    )
+except ImportError:  # flat import fallback
+    from search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        failure_fingerprint,
+    )
 
 DISTS = ("normal", "uniform", "triangular", "lognormal")
 RHOS = (0.0, 0.3, 0.6)
@@ -388,7 +567,8 @@ class CMFAGDSObjective:
                  min_shape_lower=0, min_elasticity_spread=0.0,
                  max_insig=None, pareto=False, offset_mode="log_length",
                  cmf_form="auto", allow_both=True, group=None,
-                 group_choices=(), genes="slots"):
+                 group_choices=(), genes="slots", ranking_policy=None):
+        self.ranking_policy = coerce_ranking_policy(ranking_policy)
         # The column the random coefficients are drawn over.  It travels with
         # the objective because it is part of the specification: without it a
         # random parameter is heterogeneity across rows, and the partial-pooling
@@ -626,6 +806,7 @@ class CMFAGDSObjective:
         if self.max_insig is not None and self.max_insig < 0:
             raise ValueError("max_insig must be non-negative or None")
         self.cache = {}
+        self.failure_tracker = SearchFailureTracker()
         K = self.K
         # One slot domain per tier: 0 absent from that tier, 1 fixed, 2.. random
         # with each mixing distribution.  This is the same code space the
@@ -1272,17 +1453,21 @@ class CMFAGDSObjective:
                tuple(d for d, r in zip(sp["dist_upper"], sp["rand_upper"]) if r),
                tuple(d for d, r in zip(sp["dist_lower"], sp["rand_lower"]) if r),
                sp["model"], sp["rho"])
-        def invalid():
-            out = {"layout": list(layout), "bic": 1e12, "n_insig": 1e12}
-            self.cache[key] = out
-            return out
-
         if key in self.cache:
             out = dict(self.cache[key])
             out["layout"] = list(layout)
             return out
-        if self.constraint_violations(sp):
-            return invalid()
+        violations = self.constraint_violations(sp)
+        if violations:
+            out = {"layout": list(layout), "bic": 1e12, "n_insig": 1e12}
+            self.failure_tracker.record(
+                InvalidSpecificationError(
+                    "Invalid CMF specification: " + "; ".join(violations)
+                ),
+                fingerprint=failure_fingerprint(sp),
+            )
+            self.Last_Sol = dict(out)
+            return out
         (base_m, loc_m, rand_u, rand_l, dist_u, dist_l, model, rho) = \
             self.decode(layout)
         K = self.K
@@ -1292,6 +1477,9 @@ class CMFAGDSObjective:
         # tier now, so each half is passed its own rather than one shared copy.
         dists_all = list(dist_u) + list(dist_l)
         coefficients = {}
+        fp = failure_fingerprint(sp)
+        failed = False
+        gate_rejected = False
         try:
             fit, info = G.evaluate_model(
                 sol, self.data, self.variables, self.variables,
@@ -1302,28 +1490,82 @@ class CMFAGDSObjective:
                 offset_mode=self.offset_mode,
                 group_col=self.layout_group(layout))
             fit = float(fit)
+            raw_value = info.get("bic", fit) if isinstance(info, dict) else fit
+            try:
+                raw_bic = float(raw_value)
+            except (TypeError, ValueError):
+                raw_bic = float("nan")
             coefficients = dict((info or {}).get("coefficients") or {})
             n_insig = (info or {}).get("n_insig")
             if n_insig is None:
                 n_insig = 1e12
             else:
                 n_insig = int(n_insig)
-            if self.min_elasticity_spread > 0:
-                spread = (info or {}).get("elasticity_spread")
-                if (spread is None or not np.isfinite(spread)
-                        or spread < self.min_elasticity_spread):
-                    fit = 1e12
-            if self.max_insig is not None and n_insig > self.max_insig:
+            if not np.isfinite(fit):
+                self.failure_tracker.record(
+                    NumericalEstimationError(
+                        f"non-finite BIC from CMF fit (value={fit!r})"
+                    ),
+                    fingerprint=fp,
+                )
                 fit = 1e12
-        except Exception:
+                n_insig = 1e12
+                failed = True
+            else:
+                if self.min_elasticity_spread > 0:
+                    spread = (info or {}).get("elasticity_spread")
+                    if (spread is None or not np.isfinite(spread)
+                            or spread < self.min_elasticity_spread):
+                        fit = 1e12
+                        gate_rejected = True
+                if self.max_insig is not None and n_insig > self.max_insig:
+                    fit = 1e12
+                    gate_rejected = True
+        except Exception as exc:
+            expected = expected_failure(exc, context="CMF AGDS evaluation")
+            if expected is None and isinstance(exc, RuntimeError):
+                # A CMF estimator RuntimeError is a recoverable candidate-fit
+                # failure (the legacy objective contract).  Programming errors
+                # such as AttributeError/TypeError/IndexError still propagate.
+                expected = NumericalEstimationError(f"CMF estimator failed: {exc}")
+            if expected is None:
+                raise
+            self.failure_tracker.record(expected, fingerprint=fp)
             fit = 1e12
+            raw_bic = 1e12
             n_insig = 1e12
-        if not np.isfinite(fit):
-            fit = 1e12
-        result = {"layout": list(layout), "bic": fit, "n_insig": n_insig}
+            coefficients = {}
+            failed = True
+        ranking_summary = None
+        if not failed:
+            ranking_bic = fit if self.ranking_policy.mode == "bic" else raw_bic
+            candidate = _candidate_from_cmf_info(
+                info,
+                ranking_bic,
+                ",".join(str(int(v)) for v in layout),
+            )
+            decision = evaluate_ranking(candidate, self.ranking_policy, final=False)
+            ranking_summary = decision.as_dict()
+            if gate_rejected:
+                fit = 1e12
+            elif np.isfinite(decision.score) and decision.score < 1e12:
+                fit = float(decision.score)
+            else:
+                fit = 1e12
+        result = {
+            "layout": list(layout),
+            "bic": fit,
+            "bic_raw": raw_bic,
+            "n_insig": n_insig,
+        }
+        if ranking_summary is not None:
+            result["ranking_summary"] = ranking_summary
         if coefficients:
             result["coefficients"] = coefficients
-        self.cache[key] = dict(result)
+        if not failed and float(fit) < 1e12:
+            # Keep successful fits cached, but never cache failed estimates or
+            # rule-rejected penalty values as successful fitness.
+            self.cache[key] = dict(result)
         self.Last_Sol = dict(result)
         return result
 
@@ -1343,6 +1585,11 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
     covariate, so a selected model's exponent is ``beta[LOGL]`` itself.  The
     objective keeps the term in the upper tier and in every fitted model.
     """
+    policy = coerce_ranking_policy(objective_kwargs.get("ranking_policy"))
+    objective_kwargs["ranking_policy"] = policy
+    ranking_final_R = objective_kwargs.pop("ranking_final_R", None)
+    ranking_max_candidates = int(objective_kwargs.pop("ranking_max_candidates", 5) or 5)
+    final_R = int(ranking_final_R or 300)
     if free_length:
         if objective_kwargs.pop("offset_mode", "none") != "none":
             raise ValueError(
@@ -1358,6 +1605,8 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
         agds = SparseEA_AGDS(obj, _pop_size=pop_size, _max_iter=generations,
                              _patience=patience)
         res = agds.run()
+        obj.failure_tracker.summarize()
+        diag = obj.failure_tracker.diagnostics()
         convergence = {}
         if obj.is_multi:
             layout, best_struct, pareto_memory, history = res
@@ -1373,9 +1622,23 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                           "n_insig": int(best_struct.get("n_insig", 1e12)),
                           "spec": obj.spec(layout),
                           "layout_encoding": obj.encoding}]
-            zero = [p for p in front if int(p["n_insig"]) == 0]
-            selected = min(zero or front,
-                           key=lambda p: (int(p["n_insig"]), float(p["bic"])))
+            if policy.mode != "bic":
+                ordered_front = sorted(
+                    front,
+                    key=lambda p: (
+                        float(p.get("bic", 1e12)),
+                        int(p.get("n_insig", 10**12)),
+                    ),
+                )
+                selected = ordered_front[0] if ordered_front else {
+                    "layout": list(layout), "bic": float(best_struct["bic"]),
+                    "n_insig": int(best_struct.get("n_insig", 10**12)),
+                    "spec": obj.spec(layout),
+                }
+            else:
+                zero = [p for p in front if int(p["n_insig"]) == 0]
+                selected = min(zero or front,
+                               key=lambda p: (int(p["n_insig"]), float(p["bic"])))
             if history:
                 generations_done, gen_best, inc_best = [], [], []
                 for item in history:
@@ -1390,21 +1653,90 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                                "incumbent_bic": inc_best,
                                "generation_best_bic": gen_best}
             fit = float(selected["bic"])
+            raw_bic = fit
+            if selected.get("bic_raw") is not None:
+                try:
+                    raw_bic = float(selected["bic_raw"])
+                except (TypeError, ValueError):
+                    pass
+            ranking_score = fit
             spec = selected["spec"]
-            out.append({"seed": s, "fitness": fit, "layout": list(selected["layout"]),
+            selected_layout = list(selected["layout"])
+            selected_n_insig = int(selected["n_insig"])
+            ranking_payload = None
+            ranking_eligible = True
+            if policy.mode != "bic":
+                ranked = _agds_verify_candidates(
+                    data,
+                    obj,
+                    [
+                        (p["layout"], p.get("spec"), p.get("bic", 1e12))
+                        for p in sorted(
+                            front,
+                            key=lambda p: (
+                                float(p.get("bic", 1e12)),
+                                int(p.get("n_insig", 10**12)),
+                            ),
+                        )
+                    ],
+                    policy,
+                    final_R=final_R,
+                    max_candidates=ranking_max_candidates,
+                )
+                ranking_payload = {
+                    "mode": policy.mode,
+                    "ranked": [d.as_dict() for d in ranked],
+                    "winner": None,
+                    "winner_eligible": False,
+                }
+                if ranked and ranked[0].eligible:
+                    win = ranked[0]
+                    cand = win.candidate
+                    selected_layout = list(cand.metadata.get("layout", selected_layout))
+                    spec = cand.metadata.get("spec", spec)
+                    raw_bic = float(win.bic)
+                    ranking_score = float(win.score)
+                    fit = raw_bic
+                    selected_n_insig = len(win.insignificant_terms) + len(win.unavailable_terms)
+                    ranking_payload["winner"] = win.as_dict()
+                    ranking_payload["winner_eligible"] = True
+                else:
+                    ranking_eligible = False
+                    selected_layout = None
+                    spec = None
+                    fit = float("inf")
+                    raw_bic = float("inf")
+                    ranking_score = float("inf")
+                    selected_n_insig = 10**12
+                    ranking_payload["reason"] = (
+                        "no candidate met the final significance and refit requirements"
+                    )
+            out.append({"seed": s, "fitness": fit,
+                        "bic_raw": raw_bic,
+                        "layout": selected_layout,
                         # The encoding without which the layout decodes to a
                         # different model: stored beside every saved layout.
                         "layout_encoding": obj.encoding,
                         "spec": spec, "n_evaluated": len(obj.cache),
                         "convergence": convergence,
-                        "selected_n_insig": int(selected["n_insig"]),
+                        "selected_n_insig": selected_n_insig,
+                        "ranking_policy": policy.mode,
+                        "ranking_eligible": ranking_eligible,
+                        "ranking_score": ranking_score,
+                        "significance_ranking": ranking_payload,
                         "pareto_front": front,
-                        "pareto_size": len(front)})
+                        "pareto_size": len(front),
+                        "failure_counts": dict(diag["failure_counts"]),
+                        "failures": [dict(f) for f in diag["failures"]],
+                        "failure_diagnostics": diag})
             print(f"[search] seed {s}: Pareto={len(front)} "
-                  f"selected BIC={fit:.3f} n_insig={selected['n_insig']} "
+                  f"selected BIC={fit:.3f} n_insig={selected_n_insig} "
                   f"({len(convergence.get('generation', []))} generations)")
         else:
-            layout, fit = res[0], res[1]
+            layout = list(res[0])
+            fit = float(res[1])
+            raw_bic = fit
+            ranking_score = fit
             # Single-objective AGDS returns the per-generation incumbent trace
             # as positions 4-6.  Persist it so a completed run can show
             # convergence, not just the final winner.
@@ -1415,13 +1747,79 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     "incumbent_bic": [float(v) for v in incumbent_collection],
                     "generation_best_bic": [float(v) for v in best_collection],
                 }
-            out.append({"seed": s, "fitness": float(fit), "layout": list(layout),
+            spec = obj.spec(layout)
+            ranking_payload = None
+            ranking_eligible = True
+            if policy.mode != "bic":
+                source = []
+                for cached in (getattr(obj, "cache", {}) or {}).values():
+                    if isinstance(cached, dict) and "layout" in cached:
+                        source.append(
+                            (
+                                cached["layout"],
+                                cached.get("spec"),
+                                cached.get("bic", 1e12),
+                            )
+                        )
+                source.append((layout, spec, fit))
+                ranked = _agds_verify_candidates(
+                    data,
+                    obj,
+                    source,
+                    policy,
+                    final_R=final_R,
+                    max_candidates=ranking_max_candidates,
+                )
+                ranking_payload = {
+                    "mode": policy.mode,
+                    "ranked": [d.as_dict() for d in ranked],
+                    "winner": None,
+                    "winner_eligible": False,
+                }
+                if ranked and ranked[0].eligible:
+                    win = ranked[0]
+                    cand = win.candidate
+                    layout = list(cand.metadata.get("layout", layout))
+                    spec = cand.metadata.get("spec", spec)
+                    raw_bic = float(win.bic)
+                    ranking_score = float(win.score)
+                    fit = raw_bic
+                    ranking_payload["winner"] = win.as_dict()
+                    ranking_payload["winner_eligible"] = True
+                else:
+                    ranking_eligible = False
+                    layout = None
+                    spec = None
+                    fit = float("inf")
+                    raw_bic = float("inf")
+                    ranking_score = float("inf")
+                    ranking_payload["reason"] = (
+                        "no candidate met the final significance and refit requirements"
+                    )
+            out.append({"seed": s, "fitness": fit,
+                        "bic_raw": raw_bic,
+                        "layout": layout,
                         "layout_encoding": obj.encoding,
-                        "spec": obj.spec(layout), "n_evaluated": len(obj.cache),
-                        "convergence": convergence})
+                        "spec": spec, "n_evaluated": len(obj.cache),
+                        "convergence": convergence,
+                        "ranking_policy": policy.mode,
+                        "ranking_eligible": ranking_eligible,
+                        "ranking_score": ranking_score,
+                        "significance_ranking": ranking_payload,
+                        "failure_counts": dict(diag["failure_counts"]),
+                        "failures": [dict(f) for f in diag["failures"]],
+                        "failure_diagnostics": diag})
             if convergence:
                 print(f"[search] seed {s}: best={float(fit):.3f} "
                       f"({len(convergence['generation'])} generations)")
+    if policy.mode != "bic":
+        def _policy_key(r):
+            val = float(r.get("ranking_score", r.get("fitness", float("inf"))))
+            if not np.isfinite(val):
+                val = float("inf")
+            return (0 if r.get("ranking_eligible", True) else 1,
+                    val, int(r.get("selected_n_insig", 10**12)))
+        return sorted(out, key=_policy_key)
     if any("selected_n_insig" in r for r in out):
         return sorted(out, key=lambda r: (r.get("selected_n_insig", 0),
                                           r["fitness"]))
@@ -1721,7 +2119,8 @@ def aadt_variation_screen(data, variables, R=20, alpha=0.05, delta=2.0,
 def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                      forbid_together=None, upper_only=None, lower_only=None,
                      shape_vars=None, min_shape_lower=0,
-                     offset_mode=None, start_params=None):
+                     offset_mode=None, start_params=None,
+                     with_hessian=False):
     """Final fit of a winning specification with inference, identification
     check, CMF catalogue and AADT attribution.
 
@@ -1820,6 +2219,7 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
     # and any comparison model can be reported on one scale.
     ll = float("nan")
     bic = float("nan")
+    hessian = None
     n_params = int(G.count_params(ru, rl, spec["model"]))
     try:
         obj = G.make_objective(y, A, B, L, ru, rl, draws, R, spec["model"],
@@ -1827,7 +2227,12 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
         ll = -float(obj(G.jnp.array(res.params)))
         if np.isfinite(ll):
             bic = float(-2.0 * ll + n_params * np.log(len(y)))
+        if with_hessian:
+            hessian = np.asarray(
+                G.jax.hessian(obj)(G.jnp.asarray(res.params)), dtype=float
+            )
     except Exception as exc:  # pragma: no cover - diagnostics only
+        hessian = None
         print(f"  [refit] fit statistics unavailable: {exc}")
 
     lrt_tests = {}
@@ -1843,7 +2248,7 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
 
     return SimpleNamespace(result=res, cov=cov, se=se, identification=ident,
                            catalogue=cat, attribution=attr, ll=ll, bic=bic,
-                           lrt=lrt_tests,
+                           lrt=lrt_tests, hessian=hessian,
                            n_params=n_params, n_obs=int(len(y)),
                            labels=labels, mean_aadt_elasticity=elast,
                            elasticity_spread=elast_spread,

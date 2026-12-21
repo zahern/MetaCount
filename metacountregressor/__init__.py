@@ -60,6 +60,12 @@ __all__ = [
     "boundary_lrt",
     "ExperimentBuilder",
     "StructureEvaluatorLC",
+    # Search failure classification and diagnostics
+    "InvalidSpecificationError",
+    "NumericalEstimationError",
+    "EnvironmentDependencyError",
+    "FailureRecord",
+    "SearchFailureTracker",
     # Experiment copilot / CLI
     "ExperimentCopilot",
     "OpenAICompatibleAdvisor",
@@ -68,6 +74,27 @@ __all__ = [
     # Constraints & config
     "ModelConstraints",
     "SearchOutputConfig",
+    # Significance-aware ranking and Wald inference
+    "Candidate",
+    "Term",
+    "RankingPolicy",
+    "RankingDecision",
+    "InferenceResult",
+    "JointWaldResult",
+    "evaluate",
+    "rank",
+    "winner",
+    "evaluate_candidate",
+    "rank_candidates",
+    "select_winner",
+    "coerce_ranking_policy",
+    "normal_wald_pvalue",
+    "boundary_lrt_pvalue",
+    "covariance_from_hessian",
+    "inference_from_covariance",
+    "inference_from_hessian",
+    "joint_wald_test",
+    "terms_from_mapping",
     # Random-parameter structural equation (means/vars helping hands + GSE)
     "RPStructuralSpec",
     "rp_local_mean",
@@ -222,6 +249,27 @@ __all__ = [
     "TEMPORAL_STAGES",
     "PHASE_LEVELS",
     "DEFAULT_HARMONIC_PERIOD_MINUTES",
+    # Separable temporal families and production temporal search
+    "TemporalSpec",
+    "TemporalBaseline",
+    "TemporalDesignConfig",
+    "TemporalFamilyDesign",
+    "TemporalFeatureProvenance",
+    "TemporalLeakageError",
+    "build_temporal_design",
+    "default_temporal_specs",
+    "temporal_candidates",
+    "extended_temporal_candidates",
+    "temporal_neighbours",
+    "TemporalModelHistory",
+    "TemporalFittedModel",
+    "TemporalSearchResult",
+    "fit_temporal_model",
+    "fit_temporal_search",
+    "export_segment_bin_predictions",
+    "compare_temporal_forecast_surfaces",
+    "compare_temporal_model_surfaces",
+    "validate_temporal_features",
     # Pavement structure -> Approximate Bayesian Computation (ABC)
     "export_pavement_bayes",
     "export_pavement_structure",
@@ -284,6 +332,11 @@ _EXPORTS = {
     "CMFFamilySearchProblem": ("family_search", "CMFFamilySearchProblem"),
     "DurationSearchProblem": ("family_search", "DurationSearchProblem"),
     "ExperimentBuilder": ("experiment_package", "ExperimentBuilder"),
+    "InvalidSpecificationError": ("search_errors", "InvalidSpecificationError"),
+    "NumericalEstimationError": ("search_errors", "NumericalEstimationError"),
+    "EnvironmentDependencyError": ("search_errors", "EnvironmentDependencyError"),
+    "FailureRecord": ("search_errors", "FailureRecord"),
+    "SearchFailureTracker": ("search_errors", "SearchFailureTracker"),
     "LinearSearchProblem": ("family_search", "LinearSearchProblem"),
     "MultivariateSearchProblem": ("family_search", "MultivariateSearchProblem"),
     # Survival / hazard.  AFT_FAMILIES report time ratios (exp(beta)); the
@@ -311,6 +364,27 @@ _EXPORTS = {
     "structural_equation_latex": (
         "random_parameter_structure", "structural_equation_latex"),
     "SearchOutputConfig": ("output_config", "SearchOutputConfig"),
+    # Significance-aware ranking and Wald inference
+    "Candidate": ("significance", "Candidate"),
+    "Term": ("significance", "Term"),
+    "RankingPolicy": ("significance", "RankingPolicy"),
+    "RankingDecision": ("significance", "RankingDecision"),
+    "InferenceResult": ("significance", "InferenceResult"),
+    "JointWaldResult": ("significance", "JointWaldResult"),
+    "evaluate": ("significance", "evaluate"),
+    "rank": ("significance", "rank"),
+    "winner": ("significance", "winner"),
+    "evaluate_candidate": ("significance", "evaluate_candidate"),
+    "rank_candidates": ("significance", "rank_candidates"),
+    "select_winner": ("significance", "select_winner"),
+    "coerce_ranking_policy": ("significance", "coerce_ranking_policy"),
+    "normal_wald_pvalue": ("significance", "normal_wald_pvalue"),
+    "boundary_lrt_pvalue": ("significance", "boundary_lrt_pvalue"),
+    "covariance_from_hessian": ("significance", "covariance_from_hessian"),
+    "inference_from_covariance": ("significance", "inference_from_covariance"),
+    "inference_from_hessian": ("significance", "inference_from_hessian"),
+    "joint_wald_test": ("significance", "joint_wald_test"),
+    "terms_from_mapping": ("significance", "terms_from_mapping"),
     "StructureEvaluatorLC": ("experiment_package", "StructureEvaluatorLC"),
     "load_example16_3_model_data": ("sample_data", "load_example16_3_model_data"),
     "load_example16_3_raw_data": ("sample_data", "load_example16_3_raw_data"),
@@ -460,6 +534,40 @@ _EXPORTS = {
     "PHASE_LEVELS": ("temporal_forms", "PHASE_LEVELS"),
     "DEFAULT_HARMONIC_PERIOD_MINUTES": (
         "temporal_forms", "DEFAULT_HARMONIC_PERIOD_MINUTES"),
+    # Separable temporal families and production temporal search
+    "TemporalSpec": ("temporal_families", "TemporalSpec"),
+    "TemporalBaseline": ("temporal_families", "TemporalBaseline"),
+    "TemporalDesignConfig": ("temporal_families", "TemporalDesignConfig"),
+    "TemporalFamilyDesign": (
+        "temporal_families", "TemporalFamilyDesign"),
+    "TemporalFeatureProvenance": (
+        "temporal_families", "TemporalFeatureProvenance"),
+    "TemporalLeakageError": (
+        "temporal_families", "TemporalLeakageError"),
+    "build_temporal_design": (
+        "temporal_families", "build_temporal_design"),
+    "default_temporal_specs": (
+        "temporal_families", "default_temporal_specs"),
+    "temporal_candidates": ("temporal_families", "candidates"),
+    "extended_temporal_candidates": (
+        "temporal_families", "extended_candidates"),
+    "temporal_neighbours": ("temporal_families", "temporal_neighbours"),
+    "TemporalModelHistory": (
+        "temporal_families", "TemporalModelHistory"),
+    "TemporalFittedModel": (
+        "temporal_families", "TemporalFittedModel"),
+    "TemporalSearchResult": (
+        "temporal_families", "TemporalSearchResult"),
+    "fit_temporal_model": ("temporal_families", "fit_temporal_model"),
+    "fit_temporal_search": ("temporal_families", "fit_temporal_search"),
+    "export_segment_bin_predictions": (
+        "temporal_families", "export_segment_bin_predictions"),
+    "compare_temporal_forecast_surfaces": (
+        "temporal_families", "compare_temporal_forecast_surfaces"),
+    "compare_temporal_model_surfaces": (
+        "temporal_families", "compare_temporal_model_surfaces"),
+    "validate_temporal_features": (
+        "temporal_families", "validate_temporal_features"),
     # Pavement structure -> Approximate Bayesian Computation (ABC)
     "export_pavement_bayes": ("pavement_bayes", "export_search_result"),
     "export_pavement_structure": ("pavement_bayes", "export_structure"),

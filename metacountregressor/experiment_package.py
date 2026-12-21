@@ -374,8 +374,34 @@ def _named_coefs_from_df(df) -> dict:
 
 import numpy as np
 import pandas as pd
-import jax
-import jax.numpy as jnp
+try:
+    from .search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        expected_failure,
+        check_optimizer_convergence,
+        validate_specification,
+        evaluate_safely,
+        attach_failure_diagnostics,
+        get_failure_tracker,
+    )
+except ImportError:  # flat import fallback
+    from search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        expected_failure,
+        check_optimizer_convergence,
+        validate_specification,
+        evaluate_safely,
+        attach_failure_diagnostics,
+        get_failure_tracker,
+    )
+try:
+    import jax
+    import jax.numpy as jnp
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
 import gc
 import math
 from dataclasses import replace
@@ -385,11 +411,9 @@ import warnings
 from contextlib import redirect_stdout
 try:
     from jaxopt import LBFGS
-except ImportError as _jaxopt_exc:  # pragma: no cover - dependency guard
-    raise ImportError(
-        "metacountregressor requires the 'jaxopt' package.  "
-        "Install the backend with:  pip install jax jaxlib jaxopt"
-    ) from _jaxopt_exc
+except (ImportError, OSError) as _jaxopt_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jaxopt_exc, context="loading jaxopt", dependency="jaxopt")
+    raise
 from scipy.optimize import (
     differential_evolution as scipy_differential_evolution,
     minimize as scipy_minimize,
@@ -610,6 +634,7 @@ class _AGDSEvaluatorObjective:
         self.instance_name = instance_name
         self.Last_Sol = None
         self.cache = {}
+        self.failure_tracker = get_failure_tracker(evaluator)
 
         allowed = getattr(evaluator, "allowed_roles", {}) or {}
         forced = getattr(evaluator, "_force_included_vars", set()) or set()
@@ -694,13 +719,18 @@ class _AGDSEvaluatorObjective:
             return {"layout": list(key), self._obj_1: 1e9}
         if key in self.cache:
             return {"layout": list(key), self._obj_1: self.cache[key]}
-        try:
-            score = float(self.evaluator.fitness(np.asarray(key, dtype=float)))
-        except Exception:
-            score = 1e9
-        if not np.isfinite(score):
-            score = 1e9
-        self.cache[key] = score
+        raw = evaluate_safely(
+            self.evaluator,
+            np.asarray(key, dtype=float),
+            tracker=get_failure_tracker(self.evaluator),
+            penalty=1e9,
+            context="AGDS fitness evaluation",
+        )
+        score = float(raw)
+        # Cache successful scores only; failed candidates must not look like
+        # successful cached results.
+        if score < 1e9:
+            self.cache[key] = score
         self.Last_Sol = list(key)
         return {"layout": list(key), self._obj_1: score}
 
@@ -788,12 +818,12 @@ class StructureEvaluatorLC(StructureEvaluator):
         from .survival_models import _ALL_SURVIVAL_FAMILIES  # noqa: F401
         try:
             if "event" not in data:
-                raise ValueError(
+                raise InvalidSpecificationError(
                     "survival spec requires data['event']; pass event_col= to "
                     "ExperimentBuilder/build_search"
                 )
             if family not in _ALL_SURVIVAL_FAMILIES:
-                raise ValueError(f"unknown survival family {family!r}")
+                raise InvalidSpecificationError(f"unknown survival family {family!r}")
             # No zero-inflation and no latent classes on the survival path:
             # censoring is the only "structural zero" mechanism, and the LC
             # machinery is wired to mixed_model_loglik.
@@ -801,19 +831,19 @@ class StructureEvaluatorLC(StructureEvaluator):
             sm = SurvivalModel(spec=spec, data=data, family=family,
                                maxiter=200, n_restarts=1)
             sm.fit()
-            bic = sm.bic()
+            bic = float(sm.bic())
             if not np.isfinite(bic):
-                raise ValueError("non-finite BIC from survival fit")
-            return float(bic), np.asarray(sm.params)
+                raise NumericalEstimationError(
+                    f"non-finite BIC from survival fit (value={bic!r})"
+                )
+            return bic, np.asarray(sm.params)
         except Exception as exc:
-            # The search treats any failure as an infeasible structure, so a
-            # survival head that cannot be fitted simply loses that structure
-            # rather than aborting the whole run.
-            warnings.warn(
-                f"survival fit failed for family={family!r}: {exc}",
-                RuntimeWarning,
+            expected = expected_failure(
+                exc, context=f"survival fit (family={family!r})"
             )
-            return 1e12, None
+            if expected is not None:
+                raise expected from exc
+            raise
 
     # ── build_spec ──────────────────────────────────────────────────
     def build_spec(self, decision) -> Optional[dict]:
@@ -1331,18 +1361,26 @@ class StructureEvaluatorLC(StructureEvaluator):
 
         spec_dict = self.build_spec(decision)
         if spec_dict is None:
-            _rej = np.array([1e12, 1e12]) if self.mode == "multi" else 1e12
-            self._cache_put(key, _rej)
-            return _rej
+            raise InvalidSpecificationError(
+                "Invalid model specification: "
+                + (self.last_rejection_reason or "build_spec returned None")
+            )
+        validate_specification(spec_dict, group_id_col=self.group_id_col)
 
         sig = self.structural_signature(spec_dict)
         if sig is None:
-            return np.array([1e12, 1e12]) if self.mode == "multi" else 1e12
+            raise InvalidSpecificationError(
+                "Invalid model specification: could not build structural signature"
+            )
 
         if sig in self._failed_structures:
-            return np.array([1e12, 1e12]) if self.mode == "multi" else 1e12
+            raise NumericalEstimationError(
+                "Candidate structure previously failed numerical estimation"
+            )
 
         if sig in self.structure_cache:
+            # Same structure already requested in this step: keep the historic
+            # infeasible penalty (not a new failure, not cached as success).
             return np.array([1e12, 1e12]) if self.mode == "multi" else 1e12
 
         self.structure_cache.clear()
@@ -1371,9 +1409,28 @@ class StructureEvaluatorLC(StructureEvaluator):
                     model = CountModel(spec, data_train)
                     result_1 = model.fit()
                     bic = model.bic()
+                    bic = float(bic)
+                    if not np.isfinite(bic):
+                        raise NumericalEstimationError(
+                            f"non-finite BIC from fitted model (value={bic!r})"
+                        )
+                    try:
+                        ll_val = float(model.loglik())
+                    except Exception as _ll_exc:
+                        _expected = expected_failure(
+                            _ll_exc, context="StructureEvaluatorLC.fitness loglik"
+                        )
+                        if _expected is not None:
+                            raise _expected from _ll_exc
+                        raise
+                    if not np.isfinite(ll_val):
+                        raise NumericalEstimationError(
+                            f"non-finite log-likelihood from CountModel fit "
+                            f"(value={ll_val!r})"
+                        )
                     surv_params = np.asarray(result_1.params)
 
-                    # ── Adaptive identifiability guard + cache ─────────
+                # ── Adaptive identifiability guard + cache ─────────
                 # Store the fit so BanditGuidedSA can read t-stats
                 # without a second fit call.
                 self._last_fit_cache = {
@@ -1460,22 +1517,63 @@ class StructureEvaluatorLC(StructureEvaluator):
                         verbose=False,
                         label="fitness EM",
                     )
-                except Exception:
-                    params_em = init_params
+                except Exception as _em_exc:
+                    _expected = expected_failure(
+                        _em_exc, context="StructureEvaluatorLC.fitness EM"
+                    )
+                    if _expected is not None:
+                        params_em = init_params
+                    else:
+                        raise
 
                 # Step 4 — MLE polish (JAX-native optimizer with L2 penalty)
+                polish_maxiter = 500
+                polish_tol = 1e-3
                 polish = LBFGS(
                     fun=lambda p: mixed_model_loglik_reg(p, data_train, spec_c),
-                    maxiter=500,
+                    maxiter=polish_maxiter,
+                    tol=polish_tol,
                 )
-                result_c = run_with_oom_recovery(
-                    polish.run, jnp.array(params_em), label="fitness LC polish"
-                )
+                try:
+                    result_c = run_with_oom_recovery(
+                        polish.run, jnp.array(params_em), label="fitness LC polish"
+                    )
+                except Exception as _polish_exc:
+                    _expected = expected_failure(
+                        _polish_exc, context="StructureEvaluatorLC.fitness LC polish"
+                    )
+                    if _expected is not None:
+                        raise _expected from _polish_exc
+                    raise
                 params_c = np.array(result_c.params)
-                ll  = -float(mixed_model_loglik(params_c, data_train, spec_c))  # unregularised LL
+                check_optimizer_convergence(
+                    result_c,
+                    maxiter=polish_maxiter,
+                    tol=polish_tol,
+                    context="LC polish",
+                    subject="LC polish optimizer",
+                )
+                try:
+                    ll = -float(mixed_model_loglik(params_c, data_train, spec_c))  # unregularised LL
+                except Exception as _ll_exc:
+                    _expected = expected_failure(
+                        _ll_exc, context="StructureEvaluatorLC.fitness LC loglik"
+                    )
+                    if _expected is not None:
+                        raise _expected from _ll_exc
+                    raise
+                if not np.isfinite(ll):
+                    raise NumericalEstimationError(
+                        f"non-finite log-likelihood from latent-class fit "
+                        f"(value={ll!r})"
+                    )
                 n   = data_train["y"].shape[0]
                 k   = len(params_c)
                 bic = k * np.log(n) - 2.0 * ll
+                if not np.isfinite(bic):
+                    raise NumericalEstimationError(
+                        f"non-finite BIC from latent-class fit (value={bic!r})"
+                    )
 
                 # ── Store fit cache so BanditGuidedSA can read t-stats ──
                 self._last_fit_cache = {
@@ -1528,44 +1626,47 @@ class StructureEvaluatorLC(StructureEvaluator):
             y_true  = np.array(data_test["y"]).squeeze()
             rmse    = np.sqrt(np.mean((preds - y_true) ** 2))
 
+            if not np.isfinite(rmse):
+                raise NumericalEstimationError(
+                    f"non-finite test RMSE from model prediction (value={rmse!r})"
+                )
             value = np.array([float(bic), float(rmse)])
             self._cache_put(key, value)
             self._last_successful_decision = decision.copy()
             return value
 
         except Exception as e:
-            import traceback
-            print(f"  [fitness error] {e}")
-
-            # ── GPU OOM is transient, not structural ─────────────────
-            # A structure that failed only because the device ran out of
-            # memory must NOT be blacklisted: run_with_oom_recovery has
-            # already retried on CPU, so reaching this branch means both
-            # attempts failed.  Free caches and reject without banning.
+            # GPU OOM is transient: clear caches and treat as a recoverable
+            # numerical failure, not a structural blacklist.
             if _is_oom_error(e):
                 try:
                     jax.clear_caches()
                 except Exception:
                     pass
                 gc.collect()
-                return np.array([1e12, 1e12]) if self.mode == "multi" else 1e12
+                raise NumericalEstimationError(
+                    f"GPU out of memory during model fit: {e}"
+                ) from e
 
-            traceback.print_exc()
+            expected = expected_failure(e, context="StructureEvaluatorLC.fitness")
+            if expected is None:
+                # AttributeError, TypeError, IndexError, shape errors and all
+                # other unexpected exceptions propagate with their traceback.
+                raise
+            if isinstance(expected, InvalidSpecificationError):
+                raise expected from e
+
+            # Numerical estimation failure: remember the structure so a repeat
+            # does not re-fit it. Never cache a failed value as a successful
+            # fitness.
             if sig is not None:
                 self._failed_structures.add(sig)
-                # Cap at 2000 entries to prevent unbounded growth during
-                # long searches (the older structures are re-tested).
                 if len(self._failed_structures) > 2000:
                     self._failed_structures.clear()
                     print("  [fitness] cleared convergence-failure cache"
                           " (2000 entries); will re-test previously"
                           " failed structures.")
             # ── Progressive variable ban ──────────────────────────
-            # Only increment failure counts for variables that were
-            # NEWLY activated in this iteration (role went from 0 in
-            # the last successful fit to non-zero now).  Variables
-            # that were already active and working should not be
-            # blamed for a failure they didn't cause.
             D = len(self.vars)
             if (self._last_successful_decision is not None
                     and len(decision) >= D
@@ -1573,7 +1674,6 @@ class StructureEvaluatorLC(StructureEvaluator):
                 for i in range(min(D, len(decision))):
                     new_role = int(decision[i])
                     old_role = int(self._last_successful_decision[i])
-                    # Only count if this variable was just added (0→non-zero)
                     if old_role == 0 and new_role != 0:
                         var = self.vars[i]
                         if var not in self._force_included_vars:
@@ -1584,25 +1684,12 @@ class StructureEvaluatorLC(StructureEvaluator):
                                 print(f"  [ban] '{var}' excluded from future"
                                       f" candidates ({cnt} failure{'' if cnt == 1 else 's'}"
                                       f" when newly added); threshold = {self._BAN_THRESHOLD}")
-                # Cap and clear if too many bans
                 if len(self._banned_variables) > 50:
                     self._banned_variables.clear()
                     self._variable_failure_counts.clear()
                     print("  [ban] cleared variable-ban cache (50+ variables);"
                           " will re-test previously banned variables.")
-            fail_val = np.array([1e12, 1e12]) if self.mode == "multi" else 1e12
-            self._cache_put(key, fail_val)
-            if _is_oom_error(e):
-                # A GPU OOM here means the device is at/near capacity. Free
-                # whatever JAX can free immediately so the *next* candidate
-                # in the search isn't doomed by the same exhaustion (left
-                # unhandled, this previously caused every remaining
-                # generation in a 500-gen SA run to fail identically).
-                print("  [fitness error] GPU out-of-memory; "
-                      "clearing JAX caches before continuing search.")
-                jax.clear_caches()
-                gc.collect()
-            return fail_val
+            raise expected from e
 
     # ── Adaptive identifiability helper ─────────────────────────────
 
@@ -2494,6 +2581,8 @@ class ExperimentBuilder:
         use_prefit_start: bool = True,
         continuous_de_warm_start: bool = True,
         use_slsqp: bool = True,
+        standardize: bool = True,
+        init_params: Optional[np.ndarray] = None,
         de_maxiter: int = 12,
         de_popsize: int = 8,
         de_rel_span: float = 1.5,
@@ -2516,6 +2605,8 @@ class ExperimentBuilder:
         # not the builder; copy it in unless the spec sets one.
         if self.group_id_col is not None and "group_id_col" not in manual_spec:
             manual_spec = {**manual_spec, "group_id_col": self.group_id_col}
+        if init_params is not None and int(manual_spec.get("latent_classes", 1)) > 1:
+            raise ValueError("init_params is supported for single-class fits only.")
         data, spec = build_model_from_manual_spec(
             df=df_fit,
             manual_spec=manual_spec,
@@ -2524,6 +2615,7 @@ class ExperimentBuilder:
             offset_col=self.offset_col,
             R=R,
             event_col=self.event_col,
+            standardize=standardize,
         )
         spec = replace(spec, model=model)
 
@@ -2803,11 +2895,20 @@ class ExperimentBuilder:
                         de_report_lc["seed_obj"] = None
                     de_report["latent_class_attempts"].append(de_report_lc)
 
+                    manual_polish_tol = 1e-3
                     polish = LBFGS(
                         fun=lambda p: mixed_model_loglik(p, data, spec_c),
                         maxiter=polish_maxiter,
+                        tol=manual_polish_tol,
                     )
                     candidate = polish.run(jnp.array(polish_seed))
+                    check_optimizer_convergence(
+                        candidate,
+                        maxiter=polish_maxiter,
+                        tol=manual_polish_tol,
+                        context="manual latent-class polish",
+                        subject="manual latent-class polish optimizer",
+                    )
 
                     params_np = np.asarray(candidate.params)
                     value = float(mixed_model_loglik(jnp.array(params_np), data, spec_c))
@@ -2872,6 +2973,17 @@ class ExperimentBuilder:
             spec = spec_c
         else:
             fitted = CountModel(spec, data)
+            if init_params is not None:
+                init_array = np.asarray(init_params, dtype=float).reshape(-1)
+                expected = int(build_param_index(spec)["total_params"])
+                if init_array.size != expected:
+                    raise ValueError(
+                        "init_params has length "
+                        f"{init_array.size}; expected {expected}."
+                    )
+                if not np.isfinite(init_array).all():
+                    raise ValueError("init_params must contain only finite values.")
+                fitted._init_params = init_array
             if model == "tobit":
                 # OLS warm-start + direct LBFGS — bypasses Poisson-style prefit.
                 _K = build_base_index(spec)["total_params"]
@@ -4637,6 +4749,9 @@ class ExperimentBuilder:
         output_config: Optional[SearchOutputConfig] = None,
         max_time:   Optional[float] = None,
         refit:      bool = True,
+        ranking_policy: Any = None,
+        ranking_max_candidates: int = 20,
+        _skip_ranking: bool = False,
         **algo_kwargs,
     ) -> dict:
         """
@@ -4645,6 +4760,9 @@ class ExperimentBuilder:
         algo : "sa"  Simulated Annealing (recommended for single mode)
                "de"  Differential Evolution NSGA2 (multi mode)
                "hs"  Harmony Search NSGA2 (multi mode)
+        ranking_policy : optional ``RankingPolicy``, mode name, or mapping.
+               ``bic`` is the default.  The significance modes apply to CMF
+               searches and perform the required final refit verification.
         max_time : wall-time stop in seconds (per SA restart; None = no limit).
         refit : run the end-of-search summary refit; pass False for
                 intermediate chunks of a chunked search to skip a full MLE
@@ -4660,6 +4778,12 @@ class ExperimentBuilder:
         if evaluator is None:
             raise RuntimeError("Call build_evaluator() first.")
 
+        try:
+            from .significance import coerce_ranking_policy
+        except ImportError:
+            from significance import coerce_ranking_policy
+        policy = coerce_ranking_policy(ranking_policy)
+
         # build_search() does not always hand back a bare evaluator: the
         # linear / duration / tobit families return a *search problem*
         # wrapper (LinearSearchProblem, DurationSearchProblem) that owns the
@@ -4674,6 +4798,19 @@ class ExperimentBuilder:
             and not isinstance(evaluator, StructureEvaluatorLC)
             and hasattr(evaluator, "run")
         ):
+            if (
+                policy.mode != "bic"
+                and not _skip_ranking
+                and str(getattr(evaluator, "family", "")).lower() != "cmf"
+            ):
+                raise ValueError(
+                    "ranking_policy significance modes are supported for CMF "
+                    "searches only; use mode='bic' for other families."
+                )
+            forwarding = {}
+            if ranking_policy is not None:
+                forwarding["ranking_policy"] = ranking_policy
+                forwarding["ranking_max_candidates"] = ranking_max_candidates
             return self.run_search(
                 evaluator,
                 algo=algo,
@@ -4683,7 +4820,41 @@ class ExperimentBuilder:
                 output_config=output_config,
                 max_time=max_time,
                 refit=refit,
+                **forwarding,
                 **algo_kwargs,
+            )
+
+        if policy.mode != "bic" and not _skip_ranking:
+            if not getattr(evaluator, "cmf_metadata", None):
+                raise ValueError(
+                    "ranking_policy significance modes are supported for CMF "
+                    "searches only; use mode='bic' for other families."
+                )
+            base_result = self.run(
+                evaluator=evaluator,
+                algo=algo,
+                max_iter=max_iter,
+                n_jobs=n_jobs,
+                seed=seed,
+                config_id=config_id,
+                output_config=output_config,
+                max_time=max_time,
+                refit=False,
+                _skip_ranking=True,
+                **algo_kwargs,
+            )
+            try:
+                from .family_search import rerank_hierarchical_cmf_result
+            except ImportError:
+                from family_search import rerank_hierarchical_cmf_result
+            final_r = max(500, int(getattr(evaluator, "R", 500) or 500))
+            return rerank_hierarchical_cmf_result(
+                self,
+                evaluator,
+                base_result,
+                policy,
+                final_R=final_r,
+                max_candidates=int(ranking_max_candidates or 20),
             )
 
         D   = len(evaluator.vars)
@@ -4827,6 +4998,8 @@ class ExperimentBuilder:
                 "search_stats":  [r.get("search_stats") for r in solver.results],
                 "stats_csv":     [r.get("stats_csv") for r in solver.results],
             }
+            attach_failure_diagnostics(result, evaluator, summarize=True)
+            metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:
                 result["saved_to"] = str(save_search_result(result, output_config, family="count", algorithm=algo, metadata=metadata))
             return result
@@ -4944,6 +5117,8 @@ class ExperimentBuilder:
                 "search_stats":  [r.get("search_stats") for r in solver.results],
                 "stats_csv":     [None for _ in solver.results],
             }
+            attach_failure_diagnostics(result, evaluator, summarize=True)
+            metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:
                 result["saved_to"] = str(save_search_result(result, output_config, family="count", algorithm=algo, metadata=metadata))
             return result
@@ -5035,6 +5210,8 @@ class ExperimentBuilder:
                       "best_solution/best_score left unset.")
 
             metadata["elapsed_seconds"] = _time.time() - _t0
+            attach_failure_diagnostics(result, evaluator, summarize=True)
+            metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:
                 result["saved_to"] = str(save_search_result(result, output_config, family="count", algorithm=algo, metadata=metadata))
             return result
@@ -5121,6 +5298,8 @@ class ExperimentBuilder:
                 print("  [refit] skipped (refit=False)")
 
             metadata["elapsed_seconds"] = _time.time() - _t0
+            attach_failure_diagnostics(result, evaluator, trackers=[obj], summarize=True)
+            metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:
                 result["saved_to"] = str(save_search_result(
                     result, output_config, family="count", algorithm=algo,
@@ -5143,6 +5322,9 @@ class ExperimentBuilder:
 
         if hasattr(search_problem, "run"):
             result = search_problem.run(**kwargs)
+            _ev = getattr(search_problem, "evaluator", None)
+            if _ev is not None:
+                attach_failure_diagnostics(result, _ev, summarize=True)
             if output_config is not None:
                 family = result.get("family") or getattr(search_problem, "family", "search")
                 algorithm = str(kwargs.get("algo", result.get("algorithm", "run")))

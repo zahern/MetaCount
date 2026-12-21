@@ -567,6 +567,40 @@ class MultivariateCountFit:
     # Standard errors for copula params
     se_copula: np.ndarray = field(default_factory=lambda: np.array([]))
 
+    @property
+    def pvalues(self) -> List[np.ndarray]:
+        """Two-sided normal Wald p-values for each activity's coefficients.
+
+        Values are unavailable (``nan``) when the fit did not converge, an SE
+        is non-positive, or the Hessian inference was unavailable.
+        """
+
+        try:
+            from .significance import normal_wald_pvalue
+        except ImportError:  # flat import fallback
+            from significance import normal_wald_pvalue
+        out: List[np.ndarray] = []
+        for m in range(self.M):
+            bm = np.asarray(self.coef[m], dtype=float)
+            se = (
+                np.asarray(self.se[m], dtype=float)
+                if len(self.se) > m
+                else np.full(bm.size, np.nan)
+            )
+            if not self.converged:
+                out.append(np.full(bm.size, np.nan))
+                continue
+            out.append(
+                np.array(
+                    [
+                        normal_wald_pvalue(b, s)
+                        for b, s in zip(bm, se)
+                    ],
+                    dtype=float,
+                )
+            )
+        return out
+
     def predict(
         self,
         X_list: List[np.ndarray],

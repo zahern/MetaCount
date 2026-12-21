@@ -68,14 +68,28 @@
 from __future__ import annotations
 
 import numpy as np
-import jax
-import jax.numpy as jnp
-import jax.scipy as jsp
 import pandas as pd
 from dataclasses import dataclass, replace
 from functools import partial
 from scipy import stats as scipy_stats
-from jaxopt import LBFGS
+
+try:
+    from .search_errors import expected_failure
+except ImportError:  # flat import fallback
+    from search_errors import expected_failure
+
+try:
+    import jax
+    import jax.numpy as jnp
+    import jax.scipy as jsp
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
+try:
+    from jaxopt import LBFGS
+except (ImportError, OSError) as _jaxopt_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jaxopt_exc, context="loading jaxopt", dependency="jaxopt")
+    raise
 
 try:
     from .regularization import compute_regularized_estimates_jax
@@ -639,7 +653,11 @@ def _validate_role_exclusivity(manual_spec: dict):
 
     clashing = {v: sorted(r) for v, r in roles.items() if len(r) > 1}
     if clashing:
-        raise ValueError(
+        try:
+            from .search_errors import InvalidSpecificationError
+        except ImportError:
+            from search_errors import InvalidSpecificationError
+        raise InvalidSpecificationError(
             "Non-identified random-parameter specification: the following "
             "variable(s) appear under multiple roles (a variable must be "
             "either fixed or random, not both): "
@@ -659,7 +677,11 @@ def _validate_role_exclusivity(manual_spec: dict):
     class_clashes = {f"class {c} var {v!r}": sorted(rs)
                      for (c, v), rs in class_roles.items() if len(rs) > 1}
     if class_clashes:
-        raise ValueError(
+        try:
+            from .search_errors import InvalidSpecificationError
+        except ImportError:
+            from search_errors import InvalidSpecificationError
+        raise InvalidSpecificationError(
             "Non-identified per-class specification (same variable in "
             "multiple roles within a latent class): "
             + ", ".join(f"{k} -> {rs}" for k, rs in class_clashes.items())

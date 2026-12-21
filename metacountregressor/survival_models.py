@@ -49,10 +49,31 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-import jax
-import jax.numpy as jnp
-import jax.scipy as jsp
-from jaxopt import LBFGS
+try:
+    from .search_errors import (
+        NumericalEstimationError,
+        check_optimizer_convergence,
+        expected_failure,
+    )
+except ImportError:  # flat import fallback
+    from search_errors import (
+        NumericalEstimationError,
+        check_optimizer_convergence,
+        expected_failure,
+    )
+
+try:
+    import jax
+    import jax.numpy as jnp
+    import jax.scipy as jsp
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
+try:
+    from jaxopt import LBFGS
+except (ImportError, OSError) as _jaxopt_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jaxopt_exc, context="loading jaxopt", dependency="jaxopt")
+    raise
 
 try:
     from ._jax_config import configure_jax
@@ -616,7 +637,10 @@ class SurvivalModel:
         p0_np  = _survival_ols_init(self.data, K)
         p0     = jnp.array(p0_np)
 
-        solver = LBFGS(fun=self._objective, maxiter=self.maxiter)
+        lbfgs_tol = 1e-3
+        solver = LBFGS(
+            fun=self._objective, maxiter=self.maxiter, tol=lbfgs_tol
+        )
         # Compile the solver once and reuse it for the restart runs;
         # jaxopt re-traces/re-compiles on every ``run`` otherwise.
         run_solver = jax.jit(solver.run)
@@ -630,6 +654,28 @@ class SurvivalModel:
             r_try = run_solver(p_try)
             if float(r_try.state.value) < float(best.state.value):
                 best = r_try
+
+        try:
+            final_obj = float(self._objective(jnp.array(best.params)))
+        except Exception as _fit_exc:
+            _expected = expected_failure(
+                _fit_exc, context="SurvivalModel.fit objective"
+            )
+            if _expected is not None:
+                raise _expected from _fit_exc
+            raise
+        if not np.isfinite(final_obj):
+            raise NumericalEstimationError(
+                f"non-finite log-likelihood after survival fit (value={final_obj!r})"
+            )
+
+        check_optimizer_convergence(
+            best,
+            maxiter=self.maxiter,
+            tol=lbfgs_tol,
+            context="survival fit",
+            subject="survival optimizer",
+        )
 
         self.params  = np.array(best.params)
         self._result = best
