@@ -375,6 +375,10 @@ def _named_coefs_from_df(df) -> dict:
 import numpy as np
 import pandas as pd
 try:
+    from .search_fingerprint import score_is_failed, spec_fingerprint
+except ImportError:
+    from search_fingerprint import score_is_failed, spec_fingerprint
+try:
     from .search_errors import (
         InvalidSpecificationError,
         NumericalEstimationError,
@@ -634,6 +638,7 @@ class _AGDSEvaluatorObjective:
         self.instance_name = instance_name
         self.Last_Sol = None
         self.cache = {}
+        self.fingerprint_cache = {}
         self.failure_tracker = get_failure_tracker(evaluator)
 
         allowed = getattr(evaluator, "allowed_roles", {}) or {}
@@ -713,12 +718,44 @@ class _AGDSEvaluatorObjective:
             return int(vals[int(np.random.randint(len(vals)))])
         return int(vals[int(j) % len(vals)])
 
+    def build_spec(self, decision):
+        """Decode through the wrapped evaluator for effective-spec hashing."""
+        try:
+            return self.evaluator.build_spec(
+                np.asarray(decision, dtype=float)
+            )
+        except Exception:
+            return None
+
+    def repair_layout(self, layout):
+        """Repair allowed roles, mutex, heredity and force-include rules."""
+        solver = getattr(self, "_repair_solver", None)
+        if solver is None:
+            try:
+                from .Solvers_METAJAX import AdvancedSimulatedAnnealing
+            except ImportError:
+                from Solvers_METAJAX import AdvancedSimulatedAnnealing
+            solver = AdvancedSimulatedAnnealing(
+                self.evaluator, dimension=len(self.evaluator.vars) * 2 + 1,
+                max_iter=1,
+            )
+            self._repair_solver = solver
+        return list(solver.repair(np.asarray(layout, dtype=int).copy()))
+
     def get_fitness(self, layout, multi=False, max_routine=2):
         key = tuple(int(round(v)) for v in layout)
         if any(key[i] == 0 for i in self._forced_idx):
             return {"layout": list(key), self._obj_1: 1e9}
         if key in self.cache:
             return {"layout": list(key), self._obj_1: self.cache[key]}
+        try:
+            spec = self.evaluator.build_spec(np.asarray(key, dtype=float))
+        except Exception:
+            spec = None
+        spec_fp = spec_fingerprint(spec) if spec is not None else None
+        if spec_fp is not None and spec_fp in self.fingerprint_cache:
+            score = self.fingerprint_cache[spec_fp]
+            return {"layout": list(key), self._obj_1: score}
         raw = evaluate_safely(
             self.evaluator,
             np.asarray(key, dtype=float),
@@ -731,6 +768,8 @@ class _AGDSEvaluatorObjective:
         # successful cached results.
         if score < 1e9:
             self.cache[key] = score
+            if spec_fp is not None:
+                self.fingerprint_cache[spec_fp] = score
         self.Last_Sol = list(key)
         return {"layout": list(key), self._obj_1: score}
 
@@ -1366,6 +1405,16 @@ class StructureEvaluatorLC(StructureEvaluator):
                 + (self.last_rejection_reason or "build_spec returned None")
             )
         validate_specification(spec_dict, group_id_col=self.group_id_col)
+        spec_fp = spec_fingerprint(spec_dict)
+        if spec_fp is not None and spec_fp in self.fingerprint_cache:
+            cached_value = self.fingerprint_cache[spec_fp]
+            value = (
+                cached_value.copy()
+                if isinstance(cached_value, np.ndarray)
+                else cached_value
+            )
+            self._cache_put(key, value)
+            return value
 
         sig = self.structural_signature(spec_dict)
         if sig is None:
@@ -1613,6 +1662,8 @@ class StructureEvaluatorLC(StructureEvaluator):
             if self.mode == "single":
                 value = float(bic)
                 self._cache_put(key, value)
+                if spec_fp is not None:
+                    self.fingerprint_cache[spec_fp] = float(value)
                 self._last_successful_decision = decision.copy()
                 return value
 
@@ -1632,6 +1683,8 @@ class StructureEvaluatorLC(StructureEvaluator):
                 )
             value = np.array([float(bic), float(rmse)])
             self._cache_put(key, value)
+            if spec_fp is not None:
+                self.fingerprint_cache[spec_fp] = np.array(value, copy=True)
             self._last_successful_decision = decision.copy()
             return value
 
@@ -4863,6 +4916,10 @@ class ExperimentBuilder:
         print(f"\n  Running {algo.upper()} | dim={dim} | max_iter={max_iter} | seed={seed}")
 
         if algo in ("sa", "hc"):
+            spec_retries = algo_kwargs.pop(
+                "max_spec_retries",
+                algo_kwargs.pop("spec_max_retries", None),
+            )
             defaults = dict(
                 max_iter=max_iter,
                 mutation_rate=0.3,
@@ -4873,6 +4930,8 @@ class ExperimentBuilder:
                 alpha=0.995,
             )
             defaults.update(algo_kwargs)
+            if spec_retries is not None:
+                defaults["max_spec_retries"] = spec_retries
             if max_time is not None:
                 # Wall-time stop, forwarded to AdvancedSimulatedAnnealing
                 # (applies per restart; a 3-start run can take 3x max_time).
@@ -4993,6 +5052,10 @@ class ExperimentBuilder:
                 # AdvancedSimulatedAnnealing.save_search_stats_csv().
                 "search_stats":  [r.get("search_stats") for r in solver.results],
                 "stats_csv":     [r.get("stats_csv") for r in solver.results],
+                "search_diagnostics": getattr(solver, "search_diagnostics", None),
+                "no_distinct_neighbor": bool(
+                    getattr(solver, "no_distinct_neighbor", False)
+                ),
             }
             attach_failure_diagnostics(result, evaluator, summarize=True)
             metadata["failure_counts"] = dict(result.get("failure_counts", {}))
@@ -5001,6 +5064,10 @@ class ExperimentBuilder:
             return result
 
         elif algo == "ga":
+            spec_retries = algo_kwargs.pop(
+                "max_spec_retries",
+                algo_kwargs.pop("spec_max_retries", None),
+            )
             # Genetic algorithm over the same decision vector the SA walks.
             # Population + crossover explores variable *combinations* that a
             # single-walk neighbourhood search tends to miss, which is what
@@ -5017,6 +5084,8 @@ class ExperimentBuilder:
                 n_starts=1,
             )
             ga_def.update(algo_kwargs)
+            if spec_retries is not None:
+                ga_def["max_spec_retries"] = spec_retries
 
             n_starts = int(ga_def.pop("n_starts", 1))
             max_time = ga_def.pop("max_time", None)
@@ -5112,6 +5181,10 @@ class ExperimentBuilder:
                 "model_spec":    model_spec,
                 "search_stats":  [r.get("search_stats") for r in solver.results],
                 "stats_csv":     [None for _ in solver.results],
+                "search_diagnostics": getattr(solver, "search_diagnostics", None),
+                "no_distinct_neighbor": bool(
+                    getattr(solver, "no_distinct_neighbor", False)
+                ),
             }
             attach_failure_diagnostics(result, evaluator, summarize=True)
             metadata["failure_counts"] = dict(result.get("failure_counts", {}))
@@ -5120,6 +5193,10 @@ class ExperimentBuilder:
             return result
 
         elif algo in ("de", "hs"):
+            spec_retries = algo_kwargs.pop(
+                "max_spec_retries",
+                algo_kwargs.pop("spec_max_retries", None),
+            )
             de_def = dict(population_size=30, F=0.5, CR=0.7)  # larger pop for expanded role space
             hs_def = dict(population_size=30, hmcr=0.9,
                           par_min=0.1, par_max=0.9, bw_min=1, bw_max=3)
@@ -5148,7 +5225,8 @@ class ExperimentBuilder:
 
             result = run_nsga(evaluator=evaluator, operator=op,
                               seed=seed, pop_size=pop,
-                              max_iter=max_iter, n_jobs=n_jobs)
+                              max_iter=max_iter, n_jobs=n_jobs,
+                              max_spec_retries=spec_retries)
             # run_nsga()'s own result dict already carries search_stats/
             # stats_csv (see main_hpc.py's run_nsga()).
 
@@ -5229,6 +5307,9 @@ class ExperimentBuilder:
 
             agds_def = dict(pop_size=20, pc0=0.9, pm0=0.03, ref_divisions=12)
             agds_def.update(algo_kwargs)
+            spec_retries = agds_def.pop(
+                "max_spec_retries", agds_def.pop("spec_max_retries", None)
+            )
             obj = _AGDSEvaluatorObjective(evaluator)
             solver = SparseEA_AGDS(
                 obj,
@@ -5238,6 +5319,7 @@ class ExperimentBuilder:
                 _pm0=agds_def["pm0"],
                 _ref_divisions=int(agds_def["ref_divisions"]),
                 verbose=bool(agds_def.get("verbose", False)),
+                max_spec_retries=spec_retries,
             )
             run_out = solver.run()
             best_solution = np.asarray(run_out[0], dtype=int)
@@ -5282,6 +5364,10 @@ class ExperimentBuilder:
                 "search_stats":  [None],
                 "stats_csv":     [None],
                 "n_evaluated":   len(obj.cache),
+                "search_diagnostics": getattr(solver, "search_diagnostics", None),
+                "no_distinct_neighbor": bool(
+                    getattr(solver, "no_distinct_neighbor", False)
+                ),
             }
 
             if refit and not _evaluator_is_survival(evaluator):

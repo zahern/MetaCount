@@ -63,6 +63,8 @@ class DelphosSearch:
             )
         self.history: List[EpisodeRecord] = []
         self.start_time = 0.0
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
 
     # ------------------------------------------------------------------
     def _feature_kwargs(self, best_reward: float, step_frac: float) -> dict:
@@ -80,6 +82,7 @@ class DelphosSearch:
         best_bic = float("inf")
         best_reward = -1.0
         c = self.config.agent
+        self.no_distinct_neighbor = False
 
         for episode in range(n_episodes):
             state = self.env.reset()
@@ -95,11 +98,18 @@ class DelphosSearch:
                 fkw = self._feature_kwargs(
                     best_reward, self.env.steps / max(1, self.env.max_steps)
                 )
-                action_idx = self.agent.act(
-                    state, mask, eps, feature_kwargs=fkw
+                action, _used_fallback = self.env.choose_distinct_action(
+                    lambda curr_mask: self.agent.act(
+                        state, curr_mask, eps, feature_kwargs=fkw
+                    )
                 )
-                action = self.env.actions.action(action_idx)
+                if action is None:
+                    self.no_distinct_neighbor = True
+                    break
+                action_idx = action.index
                 next_state, reward, done, info = self.env.step(action)
+                if self.env.no_distinct_neighbor:
+                    self.no_distinct_neighbor = True
 
                 if done:
                     ep_reward = float(reward)
@@ -129,6 +139,13 @@ class DelphosSearch:
                 )
                 state = next_state
                 ep_length += 1
+
+            if ep_eval is None and self.env.state is not None:
+                # No distinct action was selectable; close the episode at the
+                # current (already evaluated or new) state without looping.
+                ep_eval = self.env.evaluate_state(self.env.state)
+                ep_reward = float(ep_eval.reward)
+                done = True
 
             # Delphos Eq. 13: propagate the terminal model-quality reward to
             # every specification decision in the episode.  This is a
@@ -179,6 +196,7 @@ class DelphosSearch:
                     flush=True,
                 )
 
+        self.search_diagnostics = self.env.search_diagnostics
         return self.history
 
     # ------------------------------------------------------------------
@@ -201,17 +219,31 @@ class DelphosSearch:
                 fkw = self._feature_kwargs(
                     best_reward, self.env.steps / max(1, self.env.max_steps)
                 )
-                action_idx = self.agent.act(state, mask, epsilon, feature_kwargs=fkw)
-                state, reward, done, info = self.env.step(
-                    self.env.actions.action(action_idx)
+                action, _used = self.env.choose_distinct_action(
+                    lambda curr_mask: self.agent.act(
+                        state, curr_mask, epsilon, feature_kwargs=fkw
+                    )
                 )
+                if action is None:
+                    ev = self.env.evaluate_state(state)
+                    key = self.env.fingerprint(state)
+                    if key is not None and key not in seen:
+                        seen.add(key)
+                        out.append((state, ev))
+                    done = True
+                    break
+                state, reward, done, info = self.env.step(action)
                 if done:
                     best_reward = max(best_reward, float(reward))
                     ev = info.get("eval")
-                    sig = state.signature()
+                    sig = self.env.fingerprint(state)
+                    if sig is None:
+                        sig = state.signature()
                     if ev is not None and sig not in seen:
                         seen.add(sig)
                         out.append((state, ev))
                     if verbose:
                         print(f"  candidate bic={ev.bic:.3f} {ev.family} {ev.n_active}")
+        self.search_diagnostics = self.env.search_diagnostics
+        self.no_distinct_neighbor = bool(self.env.no_distinct_neighbor)
         return out

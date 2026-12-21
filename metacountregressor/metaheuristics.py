@@ -50,6 +50,18 @@ except ImportError:  # flat import fallback
         get_failure_tracker,
         failure_fingerprint,
     )
+try:
+    from .search_fingerprint import (
+        SearchContext,
+        merge_search_diagnostics,
+        score_is_failed,
+    )
+except ImportError:  # flat import fallback
+    from search_fingerprint import (
+        SearchContext,
+        merge_search_diagnostics,
+        score_is_failed,
+    )
 
 
 HarmonySearchResults = namedtuple('HarmonySearchResults',
@@ -130,6 +142,108 @@ def _legacy_get_fitness(obj_fun, layout, *args, **kwargs):
             _legacy_record_failure(obj_fun, exc, layout)
             return _legacy_failure_penalty(obj_fun, layout)
     return fitness
+
+
+def _legacy_init_search_state(solver, kwargs):
+    """Initialise per-solver effective-spec guard/diagnostic fields."""
+    solver.max_spec_retries = kwargs.get(
+        "_spec_max_retries", kwargs.get("max_spec_retries", None)
+    )
+    solver._search_context = None
+    solver._fingerprint_cache = {}
+    solver.search_diagnostics = None
+    solver.no_distinct_neighbor = False
+
+
+def _legacy_repair_vector(obj_fun, decision):
+    if isinstance(decision, np.ndarray):
+        vec = decision.tolist()
+    elif isinstance(decision, (list, tuple)):
+        vec = list(decision)
+    else:
+        vec = list(np.asarray(decision).tolist())
+    repair = getattr(obj_fun, "repair", None)
+    if callable(repair):
+        try:
+            fixed = repair(vec)
+            if fixed is not None:
+                vec = fixed.tolist() if isinstance(fixed, np.ndarray) else list(fixed)
+        except Exception:
+            pass
+    return vec
+
+
+def _legacy_sync_diagnostics(solver, context):
+    diag = context.diagnostics.as_dict()
+    solver.search_diagnostics = diag
+    try:
+        setattr(solver._obj_fun, "search_diagnostics", diag)
+        setattr(
+            solver._obj_fun,
+            "no_distinct_neighbor",
+            bool(getattr(solver, "no_distinct_neighbor", False)),
+        )
+    except Exception:
+        pass
+    return diag
+
+
+def _legacy_context(solver):
+    context = getattr(solver, "_search_context", None)
+    if context is not None:
+        return context
+    obj_fun = solver._obj_fun
+    context = SearchContext(
+        obj_fun,
+        repair_fn=lambda decision: _legacy_repair_vector(obj_fun, decision),
+        max_retries=getattr(solver, "max_spec_retries", None),
+        cache_store=getattr(solver, "_fingerprint_cache", {}),
+    )
+    solver._search_context = context
+    return context
+
+
+def _legacy_eval_fitness(
+    solver,
+    layout,
+    context,
+    *,
+    multi_pos=False,
+    max_routine=None,
+    multi_when_single=True,
+    verbose=False,
+):
+    repaired = context.repair(layout)
+    fp = context.fingerprint(repaired)
+    is_multi = solver.pf.get_objective_is_multi()
+
+    def _run(decision):
+        vec = (
+            decision.tolist()
+            if isinstance(decision, np.ndarray)
+            else list(decision)
+        )
+        kwargs = {}
+        if max_routine is not None:
+            kwargs["max_routine"] = max_routine
+        if verbose:
+            kwargs["verbose"] = True
+        if multi_pos:
+            return _legacy_get_fitness(solver._obj_fun, vec, is_multi, **kwargs)
+        if is_multi or multi_when_single:
+            return _legacy_get_fitness(solver._obj_fun, vec, multi=is_multi, **kwargs)
+        return _legacy_get_fitness(solver._obj_fun, vec, **kwargs)
+
+    result = context.evaluate(
+        repaired,
+        _run,
+        fingerprint=fp,
+        failed_fn=lambda value: score_is_failed(value, 1e9),
+    )
+    if isinstance(result, dict):
+        result = dict(result)
+        result["layout"] = list(repaired)
+    return result, fp
 
 
 # helper function to plot the bic
@@ -339,7 +453,7 @@ def differential_evolution(objective_function, initial_slns=None, **kwargs):
 
         iterations, solutions, best_solutions, best_fitness, best_struct = de.differential_evolution_run(
             initial_slns=initial_slns, mod_init=man)
-        AVERAGE_BEST = st.mean(best_solutions)
+        AVERAGE_BEST = st.mean(best_solutions) if best_solutions else float("nan")
         end = datetime.now()
     
         elapsed_time = end - start
@@ -596,6 +710,7 @@ class DifferentialEvolution(object):
         except:
             pass
         self._obj_fun = objective_function
+        _legacy_init_search_state(self, kwargs)
         if self._obj_fun._obj_1 is None:
             print('no objective found, automatically selecting BIC')
             self._obj_fun._obj_1 = 'bic'
@@ -758,6 +873,11 @@ class DifferentialEvolution(object):
         if self._obj_fun.use_random_seed():
             self._obj_fun.set_random_seed()
 
+        self._search_context = None
+        self._fingerprint_cache = {}
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        context = _legacy_context(self)
         # fill randomly, but with initial_slns if provided
         self._population = self._initialize(initial_slns, mod_init)
         if self._obj_fun.is_multi:
@@ -782,6 +902,7 @@ class DifferentialEvolution(object):
         time_elapsed = 0
 
         print('The maximum run time of this algorithm is ', self._obj_fun.get_max_time())
+        stopped_no_neighbor = False
 
         while (i <= self.iter + 1) and (time_elapsed <= self._obj_fun.get_max_time()) and (
                 iterations_without_improvement < self._obj_fun.get_termination_iter()):
@@ -791,17 +912,34 @@ class DifferentialEvolution(object):
             # iterate over population
 
             for j in range(self._pop_size):
-                pop_a, pop_b, pop_c = self.choose(j)
-                # perform mutation
-                mutated = self.mutation(pop_a, pop_b, pop_c)
-                if self._obj_fun.is_multi:
-                    trial = self.crossover(mutated, self._population[j]['layout'], len(self._population[j]['layout']),
-                                           self.cr)
-                else:
-                    trial = self.crossover(mutated, self._population[j]['layout'], len(self._population[j]['layout']),
-                                           self.cr)
-                obj_trial = _legacy_get_fitness(
-                    self._obj_fun, trial, self.pf.get_objective_is_multi()
+                parent_layout = list(self._population[j]['layout'])
+                parent_fp = context.fingerprint(parent_layout)
+
+                def _de_propose(_attempt, _j=j):
+                    pop_a, pop_b, pop_c = self.choose(_j)
+                    mutated = self.mutation(pop_a, pop_b, pop_c)
+                    return self.crossover(
+                        mutated,
+                        list(self._population[_j]['layout']),
+                        len(self._population[_j]['layout']),
+                        self.cr,
+                    )
+
+                proposal = context.propose(
+                    parent_layout, _de_propose, current_fp=parent_fp
+                )
+                if proposal.status == "no_distinct_neighbor":
+                    self.no_distinct_neighbor = True
+                    print("[STOP] No distinct effective-spec neighbour available")
+                    stopped_no_neighbor = True
+                    break
+                trial = (
+                    proposal.decision.tolist()
+                    if isinstance(proposal.decision, np.ndarray)
+                    else list(proposal.decision)
+                )
+                obj_trial, trial_fp = _legacy_eval_fitness(
+                    self, proposal.decision, context, multi_pos=True
                 )
                 if not self.pf.get_objective_is_multi():
                     average_iteration += obj_trial[self._obj_fun._obj_1]
@@ -872,6 +1010,8 @@ class DifferentialEvolution(object):
                 self.it_process += 1
 
                 # self._sort_memory()  # should I sort
+            if stopped_no_neighbor:
+                break
             self._sort_memory()
             best_solution = self._population[0]
             best_struct = self._population[0]['layout']
@@ -883,6 +1023,7 @@ class DifferentialEvolution(object):
             # print('Iteration: ', i, ' with best objective: ', best_solution)
             # print("Iterations without improvement currently", iterations_without_improvement)
             it_best = Solution()
+        _legacy_sync_diagnostics(self, context)
         if self._obj_fun.is_multi:
             self._pareto_population = self.pf.pareto_run(self._pareto_population)
             return self._pareto_population, self._population
@@ -949,10 +1090,16 @@ class DifferentialEvolution(object):
 
         for i in range(0, self._pop_size):
 
-            fitness = _legacy_get_fitness(
-                self._obj_fun, initial_slns[i],
-                self.pf.get_objective_is_multi(), max_routine=2,
-            )
+            if getattr(self, "_search_context", None) is not None:
+                fitness, _ = _legacy_eval_fitness(
+                    self, initial_slns[i], self._search_context,
+                    multi_pos=True, max_routine=2,
+                )
+            else:
+                fitness = _legacy_get_fitness(
+                    self._obj_fun, initial_slns[i],
+                    self.pf.get_objective_is_multi(), max_routine=2,
+                )
 
             if i % 10 == 10:
                 print('evaluating initial sln', i)
@@ -996,6 +1143,7 @@ class SimulatedAnnealing(object):
         self.get_directory()
         self._crossover_perc = float(kwargs.get('_crossover_perc', 0.2)) or float(kwargs.get('_cr', 0.2))
         self._obj_fun = objective_function
+        _legacy_init_search_state(self, kwargs)
         if objective_function.is_multi:  # TODO Define more specific objectives in the intialiser
             self.obj_1 = objective_function._obj_1
             self.obj_2 = objective_function._obj_2
@@ -1027,6 +1175,11 @@ class SimulatedAnnealing(object):
         generation_best = 10 ** 10
         iterations_without_improvement = 0
         start_time = datetime.now()
+        self._search_context = None
+        self._fingerprint_cache = {}
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        context = _legacy_context(self)
         # fill randomly, but with initial_slns if provided
         initial_slns_struct = self._initialize(initial_slns, mod_init)
         # Calculate the init   ial temperature, and seed this instance so it is always the same
@@ -1087,6 +1240,7 @@ class SimulatedAnnealing(object):
 
         if not isinstance(self.current_struct, list):
             raise Exception
+        stopped_no_neighbor = False
         while (iteration <= self._MAX_ITERATIONS) and (
                 elapsed_time <= self._obj_fun.get_max_time()) and (
                 iterations_without_improvement < self._obj_fun.get_termination_iter()):
@@ -1094,10 +1248,28 @@ class SimulatedAnnealing(object):
             for i in range(self._STEPS_PER_TEMP):
                 # Get Neighbouring solution and Energy level
                 # print('the current struct is ' ,self.current_struct)
-                nbr_struct = self._get_neighbour(self.current_struct,
-                                                 round(self._crossover_perc * len(self.current_struct)))
-                nbr_energy = _legacy_get_fitness(
-                    self._obj_fun, nbr_struct, multi=self.pf.get_objective_is_multi()
+                current_layout = list(self.current_struct)
+                current_fp = context.fingerprint(current_layout)
+                mutations = round(self._crossover_perc * len(current_layout))
+                proposal = context.propose(
+                    current_layout,
+                    lambda _attempt, _m=mutations, _c=current_layout: self._get_neighbour(
+                        copy.deepcopy(_c), _m
+                    ),
+                    current_fp=current_fp,
+                )
+                if proposal.status == "no_distinct_neighbor":
+                    self.no_distinct_neighbor = True
+                    print("[STOP] No distinct effective-spec neighbour available")
+                    stopped_no_neighbor = True
+                    break
+                nbr_struct = (
+                    proposal.decision.tolist()
+                    if isinstance(proposal.decision, np.ndarray)
+                    else list(proposal.decision)
+                )
+                nbr_energy, _ = _legacy_eval_fitness(
+                    self, proposal.decision, context, multi_when_single=True
                 )
 
                 # Acceptance Criteria
@@ -1139,15 +1311,19 @@ class SimulatedAnnealing(object):
                 except Exception as e:
                     print('THEREE IS AN ERRPR OM TJE ;PGGER', e)
                     # update temperature
+            if stopped_no_neighbor:
+                break
             temperature_iteration += 1
             current_temperature = self.update_t(temperature_iteration)
             iterations_without_improvement += 1
-        acceptance_rate = self.accept / iteration
+        _legacy_sync_diagnostics(self, context)
+        acceptance_rate = self.accept / max(iteration, 1)
         print('the acceptance rate is', acceptance_rate * 100, '%')
-        _legacy_get_fitness(
-            self._obj_fun, self.best_struct,
-            multi=self.pf.get_objective_is_multi(), verbose=True,
-        )
+        _best_fp = context.fingerprint(self.best_struct)
+        if _best_fp is None or _best_fp not in context.cache_store:
+            _legacy_eval_fitness(
+                self, self.best_struct, context, verbose=True
+            )
         print('best', self.best_struct)
         output_step = list()
         output_energy = list()
@@ -1174,6 +1350,16 @@ class SimulatedAnnealing(object):
 
         self._obj_fun.nbr_routine(current)
         nParm = self._obj_fun.get_param_num()
+        num_params = self._obj_fun.get_num_parameters()
+        changeable = []
+        for _idx in range(num_params):
+            try:
+                if self._obj_fun.get_num_discrete_values(_idx) > 1:
+                    changeable.append(_idx)
+            except Exception:
+                continue
+        if not changeable:
+            return neighbour
 
         if mutations is None:
             rdm_i = random.randint(0, self._obj_fun.get_num_parameters() - 1)
@@ -1187,8 +1373,8 @@ class SimulatedAnnealing(object):
                     raise Exception
                 rdm_i = random.choices(range(len(prmVect)), weights=weights)[0]
 
-            while self._obj_fun.get_num_discrete_values(rdm_i) <= 1:
-                rdm_i = random.randint(0, self._obj_fun.get_num_parameters() - 1)
+            if rdm_i not in changeable:
+                rdm_i = random.choice(changeable)
             # print('index is', rdm_i)
             nbr_i = neighbour[rdm_i]
             new_nbr_i = neighbour[rdm_i]
@@ -1217,8 +1403,8 @@ class SimulatedAnnealing(object):
                         if self._obj_fun.get_num_discrete_values(rdm_i) <= 1:
                             print('retry, not a enough choices')
 
-                    while self._obj_fun.get_num_discrete_values(rdm_i) <= 1:
-                        rdm_i = random.randint(0, self._obj_fun.get_num_parameters() - 1)
+                    if rdm_i not in changeable:
+                        rdm_i = random.choice(changeable)
 
                     nbr_i = neighbour[rdm_i]
                     new_nbr_i = neighbour[rdm_i]
@@ -1316,10 +1502,16 @@ class SimulatedAnnealing(object):
         print('number of initial solns', self._NUM_INITIAL_SLNS)
         for i in range(0, self._NUM_INITIAL_SLNS):
             print('evaluating initial sln', i)
-            fitness = _legacy_get_fitness(
-                self._obj_fun, initial_slns[i],
-                multi=self.pf.get_objective_is_multi(), max_routine=2,
-            )
+            if getattr(self, "_search_context", None) is not None:
+                fitness, _ = _legacy_eval_fitness(
+                    self, initial_slns[i], self._search_context,
+                    multi_when_single=True, max_routine=2,
+                )
+            else:
+                fitness = _legacy_get_fitness(
+                    self._obj_fun, initial_slns[i],
+                    multi=self.pf.get_objective_is_multi(), max_routine=2,
+                )
             if not isinstance(fitness, dict):
                 exc = NumericalEstimationError(
                     f"objective returned {type(fitness).__name__}, expected dict"
@@ -1450,6 +1642,7 @@ class HarmonySearch(object):
         """
         objective_function.algorithm = 'hs'
         self._obj_fun = objective_function
+        _legacy_init_search_state(self, kwargs)
         ## NEW CODE, TRYING TO EXCTACT OUT THE PARAMATERS
         self._hms = kwargs.get('_hms', 20)
         self._par = kwargs.get('_par', .30)
@@ -1528,6 +1721,11 @@ class HarmonySearch(object):
         # improvisation_best = 10 ** 10
         start_time = datetime.now()
         iterations_without_improvement = 0
+        self._search_context = None
+        self._fingerprint_cache = {}
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        context = _legacy_context(self)
         # set optional random seed
         if self._obj_fun.use_random_seed():
             self._obj_fun.set_random_seed()
@@ -1556,40 +1754,54 @@ class HarmonySearch(object):
             if self.print_verbose:
                 print('Time: ', elapsed_time)
                 print('Improvisation: ', num_imp)
-            harmony = list()
+            memory_layouts = [
+                list(h['layout']) for h in self._harmony_memory
+                if isinstance(h, dict) and 'layout' in h
+            ]
+            memory_fps = set()
+            for _layout in memory_layouts:
+                _fp = context.fingerprint(_layout)
+                if _fp is not None:
+                    memory_fps.add(_fp)
+            base_layout = memory_layouts[0] if memory_layouts else None
 
-            for i in range(0, self._obj_fun.get_num_parameters()):
-                if random.random() < self._obj_fun.get_hmcr():
-                    self._memory_consideration(harmony, i)
-                    if random.random() < self._obj_fun.get_par():
-                        # print('this is', i)
-                        # print('i am just testing this, change back to tru')
-                        self._pitch_adjustment(harmony, i, True)
-                else:
-                    self._random_selection(harmony, i)
-                    if random.random() < self._obj_fun.get_par():
-                        # print('this is', i)
-                        # print('i am just testing this, change back to tru')
-                        self._pitch_adjustment(harmony, i, False)
+            def _make_harmony():
+                harmony = list()
+                for i in range(0, self._obj_fun.get_num_parameters()):
+                    if random.random() < self._obj_fun.get_hmcr():
+                        self._memory_consideration(harmony, i)
+                        if random.random() < self._obj_fun.get_par():
+                            self._pitch_adjustment(harmony, i, True)
+                    else:
+                        self._random_selection(harmony, i)
+                        if random.random() < self._obj_fun.get_par():
+                            self._pitch_adjustment(harmony, i, False)
+                return harmony
 
-            # check if harmony is in memory
-
-            if self.does_it_appear(harmony):
-
-                rand_idx, rand_inj = self.hard_mutate_index_and_value()
-                harmony[rand_idx] = rand_inj
-                appear = self.does_it_appear(harmony)
-                while appear == 1:
-                    rand_idx, rand_inj = self.hard_mutate_index_and_value()
-                    harmony[rand_idx] = rand_inj
-                    appear = self.does_it_appear(harmony)
-
-            if self.pf.get_objective_is_multi():
-                fitness = _legacy_get_fitness(
-                    self._obj_fun, harmony, multi=self.pf.get_objective_is_multi()
-                )
+            if base_layout is None:
+                harmony = _make_harmony()
+                proposal_decision = np.asarray(harmony)
             else:
-                fitness = _legacy_get_fitness(self._obj_fun, harmony)
+                proposal = context.propose(
+                    base_layout,
+                    lambda _attempt: _make_harmony(),
+                    current_fp=context.fingerprint(base_layout),
+                    exclude_fps=memory_fps,
+                )
+                if proposal.status == "no_distinct_neighbor":
+                    self.no_distinct_neighbor = True
+                    print("[STOP] No distinct effective-spec harmony available")
+                    break
+                proposal_decision = proposal.decision
+                harmony = (
+                    proposal_decision.tolist()
+                    if isinstance(proposal_decision, np.ndarray)
+                    else list(proposal_decision)
+                )
+
+            fitness, _ = _legacy_eval_fitness(
+                self, proposal_decision, context, multi_when_single=False
+            )
 
             iterations_without_improvement = self._update_harmony_memory(harmony, fitness,
                                                                          iterations_without_improvement,
@@ -1658,6 +1870,7 @@ class HarmonySearch(object):
               ' elapsed time is', elapsed_time, 'max time', self._obj_fun.get_max_time(), 'no improvement',
               iterations_without_improvement, 'max_improvement', self._obj_fun.get_termination_iter())
 
+        _legacy_sync_diagnostics(self, context)
         # return best harmony
         best_harmony = None
         best_fitness = float('-inf') if self._obj_fun.maximize() else float('+inf')
@@ -1671,7 +1884,9 @@ class HarmonySearch(object):
             # self._plot_harmony_history()
             iterations_for_plotting, incumbent_for_plotting, best_for_plotting = self._retrieve_results()
             print('best harmony', best_harmony)
-            _legacy_get_fitness(self._obj_fun, best_harmony, verbose=True)
+            _best_fp = context.fingerprint(best_harmony)
+            if _best_fp is None or _best_fp not in context.cache_store:
+                _legacy_get_fitness(self._obj_fun, best_harmony, verbose=True)
         if self.pf.get_objective_is_multi():
 
             self._pareto_harmony_memory = self.pf.pareto_run(self._pareto_harmony_memory)
@@ -1816,10 +2031,16 @@ class HarmonySearch(object):
 
         for i in range(0, self._obj_fun.get_hms()):
             # print(initial_harmonies[i])
-            fitness = _legacy_get_fitness(
-                self._obj_fun, initial_harmonies[i],
-                self.pf.get_objective_is_multi(), max_routine=2,
-            )
+            if getattr(self, "_search_context", None) is not None:
+                fitness, _ = _legacy_eval_fitness(
+                    self, initial_harmonies[i], self._search_context,
+                    multi_pos=True, max_routine=2,
+                )
+            else:
+                fitness = _legacy_get_fitness(
+                    self._obj_fun, initial_harmonies[i],
+                    self.pf.get_objective_is_multi(), max_routine=2,
+                )
             # print(initial_harmonies[i])
             if self.pf.get_objective_is_multi():
 
@@ -2050,6 +2271,13 @@ class SparseEA_AGDS(object):
         self.pm0 = float(kwargs.get('_pm0', 1.0 / max(self._D, 1)))
         self.ref_divisions = int(kwargs.get('_ref_divisions', 12))
         self.print_verbose = kwargs.get('verbose', False)
+        self.max_spec_retries = kwargs.get(
+            '_spec_max_retries', kwargs.get('max_spec_retries', None)
+        )
+        self._search_context = None
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        self._saturated_reproduce = False
 
         try:
             self.instance_name = str(objective_function.instance_name)
@@ -2177,7 +2405,34 @@ class SparseEA_AGDS(object):
             except Exception:
                 pass
 
+    def _search_ctx(self):
+        if self._search_context is None:
+            self._search_context = SearchContext(
+                self._obj_fun,
+                repair_fn=self._repair,
+                domains=getattr(self._obj_fun, "_discrete_values", None),
+                max_retries=self.max_spec_retries,
+                cache_store={},
+            )
+        return self._search_context
+
     def _evaluate(self, layout):
+        context = getattr(self, "_search_context", None)
+        if context is None:
+            return self._evaluate_raw(layout)
+        fp = context.fingerprint(layout)
+        result = context.evaluate(
+            layout,
+            self._evaluate_raw,
+            fingerprint=fp,
+            failed_fn=lambda s: score_is_failed(s, 1e9),
+        )
+        if isinstance(result, dict):
+            result = dict(result)
+            result["layout"] = list(layout)
+        return result
+
+    def _evaluate_raw(self, layout):
         try:
             fitness = self._obj_fun.get_fitness(
                 layout, multi=self._obj_fun.is_multi, max_routine=2)
@@ -2326,15 +2581,43 @@ class SparseEA_AGDS(object):
         ranks, maxr = self._compute_ranks(structs)
         S_d = self._dynamic_scores(structs, ranks, maxr)
         n = len(structs)
+        context = getattr(self, "_search_context", None)
+        self._saturated_reproduce = False
         children = []
+        proposed_ok = 0
         for i in range(n):
             ps_i = (maxr - ranks[i] + 1) / maxr               # Eq. 5
+            parent = structs[i]
+            if context is not None:
+                parent_layout = list(parent['layout'])
+                parent_fp = context.fingerprint(parent_layout)
+
+                def _propose(_attempt, _i=i, _ps=ps_i):
+                    j = random.randrange(n)
+                    while j == _i and n > 1:
+                        j = random.randrange(n)
+                    return self._make_offspring(
+                        structs[_i], structs[j], _ps, S_d
+                    )
+
+                proposal = context.propose(
+                    parent_layout, _propose, current_fp=parent_fp
+                )
+                if proposal.status == "no_distinct_neighbor":
+                    children.append(self._evaluate(parent_layout))
+                    continue
+                proposed_ok += 1
+                children.append(self._evaluate(proposal.decision))
+                continue
             j = random.randrange(n)
             while j == i and n > 1:
                 j = random.randrange(n)
             child_layout = self._make_offspring(structs[i], structs[j], ps_i, S_d)
             children.append(
                 self._evaluate(self._repair(child_layout)))
+        if context is not None and proposed_ok == 0:
+            self._saturated_reproduce = True
+            self.no_distinct_neighbor = True
         return children
 
     # ------------------------------------------------------------------ #
@@ -2419,7 +2702,11 @@ class SparseEA_AGDS(object):
         for k in range(len(initial_slns)):
             if self.print_verbose:
                 print('evaluating initial sln', k)
-            struct = self._evaluate(initial_slns[k])
+            layout = list(initial_slns[k])
+            if self._search_context is not None:
+                self._search_context.diagnostics.raw_proposals += 1
+                self._search_context.diagnostics.effective_proposals += 1
+            struct = self._evaluate(layout)
             population.append(struct)
             if self._obj_fun.is_multi:
                 self.pf.add_Structs(struct)
@@ -2434,6 +2721,8 @@ class SparseEA_AGDS(object):
         start_time = datetime.now()
         if self._obj_fun.use_random_seed():
             self._obj_fun.set_random_seed()
+        context = self._search_ctx()
+        self._search_context = context
 
         population = self._initialize(initial_slns, mod_init)
         best_key = self.obj_1
@@ -2446,6 +2735,9 @@ class SparseEA_AGDS(object):
 
         for gen in range(self.iter):
             children = self._reproduce(population)
+            if self._saturated_reproduce:
+                print("[STOP] No distinct effective-spec offspring available")
+                break
             if self._obj_fun.is_multi:
                 for c in children:
                     self.pf.add_Structs(c)
@@ -2482,6 +2774,7 @@ class SparseEA_AGDS(object):
             except Exception:
                 pass
 
+        _legacy_sync_diagnostics(self, context)
         if self._obj_fun.is_multi:
             pareto_memory = self.pf.pareto_run(population, True)
             best = _best_of(pareto_memory) if pareto_memory else incumbent
@@ -2500,6 +2793,7 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
         DifferentialEvolution.__init__(self, objective_function, **kwargs)
         SimulatedAnnealing.__init__(self, objective_function, **kwargs)
         HarmonySearch.__init__(self, objective_function)
+        _legacy_init_search_state(self, kwargs)
 
     def calculate_fitness(self, args):
         i, initial_slns = args
@@ -2566,14 +2860,11 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                     # check if harmony is in memory
 
                     if self.does_it_appear(harmony):
-
-                        rand_idx, rand_inj = self.hard_mutate_index_and_value()
-                        harmony[rand_idx] = rand_inj
-                        appear = self.does_it_appear(harmony)
-                        while appear == 1:
+                        for _bounded in range(64):
                             rand_idx, rand_inj = self.hard_mutate_index_and_value()
                             harmony[rand_idx] = rand_inj
-                            appear = self.does_it_appear(harmony)
+                            if not self.does_it_appear(harmony):
+                                break
                     harmony_gen.append(harmony)
 
                 results_hs = pool.map(self.calculate_fitness, [(i, harmony_gen) for i in range(self._obj_fun._hms)])
@@ -2787,12 +3078,15 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                 temperature_iteration += 1
                 current_temperature = self.update_t(temperature_iteration)
                 iterations_without_improvement += 1
-        acceptance_rate = self.accept / iteration
+        acceptance_rate = self.accept / max(iteration, 1)
         print('the acceptance rate is', acceptance_rate * 100, '%')
-        _legacy_get_fitness(
-            self._obj_fun, self.best_struct,
-            multi=self.pf.get_objective_is_multi(), verbose=True,
-        )
+        try:
+            _legacy_get_fitness(
+                self._obj_fun, self.best_struct,
+                multi=self.pf.get_objective_is_multi(), verbose=True,
+            )
+        except Exception:
+            pass
         print('best', self.best_struct)
 
         return {'elapsed_time': elapsed_time, }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Optional
@@ -26,6 +27,10 @@ except ImportError:  # flat import fallback
         attach_failure_diagnostics,
         failure_fingerprint,
     )
+try:
+    from .search_fingerprint import spec_fingerprint
+except ImportError:  # flat import fallback
+    from search_fingerprint import spec_fingerprint
 
 try:
     from .cmf_package import CMFExperimentBuilder, CMFSearchResult
@@ -555,6 +560,7 @@ class CMFMetaheuristicObjective:
         self.Last_Sol = None
         self._discrete_values = [[0, 1]] * self.get_num_parameters()
         self._cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        self.fingerprint_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self.failure_tracker = SearchFailureTracker()
 
     def get_num_parameters(self) -> int:
@@ -681,57 +687,70 @@ class CMFMetaheuristicObjective:
             return self._cache[key]
 
         decoded = self.decode_solution(vec)
+        spec_fp = spec_fingerprint(decoded)
         # GA_CMF_AADT_JAX.evaluate_model returns (bic, std_info); the search
         # objective needs the scalar BIC and keeps the standard-error block
-        # for downstream reporting.
-        try:
+        # for downstream reporting.  Reuse an equal effective spec decoded
+        # from a different genotype before fitting anything.
+        cached_fit = (
+            self.fingerprint_cache.get(spec_fp)
+            if spec_fp is not None else None
+        )
+        if cached_fit is not None:
+            score, std_info = float(cached_fit[0]), copy.deepcopy(cached_fit[1])
+        else:
             try:
-                check_exposure_terms(
-                    decoded["selected_baseline"],
-                    decoded["selected_local"],
-                    "log_length",
+                try:
+                    check_exposure_terms(
+                        decoded["selected_baseline"],
+                        decoded["selected_local"],
+                        "log_length",
+                    )
+                except ValueError as spec_exc:
+                    raise InvalidSpecificationError(
+                        "Invalid model specification during CMF family search: "
+                        f"{spec_exc}"
+                    ) from spec_exc
+                score, std_info = evaluate_model(
+                    vec,
+                    self.df.rename(columns={"Y": "FREQ"}) if "FREQ" not in self.df.columns and "Y" in self.df.columns else self.df,
+                    self.baseline_vars,
+                    self.local_vars,
+                    use_halton=decoded["use_halton"],
+                    model=decoded["model"],
+                    rand_baseline_all=decoded["rand_baseline_all"],
+                    rand_local_all=decoded["rand_local_all"],
+                    R=self.R,
                 )
-            except ValueError as spec_exc:
-                raise InvalidSpecificationError(
-                    "Invalid model specification during CMF family search: "
-                    f"{spec_exc}"
-                ) from spec_exc
-            score, std_info = evaluate_model(
-                vec,
-                self.df.rename(columns={"Y": "FREQ"}) if "FREQ" not in self.df.columns and "Y" in self.df.columns else self.df,
-                self.baseline_vars,
-                self.local_vars,
-                use_halton=decoded["use_halton"],
-                model=decoded["model"],
-                rand_baseline_all=decoded["rand_baseline_all"],
-                rand_local_all=decoded["rand_local_all"],
-                R=self.R,
-            )
-            score = float(score)
-            if not np.isfinite(score):
-                raise NumericalEstimationError(
-                    f"non-finite BIC from CMF family fit (value={score!r})"
+                score = float(score)
+                if not np.isfinite(score):
+                    raise NumericalEstimationError(
+                        f"non-finite BIC from CMF family fit (value={score!r})"
+                    )
+                if spec_fp is not None:
+                    self.fingerprint_cache[spec_fp] = (
+                        float(score), copy.deepcopy(dict(std_info or {}))
+                    )
+            except Exception as exc:
+                expected = expected_failure(exc, context="CMF family search")
+                if expected is None:
+                    raise
+                self.failure_tracker.record(
+                    expected, fingerprint=failure_fingerprint(vec.tolist())
                 )
-        except Exception as exc:
-            expected = expected_failure(exc, context="CMF family search")
-            if expected is None:
-                raise
-            self.failure_tracker.record(
-                expected, fingerprint=failure_fingerprint(vec.tolist())
-            )
-            result = {
-                "bic": 1e12,
-                "std_info": None,
-                "layout": vec.tolist(),
-                "fixed_fit": None,
-                "rdm_fit": None,
-                "rdm_cor_fit": None,
-                "zi_fit": None,
-                "family": "cmf",
-                **decoded,
-            }
-            self.Last_Sol = result
-            return result
+                result = {
+                    "bic": 1e12,
+                    "std_info": None,
+                    "layout": vec.tolist(),
+                    "fixed_fit": None,
+                    "rdm_fit": None,
+                    "rdm_cor_fit": None,
+                    "zi_fit": None,
+                    "family": "cmf",
+                    **decoded,
+                }
+                self.Last_Sol = result
+                return result
 
         info = dict(std_info or {})
         raw_bic = info.get("bic", score)
@@ -773,6 +792,13 @@ class CMFMetaheuristicObjective:
             self._cache[key] = result
         self.Last_Sol = result
         return result
+
+    def effective_spec(self, vector: Any) -> dict[str, Any]:
+        return self.decode_solution(vector)
+
+    def fingerprint(self, vector: Any) -> Optional[str]:
+        """Fingerprint of the decoded effective CMF specification."""
+        return spec_fingerprint(self.decode_solution(vector))
 
     def ranked_decisions(self, *, final: bool = False):
         """Rank evaluated candidates under this objective's policy."""
@@ -1137,6 +1163,12 @@ class CMFFamilySearchProblem:
                 "raw_result": raw,
                 "best_solution": best_layout,
                 "decoded_best": decoded,
+                "search_diagnostics": getattr(
+                    objective, "search_diagnostics", None
+                ),
+                "no_distinct_neighbor": bool(
+                    getattr(objective, "no_distinct_neighbor", False)
+                ),
             }
 
             if ranking_policy.mode != "bic":
@@ -1479,6 +1511,7 @@ class MultivariateCountObjective:
         self._dim = self.M * self.D + 2
         self._discrete_values = [[0, 1]] * self._dim
         self._cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        self.fingerprint_cache: dict[str, dict[str, Any]] = {}
         self.failure_tracker = SearchFailureTracker()
 
         # Legacy interface slots expected by some metaheuristic drivers
@@ -1612,6 +1645,14 @@ class MultivariateCountObjective:
             "marginal_flag": marginal_flag,
         }
 
+    def effective_spec(self, vector: Any) -> dict[str, Any]:
+        decoded = self.decode_solution(vector)
+        return {
+            "selected_per_activity": decoded["selected_per_activity"],
+            "copula": decoded["copula"],
+            "marginal": decoded["marginal"],
+        }
+
     # ── Fitness ───────────────────────────────────────────────────────────────
 
     def get_fitness(self, vector, multi=False, **_kwargs) -> dict[str, Any]:
@@ -1627,6 +1668,19 @@ class MultivariateCountObjective:
             return self._cache[key]
 
         decoded = self.decode_solution(vec)
+        effective_spec = {
+            "selected_per_activity": decoded["selected_per_activity"],
+            "copula": decoded["copula"],
+            "marginal": decoded["marginal"],
+        }
+        spec_fp = spec_fingerprint(effective_spec)
+        if spec_fp is not None and spec_fp in self.fingerprint_cache:
+            cached = copy.deepcopy(self.fingerprint_cache[spec_fp])
+            cached["layout"] = vec.tolist()
+            cached["copula_flag"] = decoded["copula_flag"]
+            cached["marginal_flag"] = decoded["marginal_flag"]
+            self.Last_Sol = cached
+            return cached
         covariate_dict = {
             act: cols
             for act, cols in zip(self.activity_cols, decoded["selected_per_activity"])
@@ -1714,6 +1768,8 @@ class MultivariateCountObjective:
         }
         if not failed:
             self._cache[key] = result
+            if spec_fp is not None:
+                self.fingerprint_cache[spec_fp] = copy.deepcopy(result)
         # SA driver reads Last_Sol immediately after get_fitness() returns;
         # must be the full fitness dict so pareto_run can index by string key.
         self.Last_Sol = result

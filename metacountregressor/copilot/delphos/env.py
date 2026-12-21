@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -16,6 +17,159 @@ from .state import (
     SearchSpace,
     VariableSpec,
 )
+
+try:
+    from ...search_fingerprint import (
+        DEFAULT_SPEC_RETRIES,
+        SearchDiagnostics,
+        spec_fingerprint,
+    )
+except ImportError:  # pragma: no cover - direct module execution
+    from search_fingerprint import (  # type: ignore
+        DEFAULT_SPEC_RETRIES,
+        SearchDiagnostics,
+        spec_fingerprint,
+    )
+
+
+def state_effective_spec(state, space) -> dict:
+    """Canonical decoded-spec dictionary for a Delphos state.
+
+    Genes that cannot affect the likelihood are excluded: an excluded term's
+    transform/distribution/class masks, a fixed term's mixing distribution,
+    and an inactive admixture coefficient are ignored.  Active transforms are
+    compared by the evaluator column they select (so equivalent transform
+    encodings collapse) and the model family/class count are retained.
+    """
+    if hasattr(state, "genes"):
+        return {
+            "family": str(getattr(state, "family", getattr(space, "family", "generic"))),
+            "genes": [int(v) for v in getattr(state, "genes", ())],
+        }
+    variables = list(getattr(space, "variables", ()) or ())
+    terms = list(getattr(state, "terms", ()) or ())
+    max_lc = max(int(getattr(space, "max_latent_classes", 1) or 1), 1)
+    latent = max(int(getattr(state, "latent_classes", 1) or 1), 1)
+    class_active = max_lc > 1 and latent > 1
+    fixed: list = []
+    rdm: list = []
+    rdm_cor: list = []
+    grouped: list = []
+    hetero: list = []
+    hetero_var: list = []
+    zi: list = []
+    membership: list = []
+    class_fixed = [[] for _ in range(max_lc)]
+    class_rdm_ind = [[] for _ in range(max_lc)]
+    class_rdm_cor = [[] for _ in range(max_lc)]
+    class_membership = [[] for _ in range(max(1, max_lc - 1))]
+    blocks: list = []
+
+    for idx, term in enumerate(terms):
+        var_spec = variables[idx] if idx < len(variables) else None
+        role = str(getattr(term, "role", "excluded"))
+        active = bool(getattr(term, "active", role != "excluded"))
+        forced = getattr(var_spec, "forced_role", None) if var_spec is not None else None
+        if forced is not None:
+            role = str(forced)
+            active = role != "excluded"
+        if not active or role == "excluded":
+            continue
+        variable = str(
+            getattr(term, "variable", getattr(var_spec, "name", f"v{idx}"))
+        )
+        transform = getattr(term, "transform", "identity")
+        if var_spec is not None:
+            try:
+                term_name = str(var_spec.column_for_transform(transform))
+            except Exception:
+                term_name = variable
+        else:
+            term_name = variable
+        dist = str(getattr(term, "distribution", "normal"))
+        block = str(
+            getattr(term, "block", getattr(var_spec, "block", "outcome"))
+        )
+        if block != "outcome":
+            blocks.append([term_name, block])
+        oc = int(getattr(term, "outcome_class", 0) or 0)
+        mc = int(getattr(term, "membership_class", 0) or 0)
+        if class_active:
+            if oc == 0:
+                in_class = [True] * max_lc
+            else:
+                in_class = [oc == c + 1 for c in range(max_lc)]
+        else:
+            in_class = [True]
+
+        if role == "fixed":
+            fixed.append(term_name)
+            if class_active:
+                for c, inc in enumerate(in_class):
+                    if inc:
+                        class_fixed[c].append(term_name)
+        elif role == "random_ind":
+            term = f"{term_name}:{dist}"
+            rdm.append(term)
+            if class_active:
+                for c, inc in enumerate(in_class):
+                    if inc:
+                        class_rdm_ind[c].append(term)
+        elif role == "random_cor":
+            term = f"{term_name}:{dist}"
+            rdm_cor.append(term)
+            if class_active:
+                for c, inc in enumerate(in_class):
+                    if inc:
+                        class_rdm_cor[c].append(term)
+        elif role == "grouped":
+            grouped.append(f"{term_name}:{dist}")
+        elif role == "hetero":
+            hetero.append(term_name)
+        elif role == "zi":
+            zi.append(term_name)
+        elif role == "membership":
+            if latent > 1:
+                membership.append(term_name)
+                if class_active:
+                    for c in range(max_lc - 1):
+                        if mc == 0 or mc == c + 1:
+                            class_membership[c].append(term_name)
+        elif role == "membership_fixed":
+            fixed.append(term_name)
+            if latent > 1:
+                membership.append(term_name)
+            if class_active:
+                for c, inc in enumerate(in_class):
+                    if inc:
+                        class_fixed[c].append(term_name)
+                for c in range(max_lc - 1):
+                    if mc == 0 or mc == c + 1:
+                        class_membership[c].append(term_name)
+        elif role == "hetero_var":
+            hetero_var.append(term_name)
+
+    spec = {
+        "family": str(getattr(state, "family", getattr(space, "family", "count"))),
+        "fixed_terms": fixed,
+        "rdm_terms": rdm,
+        "rdm_cor_terms": rdm_cor,
+        "grouped_terms": grouped,
+        "hetro_in_means": hetero,
+        "hetro_in_variances": hetero_var,
+        "zi_terms": zi,
+        "membership_terms": membership,
+        "dispersion": int(getattr(state, "dispersion", 0) or 0),
+        "latent_classes": latent,
+    }
+    if class_active:
+        spec["class_fixed"] = class_fixed
+        spec["class_rdm_ind"] = class_rdm_ind
+        spec["class_rdm_cor"] = class_rdm_cor
+        spec["class_membership"] = class_membership
+    if blocks:
+        spec["blocks"] = sorted(blocks)
+    return spec
 
 
 @dataclass(frozen=True)
@@ -266,6 +420,7 @@ class DelphosCountEnv:
         seed: int = 0,
         verbose: bool = False,
         action_space=None,
+        max_spec_retries: Optional[int] = None,
     ):
         self.evaluator = evaluator
         self.space = space
@@ -282,6 +437,19 @@ class DelphosCountEnv:
         self.verbose = bool(verbose)
 
         self._eval_cache: Dict[Tuple, EvalResult] = {}
+        self.fingerprint_cache: Dict[str, EvalResult] = {}
+        self._evaluated_fps: set = set()
+        if max_spec_retries is None:
+            try:
+                max_spec_retries = int(
+                    os.environ.get("METACOUNT_SPEC_RETRIES", DEFAULT_SPEC_RETRIES)
+                )
+            except (TypeError, ValueError):
+                max_spec_retries = DEFAULT_SPEC_RETRIES
+        self.max_spec_retries = max(0, int(max_spec_retries))
+        self.diagnostics = SearchDiagnostics()
+        self.search_diagnostics = self.diagnostics.as_dict()
+        self.no_distinct_neighbor = False
         self._baseline = baseline_state
         self._baseline_eval: Optional[EvalResult] = None
 
@@ -341,29 +509,187 @@ class DelphosCountEnv:
         )
 
     # ------------------------------------------------------------------
+    # Effective-spec guard
+    # ------------------------------------------------------------------
+    def fingerprint(self, state) -> Optional[str]:
+        try:
+            normalized = self.space.normalize(state)
+            return spec_fingerprint(
+                state_effective_spec(normalized, self.space)
+            )
+        except Exception:
+            return None
+
+    def _sync_diagnostics(self) -> None:
+        self.search_diagnostics = self.diagnostics.as_dict()
+
+    def choose_distinct_action(self, choose_fn, *, max_retries: Optional[int] = None):
+        """Select an action whose resulting effective spec is new/current-different.
+
+        Resamples through ``choose_fn(mask)`` up to the retry budget, then
+        falls back to enumerating legal actions deterministically.  When no
+        distinct effective action remains, marks ``no_distinct_neighbor`` and
+        returns the terminate action (or ``None`` if termination is masked).
+        """
+        assert self.state is not None, "call reset() first"
+        retries = (
+            self.max_spec_retries
+            if max_retries is None
+            else max(0, int(max_retries))
+        )
+        state = self.state
+        current_fp = self.fingerprint(state)
+        base_mask = self.action_mask(allow_terminate=True)
+        seen_fps = set(self._evaluated_fps)
+        if current_fp is not None:
+            seen_fps.add(current_fp)
+        mask = base_mask.copy()
+        terminate_idx = None
+        for idx in np.flatnonzero(base_mask):
+            if self.actions.action(int(idx)).kind == "terminate":
+                terminate_idx = int(idx)
+                break
+
+        def _is_distinct(idx: int) -> Tuple[bool, Optional[str]]:
+            action = self.actions.action(int(idx))
+            if action.kind == "terminate":
+                return True, current_fp
+            nxt = self.space.normalize(self.actions.apply(state, action))
+            fp = self.fingerprint(nxt)
+            return (fp is not None and fp not in seen_fps), fp
+
+        for attempt in range(retries + 1):
+            if not mask.any():
+                break
+            try:
+                chosen = int(choose_fn(mask))
+            except Exception:
+                break
+            if chosen < 0 or chosen >= len(mask) or not mask[chosen]:
+                if 0 <= chosen < len(mask):
+                    mask[chosen] = False
+                continue
+            action = self.actions.action(chosen)
+            if action.kind == "terminate":
+                nonterm = [
+                    int(idx) for idx in np.flatnonzero(base_mask)
+                    if self.actions.action(int(idx)).kind != "terminate"
+                ]
+                has_distinct = any(_is_distinct(idx)[0] for idx in nonterm)
+                self.diagnostics.raw_proposals += 1
+                self.diagnostics.effective_proposals += 1
+                if not has_distinct:
+                    self.diagnostics.no_op_proposals += 1
+                    self.diagnostics.fallback_enumerations += 1
+                    self.diagnostics.no_distinct_neighbor += 1
+                    self.diagnostics.status = "no_distinct_neighbor"
+                    self.no_distinct_neighbor = True
+                self._sync_diagnostics()
+                return action, False
+            self.diagnostics.raw_proposals += 1
+            distinct, _fp = _is_distinct(chosen)
+            if distinct:
+                self.diagnostics.effective_proposals += 1
+                self._sync_diagnostics()
+                return action, False
+            self.diagnostics.no_op_proposals += 1
+            if attempt > 0 or retries > 0:
+                self.diagnostics.retries += 1
+            mask[chosen] = False
+            # terminate is not a heavy resample; keep it available only as
+            # an explicit action (never auto-selected during resampling).
+            if terminate_idx is not None:
+                mask[terminate_idx] = False
+
+        # Bounded retries exhausted: enumerate legal non-terminate actions.
+        self.diagnostics.fallback_enumerations += 1
+        for idx in np.flatnonzero(base_mask):
+            action = self.actions.action(int(idx))
+            if action.kind == "terminate":
+                continue
+            distinct, _fp = _is_distinct(int(idx))
+            if distinct:
+                self.diagnostics.raw_proposals += 1
+                self.diagnostics.effective_proposals += 1
+                self._sync_diagnostics()
+                return action, True
+        self.diagnostics.raw_proposals += 1
+        self.diagnostics.effective_proposals += 1
+        self.diagnostics.no_op_proposals += 1
+        self.diagnostics.no_distinct_neighbor += 1
+        self.diagnostics.status = "no_distinct_neighbor"
+        self.no_distinct_neighbor = True
+        self._sync_diagnostics()
+        if terminate_idx is not None:
+            return self.actions.action(terminate_idx), True
+        return None, True
+
+    # ------------------------------------------------------------------
     # Estimation
     # ------------------------------------------------------------------
     def _baseline_result(self) -> EvalResult:
         if self._baseline_eval is None:
             state = self._baseline or self.space.null_state()
+            try:
+                state = self.space.normalize(state)
+            except Exception:
+                pass
+            fp = self.fingerprint(state)
+            if fp is not None and fp in self.fingerprint_cache:
+                result = self.fingerprint_cache[fp]
+                self.diagnostics.cache_hits += 1
+                self._sync_diagnostics()
+                self._baseline_eval = result
+                return result
             # Do not recurse through _reward: the baseline is what the
             # improvement reward is measured against.
-            self._baseline_eval = self._evaluate_raw(
+            result = self._evaluate_raw(
                 state, compute_reward=False
             )
+            self._baseline_eval = result
+            self.diagnostics.unique_evaluations += 1
+            if not result.success:
+                self.diagnostics.failed_fits += 1
+            if fp is not None:
+                self._evaluated_fps.add(fp)
+                if result.success:
+                    self.fingerprint_cache[fp] = result
+            self._sync_diagnostics()
         return self._baseline_eval
 
     def evaluate_state(self, state: CountModelState) -> EvalResult:
+        try:
+            state = self.space.normalize(state)
+        except Exception:
+            pass
         key = tuple(
             self.space.to_decision(
                 state, include_masks=self.space.uses_membership_masks
             ).tolist()
         )
+        fp = self.fingerprint(state)
+        if self._baseline_eval is None:
+            self._baseline_result()
+        if fp is not None and fp in self.fingerprint_cache:
+            self.diagnostics.cache_hits += 1
+            self._sync_diagnostics()
+            cached = self.fingerprint_cache[fp]
+            return replace(cached, from_cache=True)
         if key in self._eval_cache:
+            self.diagnostics.cache_hits += 1
+            self._sync_diagnostics()
             cached = self._eval_cache[key]
             return replace(cached, from_cache=True)
 
         result = self._evaluate_raw(state, key=key)
+        self.diagnostics.unique_evaluations += 1
+        if fp is not None:
+            self._evaluated_fps.add(fp)
+            if result.success:
+                self.fingerprint_cache[fp] = result
+        if not result.success:
+            self.diagnostics.failed_fits += 1
+        self._sync_diagnostics()
         self._eval_cache[key] = result
         self.history.append(result)
         if result.success and (
