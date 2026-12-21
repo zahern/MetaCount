@@ -1399,6 +1399,35 @@ def check_exposure_terms(upper, lower, mode):
             "the length exponent would be fitted as zero")
 
 
+def _optimizer_converged(result) -> bool:
+    """Read convergence from jaxopt OptStep.state or a scipy-like result."""
+
+    state = getattr(result, "state", None)
+    if state is not None:
+        success = getattr(state, "success", None)
+        if success is not None:
+            try:
+                return bool(success)
+            except (TypeError, ValueError):
+                return False
+        err = getattr(state, "error", None)
+        if err is not None:
+            try:
+                import numpy as _np
+                err_arr = _np.asarray(err, dtype=float).reshape(-1)
+                if err_arr.size and not _np.isfinite(err_arr[0]):
+                    return False
+            except Exception:
+                pass
+    success = getattr(result, "success", None)
+    if success is not None:
+        try:
+            return bool(success)
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def evaluate_model(solution,
                    data,
                    baseline_vars,
@@ -1568,7 +1597,7 @@ def evaluate_model(solution,
             params,
             labels,
             expected_sign='positive',
-            converged=bool(getattr(res, 'success', True)),
+            converged=_optimizer_converged(res),
             boundary_names=boundary_labels,
         )
     except Exception as exc:  # pragma: no cover - numerical safety net

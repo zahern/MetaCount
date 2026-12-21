@@ -42,6 +42,8 @@ try:
         Term,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
+        is_boundary_term_name,
+        is_excluded_term_name,
         rank as rank_candidates,
         terms_from_mapping,
     )
@@ -60,6 +62,8 @@ except ImportError:
         Term,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
+        is_boundary_term_name,
+        is_excluded_term_name,
         rank as rank_candidates,
         terms_from_mapping,
     )
@@ -85,11 +89,14 @@ def candidate_from_cmf_info(
     if terms is None:
         p_values = payload.get("p_values")
         if p_values:
+            keys = tuple(str(k) for k in p_values)
             terms = terms_from_mapping(
                 p_values,
                 estimates=payload.get("coefficients"),
                 standard_errors=payload.get("standard_errors"),
                 available=payload.get("p_values_available"),
+                boundary_names={k for k in keys if is_boundary_term_name(k)},
+                excluded_names={k for k in keys if is_excluded_term_name(k)},
             )
         else:
             terms = (
@@ -119,18 +126,11 @@ def _as_float_or_nan(value: Any) -> float:
 
 
 def _boundary_term_name(name: str) -> bool:
-    return bool(
-        name.startswith("sigma_")
-        or name.startswith("sd(")
-        or name.startswith("group_sd(")
-        or name.startswith("chol(")
-        or name.startswith("sigma_beta")
-        or name.startswith("sigma_alpha")
-    )
+    return bool(is_boundary_term_name(name))
 
 
 def _excluded_term_name(name: str) -> bool:
-    return name in {"log_theta", "log_alpha", "dispersion"} or _boundary_term_name(name)
+    return bool(is_excluded_term_name(name))
 
 
 def terms_from_fit_result(fit: dict[str, Any]) -> tuple[Term, ...]:
@@ -342,8 +342,10 @@ def rerank_hierarchical_cmf_result(
         except (TypeError, ValueError):
             return
         try:
-            arr = np.asarray(score, dtype=float)
-            val = float(np.min(arr)) if arr.size else float("nan")
+            arr = np.asarray(score, dtype=float).reshape(-1)
+            # Multi-objective cache values are [BIC, test_RMSE]; finalist
+            # ordering must use the primary objective, not the smaller RMSE.
+            val = float(arr[0]) if arr.size else float("nan")
         except (TypeError, ValueError):
             return
         if not np.isfinite(val) or val >= 1e12:
@@ -431,6 +433,7 @@ def rerank_hierarchical_cmf_result(
         if vec is not None:
             result["best_solution"] = np.asarray(vec, dtype=int)
         result["best_score"] = float(candidate.bic)
+        result["ranking_score"] = float(winning.score)
         if spec is not None:
             model_spec = dict(spec)
             if getattr(evaluator, "cmf_metadata", None):
@@ -446,6 +449,13 @@ def rerank_hierarchical_cmf_result(
             "no candidate met the final significance and refit requirements"
         )
         result["ranking_status"] = "no_eligible_candidate"
+        # Never leave the pre-ranking search winner looking like a selected
+        # model: it was not refit-verified and is ineligible under this policy.
+        result["best_solution"] = None
+        result["best_score"] = None
+        result["ranking_score"] = None
+        result["model_spec"] = None
+        result["fit_result"] = None
     return result
 
 
@@ -729,9 +739,10 @@ class CMFMetaheuristicObjective:
             raw_bic = float(raw_bic)
         except (TypeError, ValueError):
             raw_bic = float("nan")
+        ranking_bic = score if self.ranking_policy.mode == "bic" else raw_bic
         candidate = candidate_from_cmf_info(
             info,
-            bic=raw_bic,
+            bic=ranking_bic,
             candidate_id=",".join(str(int(v)) for v in vec.tolist()),
             metadata={"vector": vec.tolist(), "legacy_fitness": score},
         )
@@ -968,6 +979,12 @@ class CMFFamilySearchProblem:
         R = kwargs.pop("R", 200)
         ranking_policy = coerce_ranking_policy(kwargs.pop("ranking_policy", None))
         ranking_max_candidates = int(kwargs.pop("ranking_max_candidates", 20) or 20)
+        if ranking_policy.mode != "bic" and algo not in {"sa", "de", "hs", "hc"}:
+            raise ValueError(
+                "ranking_policy significance modes are supported for CMF "
+                "metaheuristic searches (sa/de/hs/hc) only; got "
+                f"algo={algo!r}. Use mode='bic' or one of those algorithms."
+            )
 
         if algo == "delphos_rl":
             if self.id_col is None:
@@ -1137,7 +1154,8 @@ class CMFFamilySearchProblem:
                         output["best_solution"] = winner_vec
                         output["decoded_best"] = decoded
                     output["fit_result"] = winner_candidate.metadata.get("fit")
-                    output["best_score"] = float(winner.score)
+                    output["best_score"] = float(winner_candidate.bic)
+                    output["ranking_score"] = float(winner.score)
                     summary["winner"] = winner.as_dict()
                     summary["winner_eligible"] = True
                 else:
@@ -1145,6 +1163,13 @@ class CMFFamilySearchProblem:
                         "no candidate met the final significance and refit requirements"
                     )
                     output["ranking_status"] = "no_eligible_candidate"
+                    output["best_solution"] = None
+                    output["decoded_best"] = None
+                    output["best_score"] = None
+                    output["model_spec"] = None
+                    output["fit_result"] = None
+                    best_layout = None
+                    decoded = None
             elif fit_final and decoded is not None:
                 fit_result = self.builder.fit_best_model(
                     CMFSearchResult(

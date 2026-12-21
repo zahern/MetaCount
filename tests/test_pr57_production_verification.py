@@ -331,6 +331,197 @@ def test_delta_method_standard_errors_match_independent_jacobian():
     )
 
 
+def test_optimizer_convergence_reads_jaxopt_state_success():
+    import metacountregressor.GA_CMF_AADT_JAX as G
+
+    assert G._optimizer_converged(
+        SimpleNamespace(state=SimpleNamespace(success=True))
+    ) is True
+    assert G._optimizer_converged(
+        SimpleNamespace(state=SimpleNamespace(success=False))
+    ) is False
+    assert G._optimizer_converged(SimpleNamespace(success=False)) is False
+    assert G._optimizer_converged(
+        SimpleNamespace(state=SimpleNamespace(error=float("nan")))
+    ) is False
+    assert G._optimizer_converged(SimpleNamespace(params=np.zeros(2))) is True
+
+
+def test_default_bic_keeps_legacy_cmf_fitness_while_policy_modes_use_raw_bic(
+    monkeypatch,
+):
+    import metacountregressor.GA_CMF_AADT_JAX as G
+    from metacountregressor.family_search import CMFMetaheuristicObjective
+
+    data = pd.DataFrame(
+        {
+            "FREQ": np.ones(8),
+            "AADT": np.linspace(1000, 5000, 8),
+            "LENGTH": np.ones(8),
+            "X": np.linspace(-1, 1, 8),
+            "W": np.linspace(1, -1, 8),
+        }
+    )
+
+    def fake_eval(*args, **kwargs):
+        info = {
+            "bic": 100.0,
+            "fitness": 105.0,
+            "n_insig": 1,
+            "coefficients": {"alpha0": 0.2, "alpha[X]": 0.4, "alpha[W]": 0.03,
+                             "beta0": 1.0},
+            "standard_errors": {"alpha0": 0.1, "alpha[X]": 0.1, "alpha[W]": 0.1,
+                                "beta0": 0.1},
+            "p_values": {"alpha0": 0.001, "alpha[X]": 0.001, "alpha[W]": 0.25,
+                         "beta0": 0.001},
+            "p_values_available": {"alpha0": True, "alpha[X]": True,
+                                   "alpha[W]": True, "beta0": True},
+        }
+        return 105.0, info
+
+    monkeypatch.setattr(G, "evaluate_model", fake_eval)
+    vector = [1, 1, 1, 0, 0, 0]
+    bic_obj = CMFMetaheuristicObjective(data, ["X"], ["W"], R=2)
+    bic_result = bic_obj.get_fitness(vector)
+    assert bic_result["bic"] == pytest.approx(105.0)
+    assert bic_result["bic_raw"] == pytest.approx(100.0)
+
+    policy_obj = CMFMetaheuristicObjective(
+        data, ["X"], ["W"], R=2,
+        ranking_policy=RankingPolicy(mode="significance_penalized",
+                                     penalty_per_term=2.0),
+    )
+    policy_result = policy_obj.get_fitness(vector)
+    assert policy_result["bic"] == pytest.approx(102.0)
+    assert policy_result["bic_raw"] == pytest.approx(100.0)
+
+
+def test_boundary_names_keep_offdiag_cholesky_and_fallback_classification():
+    from metacountregressor.family_search import candidate_from_cmf_info
+    from metacountregressor.significance import (
+        is_boundary_term_name,
+        is_excluded_term_name,
+    )
+
+    assert is_boundary_term_name("sd(r)") is True
+    assert is_boundary_term_name("group_sd(r)") is True
+    assert is_boundary_term_name("chol(r,r)") is True
+    assert is_boundary_term_name("chol(b,a)") is False
+    assert is_excluded_term_name("log_theta") is True
+    assert is_excluded_term_name("chol(b,a)") is False
+
+    candidate = candidate_from_cmf_info(
+        {
+            "bic": 10.0,
+            "p_values": {
+                "alpha[X]": 0.01,
+                "sigma_alpha[X]": 0.0001,
+                "log_theta": 0.0001,
+            },
+        },
+        bic=10.0,
+        candidate_id="fallback",
+    )
+    terms = {t.name: t for t in candidate.terms}
+    assert terms["alpha[X]"].required is True
+    assert terms["alpha[X]"].available is True
+    assert terms["sigma_alpha[X]"].required is False
+    assert terms["sigma_alpha[X]"].available is False
+    assert np.isnan(terms["sigma_alpha[X]"].p_value)
+    assert terms["log_theta"].required is False
+
+
+def _rerank_fake_builder(pvalue: float):
+    class FakeBuilder:
+        def fit_manual_model(self, manual_spec, model="poisson", R=200,
+                             print_report=False, **kwargs):
+            return {
+                "summary": pd.DataFrame(
+                    [
+                        {"Parameter": "alpha0", "Estimate": 0.5,
+                         "Std.Err": 0.1, "p-value": 1e-4},
+                        {"Parameter": "alpha[X]", "Estimate": 0.4,
+                         "Std.Err": 0.1, "p-value": pvalue},
+                    ]
+                )
+            }
+    return FakeBuilder()
+
+
+class _RerankFakeEvaluator:
+    cmf_metadata = {"family": "cmf"}
+
+    def __init__(self, cache):
+        self.cache = dict(cache)
+
+    def build_spec(self, decision):
+        return {
+            "fixed_terms": ["X"],
+            "rdm_terms": [],
+            "rdm_cor_terms": [],
+            "grouped_terms": [],
+            "hetro_in_means": [],
+            "zi_terms": [],
+            "membership_terms": [],
+            "dispersion": 0,
+            "latent_classes": 1,
+            "model": "poisson",
+        }
+
+
+def test_rerank_clears_stale_winner_when_no_candidate_is_eligible():
+    from metacountregressor.family_search import rerank_hierarchical_cmf_result
+
+    evaluator = _RerankFakeEvaluator({(1, 0, 0, 0, 0): 100.0})
+    result = {
+        "solutions": [np.array([1, 0, 0, 0, 0])],
+        "scores": [100.0],
+        "best_solution": np.array([1, 0, 0, 0, 0]),
+        "best_score": 100.0,
+        "model_spec": {"marker": "stale"},
+    }
+    out = rerank_hierarchical_cmf_result(
+        _rerank_fake_builder(0.25),
+        evaluator,
+        result,
+        "significance_constrained",
+        final_R=2,
+        max_candidates=1,
+    )
+    assert out["ranking_status"] == "no_eligible_candidate"
+    assert out["best_solution"] is None
+    assert out["best_score"] is None
+    assert out["model_spec"] is None
+    assert out.get("fit_result") is None
+    assert out["significance_ranking"]["winner_eligible"] is False
+
+
+def test_rerank_multi_objective_cache_orders_by_bic_not_rmse():
+    from metacountregressor.family_search import rerank_hierarchical_cmf_result
+
+    # Old code sorted by min([BIC, RMSE]); B has smaller RMSE (1) than A (5)
+    # but a worse BIC (101 vs 100). Correct ordering picks A.
+    a = (1, 0, 0, 0, 0)
+    b = (1, 1, 0, 0, 0)
+    evaluator = _RerankFakeEvaluator({a: [100.0, 5.0], b: [101.0, 1.0]})
+    result = {
+        "solutions": np.array([a, b]),
+        "scores": np.array([[100.0, 5.0], [101.0, 1.0]]),
+        "best_solution": np.array(a),
+        "best_score": 100.0,
+    }
+    out = rerank_hierarchical_cmf_result(
+        _rerank_fake_builder(0.001),
+        evaluator,
+        result,
+        "significance_penalized",
+        final_R=2,
+        max_candidates=2,
+    )
+    assert out["best_solution"].tolist() == list(a)
+    assert out["significance_ranking"]["winner"]["candidate_id"] == "1,0,0,0,0"
+
+
 def test_boundary_random_effect_sd_has_no_ordinary_wald_p_value_in_report():
     from metacountregressor.main_hpc import print_summary
 
@@ -362,3 +553,219 @@ def test_boundary_random_effect_sd_has_no_ordinary_wald_p_value_in_report():
     assert np.isnan(sd_row["p-value"])
     assert np.isfinite(mean_row["z-value"])
     assert np.isfinite(mean_row["p-value"])
+
+
+
+def _agds_data():
+    return pd.DataFrame(
+        {
+            "FREQ": np.ones(6),
+            "AADT": np.linspace(1000.0, 6000.0, 6),
+            "LENGTH": np.ones(6),
+            "X": np.linspace(-1.0, 1.0, 6),
+            "W": np.linspace(1.0, -1.0, 6),
+        }
+    )
+
+
+def _agds_fake_refit(data, spec, R=300, integration="halton", **kwargs):
+    upper = list(spec["upper"])
+    labels = ["alpha0"] + [f"alpha[{v}]" for v in upper] + ["beta0"]
+    params = []
+    for label in labels:
+        if label == "alpha0":
+            params.append(0.5)
+        elif label == "beta0":
+            params.append(1.0)
+        elif label == "alpha[W]":
+            params.append(0.02)
+        else:
+            params.append(0.4)
+    cov = np.diag(np.full(len(labels), 0.01))
+    bic = 100.0 if "W" in upper else 101.0
+    return SimpleNamespace(
+        result=SimpleNamespace(
+            params=np.asarray(params),
+            state=SimpleNamespace(success=True),
+        ),
+        labels=tuple(labels),
+        cov=cov,
+        bic=bic,
+    )
+
+
+def _agds_layouts():
+    # K=2, genes="slots": [inc0, inc1, up0, up1, lo0, lo1, model, rho].
+    a = [1, 1, 1, 1, 0, 0, 1, 0]  # X + W, W insignificant at refit
+    b = [1, 0, 1, 0, 0, 0, 1, 0]  # X only, all significant
+    return a, b
+
+
+def test_agds_default_bic_preserves_legacy_fitness(monkeypatch):
+    import metacountregressor.GA_CMF_AADT_JAX as G
+    from metacountregressor.cmf_agds_search import CMFAGDSObjective
+
+    def fake_eval(*args, **kwargs):
+        return 105.0, {"bic": 100.0, "n_insig": 1}
+
+    monkeypatch.setattr(G, "evaluate_model", fake_eval)
+    obj = CMFAGDSObjective(
+        _agds_data(),
+        ["X", "W"],
+        R=2,
+        n_hops=0,
+        allow_models=("poisson",),
+        allow_dists=("normal",),
+        allow_rho=(0.0,),
+    )
+    layout = [1, 0, 1, 0, 0, 0, 1, 0]
+    result = obj.get_fitness(layout)
+    assert result["bic"] == pytest.approx(105.0)
+    assert result["bic_raw"] == pytest.approx(100.0)
+
+
+def test_agds_significance_final_selection_refits_and_applies_policy(monkeypatch):
+    import metacountregressor.cmf_agds_search as agds_mod
+
+    a, b = _agds_layouts()
+
+    class FakeAGDS:
+        def __init__(self, obj, **kwargs):
+            self.obj = obj
+
+        def run(self):
+            self.obj.cache = {
+                ("a",): {"layout": list(a), "bic": 100.0},
+                ("b",): {"layout": list(b), "bic": 101.0},
+            }
+            return (list(a), 100.0)
+
+    monkeypatch.setattr(agds_mod, "SparseEA_AGDS", FakeAGDS)
+    monkeypatch.setattr(agds_mod, "refit_and_report", _agds_fake_refit)
+
+    def run(policy):
+        return agds_mod.run_agds_search(
+            _agds_data(),
+            ["X", "W"],
+            seeds=[0],
+            pop_size=2,
+            generations=1,
+            R=2,
+            n_hops=0,
+            allow_models=("poisson",),
+            allow_dists=("normal",),
+            allow_rho=(0.0,),
+            ranking_policy=policy,
+            ranking_final_R=2,
+            ranking_max_candidates=2,
+        )[0]
+
+    constrained = run(RankingPolicy(mode="significance_constrained"))
+    assert constrained["layout"] == b
+    assert constrained["spec"]["upper"] == ["X"]
+    assert constrained["ranking_eligible"] is True
+    assert constrained["significance_ranking"]["winner_eligible"] is True
+    assert constrained["significance_ranking"]["winner"]["insignificant_terms"] == []
+
+    strong = run(RankingPolicy(mode="significance_penalized", penalty_per_term=5.0))
+    assert strong["layout"] == b
+    assert strong["significance_ranking"]["winner"]["score"] == pytest.approx(101.0)
+
+    weak = run(RankingPolicy(mode="significance_penalized", penalty_per_term=0.5))
+    assert weak["layout"] == a
+    assert weak["significance_ranking"]["winner"]["score"] == pytest.approx(100.5)
+
+
+def test_agds_significance_clears_candidate_when_no_refit_is_eligible(monkeypatch):
+    import metacountregressor.cmf_agds_search as agds_mod
+
+    a, _ = _agds_layouts()
+
+    class FakeAGDS:
+        def __init__(self, obj, **kwargs):
+            self.obj = obj
+
+        def run(self):
+            self.obj.cache = {("a",): {"layout": list(a), "bic": 100.0}}
+            return (list(a), 100.0)
+
+    def all_insignificant(data, spec, **kwargs):
+        report = _agds_fake_refit(data, spec, **kwargs)
+        labels = list(report.labels)
+        report.cov = np.diag(np.full(len(labels), 1.0))
+        report.result.params = np.zeros(len(labels), dtype=float)
+        return report
+
+    monkeypatch.setattr(agds_mod, "SparseEA_AGDS", FakeAGDS)
+    monkeypatch.setattr(agds_mod, "refit_and_report", all_insignificant)
+    out = agds_mod.run_agds_search(
+        _agds_data(),
+        ["X", "W"],
+        seeds=[0],
+        pop_size=2,
+        generations=1,
+        R=2,
+        n_hops=0,
+        allow_models=("poisson",),
+        allow_dists=("normal",),
+        allow_rho=(0.0,),
+        ranking_policy="significance_constrained",
+        ranking_final_R=2,
+    )[0]
+    assert out["layout"] is None
+    assert out["spec"] is None
+    assert out["ranking_eligible"] is False
+    assert out["significance_ranking"]["winner_eligible"] is False
+
+
+def test_agds_multiobjective_policy_selection_uses_policy_not_n_insig(monkeypatch):
+    import metacountregressor.cmf_agds_search as agds_mod
+
+    a, b = _agds_layouts()
+    archive = [
+        {"layout": list(a), "bic": 100.5, "n_insig": 1},
+        {"layout": list(b), "bic": 101.0, "n_insig": 0},
+    ]
+
+    class FakeAGDS:
+        def __init__(self, obj, **kwargs):
+            self.obj = obj
+
+        def run(self):
+            return (
+                list(a),
+                {"bic": 100.5, "n_insig": 1},
+                archive,
+                None,
+            )
+
+    monkeypatch.setattr(agds_mod, "SparseEA_AGDS", FakeAGDS)
+    monkeypatch.setattr(agds_mod, "refit_and_report", _agds_fake_refit)
+    out = agds_mod.run_agds_search(
+        _agds_data(),
+        ["X", "W"],
+        seeds=[0],
+        pop_size=2,
+        generations=1,
+        R=2,
+        n_hops=0,
+        allow_models=("poisson",),
+        allow_dists=("normal",),
+        allow_rho=(0.0,),
+        pareto=True,
+        ranking_policy=RankingPolicy(
+            mode="significance_penalized", penalty_per_term=0.5
+        ),
+        ranking_final_R=2,
+        ranking_max_candidates=2,
+    )[0]
+    assert out["layout"] == a
+    assert out["significance_ranking"]["winner"]["score"] == pytest.approx(100.5)
+
+
+def test_cmf_family_search_rejects_ignored_ranking_routes():
+    from metacountregressor.family_search import CMFFamilySearchProblem
+
+    problem = CMFFamilySearchProblem(builder=None)
+    with pytest.raises(ValueError, match="metaheuristic"):
+        problem.run(algo="ga", ranking_policy="significance_constrained")

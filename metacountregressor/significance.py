@@ -39,6 +39,30 @@ _BOUNDARY_KINDS = frozenset(
         "boundary",
     }
 )
+_EXCLUDED_FROM_REQUIRED = frozenset({"log_theta", "log_alpha", "dispersion"})
+
+
+def is_boundary_term_name(name: Any) -> bool:
+    """True for random-effect SD names (including diagonal Cholesky terms).
+
+    Off-diagonal Cholesky loadings are ordinary unbounded covariance
+    parameters, not boundary SDs, and remain eligible for standard inference.
+    """
+
+    text = str(name)
+    if text.startswith("sigma_") or text.startswith("sd(") or text.startswith("group_sd("):
+        return True
+    if text.startswith("chol(") and text.endswith(")"):
+        inside = text[5:-1].split(",")
+        return len(inside) == 2 and inside[0].strip() == inside[1].strip()
+    return False
+
+
+def is_excluded_term_name(name: Any) -> bool:
+    """Terms not required to pass the coefficient significance screen."""
+
+    text = str(name)
+    return text in _EXCLUDED_FROM_REQUIRED or is_boundary_term_name(text)
 
 
 def _as_float(value: Any) -> float:
@@ -1101,6 +1125,8 @@ __all__ = [
     "inference_from_hessian",
     "joint_wald_test",
     "terms_from_mapping",
+    "is_boundary_term_name",
+    "is_excluded_term_name",
     "evaluate",
     "rank",
     "winner",

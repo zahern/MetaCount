@@ -27,6 +27,10 @@ try:
         Term,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
+        inference_from_covariance,
+        is_boundary_term_name,
+        is_excluded_term_name,
+        rank as rank_candidates,
         terms_from_mapping,
     )
 except ImportError:  # flat import fallback
@@ -35,8 +39,109 @@ except ImportError:  # flat import fallback
         Term,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
+        inference_from_covariance,
+        is_boundary_term_name,
+        is_excluded_term_name,
+        rank as rank_candidates,
         terms_from_mapping,
     )
+
+
+def _layout_id(layout) -> str:
+    return ",".join(str(int(v)) for v in np.asarray(layout, dtype=int).reshape(-1))
+
+
+def _agds_verify_candidates(
+    data,
+    obj,
+    candidates,
+    policy,
+    *,
+    final_R: int,
+    max_candidates: int,
+):
+    """Refit top AGDS candidates and rank them under ``policy``.
+
+    ``candidates`` holds ``(layout, spec, search_score)`` tuples ordered by
+    search ranking score.  Each selected candidate is refitted at ``final_R``
+    and its covariance-based inference is passed through the same ranking
+    policy, so a failed final refit or unavailable required inference cannot
+    be returned as a significance-mode winner.
+    """
+
+    deduped = {}
+    for layout, spec, score in candidates:
+        try:
+            key = tuple(int(v) for v in np.asarray(layout, dtype=int).reshape(-1))
+            val = float(score)
+        except (TypeError, ValueError):
+            continue
+        if key not in deduped:
+            deduped[key] = (list(key), spec, val if np.isfinite(val) else float("inf"))
+    ordered = sorted(deduped.values(), key=lambda item: (item[2], item[0]))
+    if max_candidates is not None and int(max_candidates) > 0:
+        ordered = ordered[: int(max_candidates)]
+    verified = []
+    for layout, spec, search_score in ordered:
+        cid = _layout_id(layout)
+        try:
+            spec = spec or obj.spec(layout)
+            if spec is None:
+                continue
+            report = refit_and_report(
+                data,
+                spec,
+                R=int(final_R),
+                integration=obj.integration,
+                offset_mode=obj.offset_mode,
+            )
+            params = np.asarray(report.result.params, dtype=float)
+            labels = tuple(str(v) for v in report.labels)
+            boundary = {n for n in labels if is_boundary_term_name(n)}
+            excluded = {n for n in labels if is_excluded_term_name(n)}
+            inference = inference_from_covariance(
+                params,
+                report.cov,
+                labels,
+                boundary_names=boundary,
+                converged=G._optimizer_converged(report.result),
+            )
+            terms = inference.as_terms(
+                boundary_names=boundary,
+                excluded_names=excluded,
+            )
+            bic = float(report.bic)
+            if not np.isfinite(bic):
+                bic = float(search_score)
+            verified.append(
+                Candidate(
+                    id=cid,
+                    bic=bic,
+                    terms=terms,
+                    refit_ok=True,
+                    inference_scope="post_selection_refit",
+                    metadata={
+                        "layout": list(layout),
+                        "spec": spec,
+                        "report": report,
+                    },
+                )
+            )
+        except Exception as exc:
+            verified.append(
+                Candidate(
+                    id=cid,
+                    bic=float(search_score),
+                    terms=(),
+                    refit_ok=False,
+                    metadata={
+                        "layout": list(layout),
+                        "spec": spec,
+                        "refit_error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+            )
+    return rank_candidates(verified, policy, final=True)
 
 
 def _candidate_from_cmf_info(info, bic, candidate_id):
@@ -45,11 +150,14 @@ def _candidate_from_cmf_info(info, bic, candidate_id):
     if terms is None:
         p_values = payload.get("p_values")
         if p_values:
+            keys = tuple(str(k) for k in p_values)
             terms = terms_from_mapping(
                 p_values,
                 estimates=payload.get("coefficients"),
                 standard_errors=payload.get("standard_errors"),
                 available=payload.get("p_values_available"),
+                boundary_names={k for k in keys if is_boundary_term_name(k)},
+                excluded_names={k for k in keys if is_excluded_term_name(k)},
             )
         else:
             terms = (
@@ -1423,9 +1531,10 @@ class CMFAGDSObjective:
             failed = True
         ranking_summary = None
         if not failed:
+            ranking_bic = fit if self.ranking_policy.mode == "bic" else raw_bic
             candidate = _candidate_from_cmf_info(
                 info,
-                raw_bic,
+                ranking_bic,
                 ",".join(str(int(v)) for v in layout),
             )
             decision = evaluate_ranking(candidate, self.ranking_policy, final=False)
@@ -1469,6 +1578,11 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
     covariate, so a selected model's exponent is ``beta[LOGL]`` itself.  The
     objective keeps the term in the upper tier and in every fitted model.
     """
+    policy = coerce_ranking_policy(objective_kwargs.get("ranking_policy"))
+    objective_kwargs["ranking_policy"] = policy
+    ranking_final_R = objective_kwargs.pop("ranking_final_R", None)
+    ranking_max_candidates = int(objective_kwargs.pop("ranking_max_candidates", 5) or 5)
+    final_R = int(ranking_final_R or 300)
     if free_length:
         if objective_kwargs.pop("offset_mode", "none") != "none":
             raise ValueError(
@@ -1501,9 +1615,23 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                           "n_insig": int(best_struct.get("n_insig", 1e12)),
                           "spec": obj.spec(layout),
                           "layout_encoding": obj.encoding}]
-            zero = [p for p in front if int(p["n_insig"]) == 0]
-            selected = min(zero or front,
-                           key=lambda p: (int(p["n_insig"]), float(p["bic"])))
+            if policy.mode != "bic":
+                ordered_front = sorted(
+                    front,
+                    key=lambda p: (
+                        float(p.get("bic", 1e12)),
+                        int(p.get("n_insig", 10**12)),
+                    ),
+                )
+                selected = ordered_front[0] if ordered_front else {
+                    "layout": list(layout), "bic": float(best_struct["bic"]),
+                    "n_insig": int(best_struct.get("n_insig", 10**12)),
+                    "spec": obj.spec(layout),
+                }
+            else:
+                zero = [p for p in front if int(p["n_insig"]) == 0]
+                selected = min(zero or front,
+                               key=lambda p: (int(p["n_insig"]), float(p["bic"])))
             if history:
                 generations_done, gen_best, inc_best = [], [], []
                 for item in history:
@@ -1519,23 +1647,75 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                                "generation_best_bic": gen_best}
             fit = float(selected["bic"])
             spec = selected["spec"]
-            out.append({"seed": s, "fitness": fit, "layout": list(selected["layout"]),
+            selected_layout = list(selected["layout"])
+            selected_n_insig = int(selected["n_insig"])
+            ranking_payload = None
+            ranking_eligible = True
+            if policy.mode != "bic":
+                ranked = _agds_verify_candidates(
+                    data,
+                    obj,
+                    [
+                        (p["layout"], p.get("spec"), p.get("bic", 1e12))
+                        for p in sorted(
+                            front,
+                            key=lambda p: (
+                                float(p.get("bic", 1e12)),
+                                int(p.get("n_insig", 10**12)),
+                            ),
+                        )
+                    ],
+                    policy,
+                    final_R=final_R,
+                    max_candidates=ranking_max_candidates,
+                )
+                ranking_payload = {
+                    "mode": policy.mode,
+                    "ranked": [d.as_dict() for d in ranked],
+                    "winner": None,
+                    "winner_eligible": False,
+                }
+                if ranked and ranked[0].eligible:
+                    win = ranked[0]
+                    cand = win.candidate
+                    selected_layout = list(cand.metadata.get("layout", selected_layout))
+                    spec = cand.metadata.get("spec", spec)
+                    fit = float(win.score)
+                    selected_n_insig = len(win.insignificant_terms) + len(win.unavailable_terms)
+                    ranking_payload["winner"] = win.as_dict()
+                    ranking_payload["winner_eligible"] = True
+                else:
+                    ranking_eligible = False
+                    selected_layout = None
+                    spec = None
+                    fit = float("inf")
+                    selected_n_insig = 10**12
+                    ranking_payload["reason"] = (
+                        "no candidate met the final significance and refit requirements"
+                    )
+            out.append({"seed": s, "fitness": fit,
+                        "layout": selected_layout,
                         # The encoding without which the layout decodes to a
                         # different model: stored beside every saved layout.
                         "layout_encoding": obj.encoding,
                         "spec": spec, "n_evaluated": len(obj.cache),
                         "convergence": convergence,
-                        "selected_n_insig": int(selected["n_insig"]),
+                        "selected_n_insig": selected_n_insig,
+                        "ranking_policy": policy.mode,
+                        "ranking_eligible": ranking_eligible,
+                        "ranking_score": fit,
+                        "significance_ranking": ranking_payload,
                         "pareto_front": front,
                         "pareto_size": len(front),
                         "failure_counts": dict(diag["failure_counts"]),
                         "failures": [dict(f) for f in diag["failures"]],
                         "failure_diagnostics": diag})
             print(f"[search] seed {s}: Pareto={len(front)} "
-                  f"selected BIC={fit:.3f} n_insig={selected['n_insig']} "
+                  f"selected BIC={fit:.3f} n_insig={selected_n_insig} "
                   f"({len(convergence.get('generation', []))} generations)")
         else:
-            layout, fit = res[0], res[1]
+            layout = list(res[0])
+            fit = float(res[1])
             # Single-objective AGDS returns the per-generation incumbent trace
             # as positions 4-6.  Persist it so a completed run can show
             # convergence, not just the final winner.
@@ -1546,16 +1726,74 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     "incumbent_bic": [float(v) for v in incumbent_collection],
                     "generation_best_bic": [float(v) for v in best_collection],
                 }
-            out.append({"seed": s, "fitness": float(fit), "layout": list(layout),
+            spec = obj.spec(layout)
+            ranking_payload = None
+            ranking_eligible = True
+            if policy.mode != "bic":
+                source = []
+                for cached in (getattr(obj, "cache", {}) or {}).values():
+                    if isinstance(cached, dict) and "layout" in cached:
+                        source.append(
+                            (
+                                cached["layout"],
+                                cached.get("spec"),
+                                cached.get("bic", 1e12),
+                            )
+                        )
+                source.append((layout, spec, fit))
+                ranked = _agds_verify_candidates(
+                    data,
+                    obj,
+                    source,
+                    policy,
+                    final_R=final_R,
+                    max_candidates=ranking_max_candidates,
+                )
+                ranking_payload = {
+                    "mode": policy.mode,
+                    "ranked": [d.as_dict() for d in ranked],
+                    "winner": None,
+                    "winner_eligible": False,
+                }
+                if ranked and ranked[0].eligible:
+                    win = ranked[0]
+                    cand = win.candidate
+                    layout = list(cand.metadata.get("layout", layout))
+                    spec = cand.metadata.get("spec", spec)
+                    fit = float(win.score)
+                    ranking_payload["winner"] = win.as_dict()
+                    ranking_payload["winner_eligible"] = True
+                else:
+                    ranking_eligible = False
+                    layout = None
+                    spec = None
+                    fit = float("inf")
+                    ranking_payload["reason"] = (
+                        "no candidate met the final significance and refit requirements"
+                    )
+            out.append({"seed": s, "fitness": fit,
+                        "layout": layout,
                         "layout_encoding": obj.encoding,
-                        "spec": obj.spec(layout), "n_evaluated": len(obj.cache),
+                        "spec": spec, "n_evaluated": len(obj.cache),
                         "convergence": convergence,
+                        "ranking_policy": policy.mode,
+                        "ranking_eligible": ranking_eligible,
+                        "ranking_score": fit,
+                        "significance_ranking": ranking_payload,
                         "failure_counts": dict(diag["failure_counts"]),
                         "failures": [dict(f) for f in diag["failures"]],
                         "failure_diagnostics": diag})
             if convergence:
                 print(f"[search] seed {s}: best={float(fit):.3f} "
                       f"({len(convergence['generation'])} generations)")
+    if policy.mode != "bic":
+        def _policy_key(r):
+            val = float(r.get("ranking_score", r.get("fitness", float("inf"))))
+            if not np.isfinite(val):
+                val = float("inf")
+            return (0 if r.get("ranking_eligible", True) else 1,
+                    val, int(r.get("selected_n_insig", 10**12)))
+        return sorted(out, key=_policy_key)
     if any("selected_n_insig" in r for r in out):
         return sorted(out, key=lambda r: (r.get("selected_n_insig", 0),
                                           r["fitness"]))
