@@ -246,6 +246,84 @@ def _legacy_eval_fitness(
     return result, fp
 
 
+def _legacy_mp_context(solver):
+    """Local SearchContext for multiprocessing methods (never pickled)."""
+    obj_fun = solver._obj_fun
+    return SearchContext(
+        obj_fun,
+        repair_fn=lambda decision: _legacy_repair_vector(obj_fun, decision),
+        max_retries=getattr(solver, "max_spec_retries", None),
+        cache_store=getattr(solver, "_fingerprint_cache", {}),
+    )
+
+
+def _legacy_mp_evaluate_batch(solver, pool, layouts, context=None):
+    """Fingerprint-deduplicated batch evaluation through a worker pool.
+
+    The shared context lives only in the parent process; workers receive
+    repaired decision vectors and keep their original callable protocol.
+    Equivalent effective specs are evaluated once and reused from cache.
+    """
+    if context is None:
+        context = _legacy_mp_context(solver)
+    n = len(layouts)
+    if n == 0:
+        _legacy_sync_diagnostics(solver, context)
+        return []
+    results = [None] * n
+    keys = [None] * n
+    repaired_list = []
+    pending = {}
+    order = []
+    for idx, layout in enumerate(layouts):
+        repaired = context.repair(layout)
+        repaired_list.append(repaired)
+        fp = context.fingerprint(repaired)
+        if fp is not None and fp in context.cache_store:
+            context.diagnostics.cache_hits += 1
+            cached = context.cache_store[fp]
+            if isinstance(cached, dict):
+                cached = copy.deepcopy(cached)
+                cached["layout"] = list(repaired)
+            results[idx] = cached
+            keys[idx] = fp
+            continue
+        if fp is not None and fp in pending:
+            context.diagnostics.cache_hits += 1
+            keys[idx] = fp
+            continue
+        key = fp if fp is not None else f"__uncached_{idx}"
+        pending[key] = repaired
+        order.append(key)
+        keys[idx] = key
+
+    if order:
+        tasks = [(0, [list(pending[k])]) for k in order]
+        raw_results = list(pool.map(solver.calculate_fitness, tasks))
+        context.diagnostics.unique_evaluations += len(order)
+        by_key = {}
+        for key, value in zip(order, raw_results):
+            failed = bool(score_is_failed(value, 1e9))
+            if failed:
+                context.diagnostics.failed_fits += 1
+            elif not key.startswith("__uncached_"):
+                context.cache_store[key] = copy.deepcopy(value)
+            by_key[key] = value
+        for idx in range(n):
+            if results[idx] is not None:
+                continue
+            key = keys[idx]
+            if key is None or key not in by_key:
+                continue
+            value = by_key[key]
+            if isinstance(value, dict):
+                value = copy.deepcopy(value)
+                value["layout"] = list(repaired_list[idx])
+            results[idx] = value
+    _legacy_sync_diagnostics(solver, context)
+    return results
+
+
 # helper function to plot the bic
 def _plot(x, y, z, xlabel=None, ylabel=None, zlabel=None, filename=None):
     from matplotlib import pyplot as plt
@@ -2812,16 +2890,23 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
         # improvisation_best = 10 ** 10
         start_time = datetime.now()
         iterations_without_improvement = 0
+        self._search_context = None
+        self._fingerprint_cache = {}
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        context = _legacy_mp_context(self)
         # set optional random seed
         if self._obj_fun.use_random_seed():
             self._obj_fun.set_random_seed()
         # fill harmony_memory using random parameter values by default, but with initial_harmonies if provided
-        initial_harmonies = self._initialize_mp(initial_harmonies, mod_init)
+        initial_harmonies = self._initialize_mp(
+            initial_harmonies, mod_init, context=context
+        )
+        self._harmony_memory = initial_harmonies
         if self.pf.get_objective_is_multi():
             self._pareto_harmony_memory = self.pf.non_dominant_sorting(initial_harmonies)
             generation_best = self._pareto_harmony_memory[0]
             improvisation_best = self._pareto_harmony_memory[0]
-            self._harmony_memory = initial_harmonies
 
         else:
             self._sort_memory()
@@ -2839,35 +2924,64 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                     iterations_without_improvement < self._obj_fun.get_termination_iter()):
                 # generate new harmony
                 elapsed_time = (datetime.now() - start_time).total_seconds()
-                harmony_gen = list()
-                for harmony_gen_i in range(self._obj_fun._hms):
-                    harmony = list()
+                memory_layouts = [
+                    list(h['layout']) for h in self._harmony_memory
+                    if isinstance(h, dict) and 'layout' in h
+                ]
+                memory_fps = set()
+                for _layout in memory_layouts:
+                    _fp = context.fingerprint(_layout)
+                    if _fp is not None:
+                        memory_fps.add(_fp)
+                base_layout = memory_layouts[0] if memory_layouts else None
+                no_distinct_flag = False
 
+                def _make_mp_harmony():
+                    harmony = list()
                     for i in range(0, self._obj_fun.get_num_parameters()):
                         if random.random() < self._obj_fun.get_hmcr():
                             self._memory_consideration(harmony, i)
                             if random.random() < self._obj_fun.get_par():
-                                # print('this is', i)
-                                # print('i am just testing this, change back to tru')
                                 self._pitch_adjustment(harmony, i, True)
                         else:
                             self._random_selection(harmony, i)
                             if random.random() < self._obj_fun.get_par():
-                                # print('this is', i)
-                                # print('i am just testing this, change back to tru')
                                 self._pitch_adjustment(harmony, i, False)
+                    return harmony
 
-                    # check if harmony is in memory
-
-                    if self.does_it_appear(harmony):
-                        for _bounded in range(64):
-                            rand_idx, rand_inj = self.hard_mutate_index_and_value()
-                            harmony[rand_idx] = rand_inj
-                            if not self.does_it_appear(harmony):
-                                break
+                harmony_gen = list()
+                for harmony_gen_i in range(self._obj_fun._hms):
+                    if no_distinct_flag:
+                        harmony_gen.append(
+                            list(base_layout) if base_layout is not None
+                            else [0] * self._obj_fun.get_num_parameters()
+                        )
+                        continue
+                    if base_layout is None:
+                        harmony = _make_mp_harmony()
+                    else:
+                        proposal = context.propose(
+                            base_layout,
+                            lambda _attempt: _make_mp_harmony(),
+                            current_fp=context.fingerprint(base_layout),
+                            exclude_fps=memory_fps,
+                        )
+                        if proposal.status == "no_distinct_neighbor":
+                            self.no_distinct_neighbor = True
+                            no_distinct_flag = True
+                            harmony = list(base_layout)
+                        else:
+                            decision = proposal.decision
+                            harmony = (
+                                decision.tolist()
+                                if isinstance(decision, np.ndarray)
+                                else list(decision)
+                            )
                     harmony_gen.append(harmony)
 
-                results_hs = pool.map(self.calculate_fitness, [(i, harmony_gen) for i in range(self._obj_fun._hms)])
+                results_hs = _legacy_mp_evaluate_batch(
+                    self, pool, harmony_gen, context=context
+                )
                 for hs_i, fitness in enumerate(results_hs):
                     harmony = fitness['layout']
 
@@ -2929,6 +3043,8 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                     generation += 1
                     iterations_without_improvement += 1
 
+                if no_distinct_flag:
+                    break
             # print('the iterations_without improvement', iterations_without_improvement)
         # find out why it terminated
         print('The number of imps is', num_imp, 'the max imps is', self._obj_fun.get_max_imp(),
@@ -2950,7 +3066,10 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
             print('I Belive this falls over')
             print('best harmony', best_harmony)
             print('best_fitness,', best_fitness)
-            _legacy_get_fitness(self._obj_fun, best_harmony, verbose=True)
+            _best_fp = context.fingerprint(best_harmony)
+            if _best_fp is None or _best_fp not in context.cache_store:
+                _legacy_get_fitness(self._obj_fun, best_harmony, verbose=True)
+        _legacy_sync_diagnostics(self, context)
         if self.pf.get_objective_is_multi():
 
             self._pareto_harmony_memory = self.pf.pareto_run(self._pareto_harmony_memory)
@@ -2969,8 +3088,15 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
         generation_best = 10 ** 10
         iterations_without_improvement = 0
         start_time = datetime.now()
+        self._search_context = None
+        self._fingerprint_cache = {}
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        context = _legacy_mp_context(self)
         # fill randomly, but with initial_slns if provided
-        initial_slns_struct = self._initialize_mp(initial_slns, mod_init)
+        initial_slns_struct = self._initialize_mp(
+            initial_slns, mod_init, context=context
+        )
         # Calculate the init   ial temperature, and seed this instance so it is always the same
         if self._obj_fun.use_random_seed():
             self._obj_fun.set_random_seed()
@@ -3012,7 +3138,10 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
             else:
 
                 self.pf.run(self._obj_fun.Last_Sol)
+                current_energy = initial_slns_struct.copy()
                 self.current_energy = self.best_energy  # TODO refactor to solution
+                if self.best_struct is None and isinstance(self.best_energy, dict):
+                    self.best_struct = self.best_energy.get('layout')
                 self.current_struct = self.best_struct
         # Main Algorithm
         elapsed_time = 0
@@ -3020,6 +3149,7 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
         num_processors = np.min((mp.cpu_count(), self._STEPS_PER_TEMP))
         with mp.Pool(num_processors) as pool:
 
+            stopped_no_neighbor = False
             while (iteration <= self._MAX_ITERATIONS) and (
                     elapsed_time <= self._obj_fun.get_max_time()) and (
                     iterations_without_improvement < self._obj_fun.get_termination_iter()):
@@ -3028,12 +3158,41 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                     # Get Neighbouring solution and Energy level
                     # print('the current struct is ' ,self.current_struct)
                     nbr_struct = list()
+                    proposed_ok = 0
                     for j in range(self._pop_size):
-                        nbr_struct1 = self._get_neighbour(current_energy[j]['layout'],
-                                                          round(self._crossover_perc * len(current_energy[j]['layout'])))
-                        nbr_struct.append(nbr_struct1)
+                        current_layout = list(current_energy[j]['layout'])
+                        current_fp = context.fingerprint(current_layout)
+                        mutations = round(
+                            self._crossover_perc * len(current_layout)
+                        )
 
-                    results_sa = pool.map(self.calculate_fitness, [(i, nbr_struct) for i in range(self._pop_size)])
+                        def _propose_sa(_attempt, _layout=current_layout,
+                                        _mutations=mutations):
+                            return self._get_neighbour(
+                                copy.deepcopy(_layout), _mutations
+                            )
+
+                        proposal = context.propose(
+                            current_layout, _propose_sa,
+                            current_fp=current_fp,
+                        )
+                        if proposal.status == "no_distinct_neighbor":
+                            nbr_struct.append(current_layout)
+                            continue
+                        proposed_ok += 1
+                        decision = proposal.decision
+                        nbr_struct.append(
+                            decision.tolist()
+                            if isinstance(decision, np.ndarray)
+                            else list(decision)
+                        )
+                    if proposed_ok == 0:
+                        self.no_distinct_neighbor = True
+                        stopped_no_neighbor = True
+                        break
+                    results_sa = _legacy_mp_evaluate_batch(
+                        self, pool, nbr_struct, context=context
+                    )
 
                     for j, nbr_energy in enumerate(results_sa):
 
@@ -3075,23 +3234,29 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                         except Exception as e:
                             print('THEREE IS AN ERRPR OM TJE ;PGGER', e)
                             # update temperature
+                if stopped_no_neighbor:
+                    break
                 temperature_iteration += 1
                 current_temperature = self.update_t(temperature_iteration)
                 iterations_without_improvement += 1
+        _legacy_sync_diagnostics(self, context)
         acceptance_rate = self.accept / max(iteration, 1)
         print('the acceptance rate is', acceptance_rate * 100, '%')
         try:
-            _legacy_get_fitness(
-                self._obj_fun, self.best_struct,
-                multi=self.pf.get_objective_is_multi(), verbose=True,
-            )
+            _best_fp = context.fingerprint(self.best_struct)
+            if _best_fp is None or _best_fp not in context.cache_store:
+                _legacy_get_fitness(
+                    self._obj_fun, self.best_struct,
+                    multi=self.pf.get_objective_is_multi(), verbose=True,
+                )
         except Exception:
             pass
         print('best', self.best_struct)
 
         return {'elapsed_time': elapsed_time, }
 
-    def _initialize_mp(self, initial_slns=None, model_nature=None):
+    def _initialize_mp(self, initial_slns=None, model_nature=None,
+                       context=None):
         """
             Initialize slns, the matrix (list of lists) containing the various harmonies (solution vectors). Note
             that we aren't actually doing any matrix operations, so a library like NumPy isn't necessary here. The matrix
@@ -3133,10 +3298,14 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
         # mp.set_start_method('fork')
         num_processors = np.min((mp.cpu_count(), self._pop_size))
 
+        if context is None:
+            context = _legacy_mp_context(self)
         with mp.Pool(num_processors) as pool:
 
             # fitness = zip(*)
-            results = pool.map(self.calculate_fitness, [(i, initial_slns) for i in range(self._pop_size)])
+            results = _legacy_mp_evaluate_batch(
+                self, pool, initial_slns, context=context
+            )
 
             for i, fitness in enumerate(results):
 
@@ -3166,11 +3335,18 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
         # self.cr = cr
 
         start_time = datetime.now()
+        self._search_context = None
+        self._fingerprint_cache = {}
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        context = _legacy_mp_context(self)
         if self._obj_fun.use_random_seed():
             self._obj_fun.set_random_seed()
 
         # fill randomly, but with initial_slns if provided
-        self._population = self._initialize_mp(initial_slns, mod_init)
+        self._population = self._initialize_mp(
+            initial_slns, mod_init, context=context
+        )
         if self._obj_fun.is_multi:
             self._pareto_population = self._population.copy()
             self._pareto_population = self.pf.pareto_run(self._pareto_population)  # FIXME shrinking length
@@ -3205,19 +3381,40 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
 
                 # iterate over population
                 storage_pop = list()
+                proposed_ok = 0
                 for j in range(self._pop_size):
-                    pop_a, pop_b, pop_c = self.choose(j)
-                    # perform mutation
-                    mutated = self.mutation(pop_a, pop_b, pop_c)
-                    if self._obj_fun.is_multi:
-                        trial = self.crossover(mutated, self._population[j]['layout'], len(self._population[j]['layout']),
-                                               self.cr)
-                    else:
-                        trial = self.crossover(mutated, self._population[j]['layout'], len(self._population[j]['layout']),
-                                               self.cr)
+                    current_layout = list(self._population[j]['layout'])
+                    current_fp = context.fingerprint(current_layout)
 
-                    storage_pop.append(trial)
-                results_population = pool.map(self.calculate_fitness, [(i, storage_pop) for i in range(self._pop_size)])
+                    def _propose_de(_attempt, _j=j):
+                        pop_a, pop_b, pop_c = self.choose(_j)
+                        mutated = self.mutation(pop_a, pop_b, pop_c)
+                        return self.crossover(
+                            mutated,
+                            list(self._population[_j]['layout']),
+                            len(self._population[_j]['layout']),
+                            self.cr,
+                        )
+
+                    proposal = context.propose(
+                        current_layout, _propose_de, current_fp=current_fp
+                    )
+                    if proposal.status == "no_distinct_neighbor":
+                        storage_pop.append(current_layout)
+                        continue
+                    proposed_ok += 1
+                    decision = proposal.decision
+                    storage_pop.append(
+                        decision.tolist()
+                        if isinstance(decision, np.ndarray)
+                        else list(decision)
+                    )
+                if proposed_ok == 0:
+                    self.no_distinct_neighbor = True
+                    break
+                results_population = _legacy_mp_evaluate_batch(
+                    self, pool, storage_pop, context=context
+                )
 
                 for j, obj_trial in enumerate(results_population):
 
@@ -3303,6 +3500,7 @@ class Mutlithreaded_Meta(DifferentialEvolution, SimulatedAnnealing, HarmonySearc
                 # print('Iteration: ', i, ' with best objective: ', best_solution)
                 # print("Iterations without improvement currently", iterations_without_improvement)
                 it_best = Solution()
+        _legacy_sync_diagnostics(self, context)
         if self._obj_fun.is_multi:
             self._pareto_population = self.pf.pareto_run(self._pareto_population)
             return self._pareto_population, self._population

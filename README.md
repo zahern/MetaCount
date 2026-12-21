@@ -403,7 +403,8 @@ evaluation:
   valid objective values.
 - Proposal-distribution change: SA, parallel/multi-start SA, GA, NSGA-II
   DE/HS, AGDS/SparseEA, CMF AGDS/legacy CMF search, `BanditGuidedSA`, legacy
-  SA/DE/HS, and DELPHOS/RL repeat draws only inside the retry budget, then fall
+  SA/DE/HS (including their `MP` multiprocessing wrappers), and DELPHOS/RL
+  repeat draws only inside the retry budget, then fall
   back to deterministic legal-neighbour enumeration. SA's Metropolis
   acceptance rule, likelihoods, BIC/AIC definitions, and default
   hyperparameters are unchanged. DELPHOS/RL additionally rejects action

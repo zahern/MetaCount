@@ -613,3 +613,47 @@ def test_equivalent_genotypes_reuse_cached_objective_value():
     assert ev.fit_count == 1
     assert context.diagnostics.cache_hits == 1
     assert context.diagnostics.unique_evaluations == 1
+
+
+def test_legacy_multithreaded_wrappers_use_guard_and_deduplicate(monkeypatch, tmp_path):
+    """Exercise the legacy MP entry points with a synchronous in-process pool."""
+    from contextlib import redirect_stdout
+    import io
+    from metacountregressor import metaheuristics as M
+
+    class SyncPool:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def map(self, fn, items):
+            return [fn(item) for item in items]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(M.mp, "Pool", lambda processes=None: SyncPool())
+    monkeypatch.setattr(M, "logger", lambda *a, **k: None)
+
+    for mode in ("de", "sa", "hs"):
+        obj = DummyLegacyObjective(constant=True)
+        obj._hms = 2
+        obj._max_imp = 2
+        random.seed(0)
+        np.random.seed(0)
+        solver = M.Mutlithreaded_Meta(
+            obj, _pop_size=4, _AI=1, _cr=0.5, _spec_max_retries=1
+        )
+        solver._hms = 2
+        solver._MAX_ITERATIONS = 2
+        with redirect_stdout(io.StringIO()):
+            if mode == "de":
+                solver.run_mp()
+            elif mode == "sa":
+                solver.run_sa()
+            else:
+                solver.run_hs_mp()
+        assert obj.fits == 1, mode
+        assert solver.no_distinct_neighbor is True, mode
+        assert obj.search_diagnostics["status"] == "no_distinct_neighbor", mode
+        assert obj.search_diagnostics["cache_hits"] >= 1, mode
