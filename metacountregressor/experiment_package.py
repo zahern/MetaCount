@@ -2076,14 +2076,20 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
             neighbor[i] = np.random.choice(non_zero_roles[i])
 
     # Keep the fallback valid if repair or constraints reject the change.
+    def _fallback_valid(candidate):
+        return (
+            int(np.sum(candidate[:D] != 0)) >= min_active
+            and self.is_feasible(candidate)
+            and self.evaluator.build_spec(candidate) is not None
+        )
+
     neighbor = self.repair(neighbor, min_active=min_active)
-    if (
-        int(np.sum(neighbor[:D] != 0)) < min_active
-        or not self.is_feasible(neighbor)
-        or self.evaluator.build_spec(neighbor) is None
-    ):
-        return solution.copy()
-    return neighbor
+    if _fallback_valid(neighbor):
+        return neighbor
+    repaired = self.repair(solution.copy(), min_active=min_active)
+    if _fallback_valid(repaired):
+        return repaired
+    return solution.copy()
 
 
 _solvers.AdvancedSimulatedAnnealing.generate_neighbor = _generate_neighbor_patched

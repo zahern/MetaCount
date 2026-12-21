@@ -422,3 +422,86 @@ def test_sa_initialize_valid_solution_enforces_min_active_under_bans():
 
     with pytest.raises(ValueError, match="at least 2 active"):
         sa.initialize_valid_solution(max_attempts=2, min_active=2)
+
+
+
+def test_sa_repair_min_active_activates_required_parents():
+    ev = _simple_evaluator(
+        {"A": [0, 1, 2], "B": [0, 1], "C": [0, 1]},
+        heredity=[("A", "B")],
+    )
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([1, 0, 1, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy(), min_active=2)
+
+    assert int(np.sum(repaired[:3] != 0)) >= 2
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+
+    ev2 = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1]},
+        heredity=[("A", "B")],
+    )
+    sa2 = AdvancedSimulatedAnnealing(ev2, dimension=2 * 2 + 1, max_iter=1)
+    repaired2 = sa2.repair(
+        np.array([1, 0, 0, 0, 0], dtype=int), min_active=1
+    )
+    assert int(np.sum(repaired2[:2] != 0)) >= 1
+    assert sa2.is_feasible(repaired2)
+    assert ev2.build_spec(repaired2) is not None
+
+
+def test_sa_generate_neighbor_fallback_repairs_invalid_zero_solution():
+    ev = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1], "C": [0, 1]},
+        heredity=[("A", "B")],
+    )
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.zeros(2 * 3 + 1, dtype=int)
+    state = np.random.get_state()
+    try:
+        for seed in range(10):
+            np.random.seed(seed)
+            neighbor = sa.generate_neighbor(
+                solution, max_attempts=0, min_active=2
+            )
+            assert int(np.sum(neighbor[:3] != 0)) >= 2
+            assert sa.is_feasible(neighbor)
+            assert ev.build_spec(neighbor) is not None
+    finally:
+        np.random.set_state(state)
+
+
+def test_sa_repair_mutex_prefers_hard_protected_over_soft_support():
+    ev = _simple_evaluator(
+        {"A": [0, 3], "B": [3, 5]},
+        force_include=["B"],
+        mutex=[("A", "B")],
+    )
+    ev.allowed_roles["A"] = [0, 3]
+    ev.allowed_roles["B"] = [3, 5]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 2 + 1, max_iter=1)
+    solution = np.array([3, 5, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert repaired[0] == 0 and repaired[1] != 0
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+
+
+def test_sa_repair_degrade_special_role_when_support_lineage_impossible():
+    ev = _simple_evaluator(
+        {"A": [0, 1, 5], "B": [0, 1, 2], "C": [0, 1]},
+        heredity=[("B", "C")],
+    )
+    ev.allowed_roles["C"] = [0]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([5, 2, 0, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+    assert 5 not in repaired[:3]
