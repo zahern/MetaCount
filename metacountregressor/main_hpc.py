@@ -4455,6 +4455,19 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
     _z[_identified] = _est[_identified] / _se[_identified]
     df["z-value"] = _z
     df["p-value"] = 2 * (1 - stats.norm.cdf(np.abs(_z)))
+    # Random-effect SDs (and diagonal Cholesky scale terms) live on the
+    # boundary sigma >= 0.  Do not report an ordinary Wald p-value for them;
+    # a likelihood-ratio boundary test is required instead.
+    _param_names = df["Parameter"].astype(str)
+    _boundary = _param_names.str.startswith("sd(") | _param_names.str.startswith("group_sd(")
+    for _i, _name in enumerate(_param_names):
+        if _name.startswith("chol(") and _name.endswith(")"):
+            _inside = _name[5:-1].split(",")
+            if len(_inside) == 2 and _inside[0].strip() == _inside[1].strip():
+                _boundary.iloc[_i] = True
+    if _boundary.any():
+        df.loc[_boundary, "z-value"] = np.nan
+        df.loc[_boundary, "p-value"] = np.nan
     # ==========================================================
     # CLEAN DISPLAY (remove raw columns)
     # ==========================================================
