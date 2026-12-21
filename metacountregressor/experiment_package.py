@@ -2019,25 +2019,7 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
                             if choices:
                                 neighbor[idx] = int(np.random.choice(choices))
 
-        # ── Enforce min-active ────────────────────────────────────────
-        n_roles = neighbor[:D]
-        active_now = np.sum(n_roles != 0)
-        if active_now < min_active:
-            eligible_zeros = [
-                j for j in range(D)
-                if int(neighbor[j]) == 0
-                and non_zero_roles[j]
-                and var_names[j] not in banned_vars
-            ]
-            need = min(min_active - active_now, len(eligible_zeros))
-            if need > 0:
-                activate = np.random.choice(
-                    eligible_zeros, size=need, replace=False
-                )
-                for j in activate:
-                    neighbor[j] = self.sample_allowed_role(j, force_active=True)
-
-        # ── Verify LC consistency: if LC=1, strip membership roles ────
+        # ── Repair constraints and enforce min-active ────────────────
         if has_lc and len(neighbor) > 2 * D + 1:
             if int(neighbor[2 * D + 1]) == 0:
                 for i in range(D):
@@ -2047,7 +2029,11 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
                     ):
                         neighbor[i] = 0
 
-        neighbor = self.repair(neighbor)
+        neighbor = self.repair(neighbor, min_active=min_active)
+        if int(np.sum(neighbor[:D] != 0)) < min_active:
+            continue
+        if not self.is_feasible(neighbor):
+            continue
         if self.evaluator.build_spec(neighbor) is None:
             continue
         if self.is_same(neighbor, solution):
@@ -2090,8 +2076,12 @@ def _generate_neighbor_patched(self, solution, T=None, max_attempts=20, min_acti
             neighbor[i] = np.random.choice(non_zero_roles[i])
 
     # Keep the fallback valid if repair or constraints reject the change.
-    neighbor = self.repair(neighbor)
-    if self.evaluator.build_spec(neighbor) is None:
+    neighbor = self.repair(neighbor, min_active=min_active)
+    if (
+        int(np.sum(neighbor[:D] != 0)) < min_active
+        or not self.is_feasible(neighbor)
+        or self.evaluator.build_spec(neighbor) is None
+    ):
         return solution.copy()
     return neighbor
 

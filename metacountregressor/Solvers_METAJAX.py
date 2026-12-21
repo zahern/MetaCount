@@ -118,14 +118,16 @@ def _count_mutex_violations(roles, vars_list, mutex_groups):
     return violations
 
 
-def _repair_mutex(roles, vars_list, mutex_groups, rng=None, allowed_roles=None):
+def _repair_mutex(roles, vars_list, mutex_groups, rng=None, allowed_roles=None,
+                  keep_indices=None):
     """Force at most one active variable per mutual-exclusion group.
 
-    Keep a protected active variable (role 0 not allowed) over one that can
-    be excluded.  Otherwise keep the first active variable.
+    Variables that must stay active (protected nonzero-only roles or
+    ``keep_indices``) take precedence when choosing the survivor.
     """
     if rng is None:
         rng = np.random
+    keep_set = {int(i) for i in (keep_indices or ())}
     for group in mutex_groups:
         active = [
             i for i, v in enumerate(vars_list)
@@ -137,8 +139,11 @@ def _repair_mutex(roles, vars_list, mutex_groups, rng=None, allowed_roles=None):
         if allowed_roles is not None:
             protected = [
                 i for i in active
-                if 0 not in allowed_roles.get(vars_list[i], [0])
+                if i in keep_set
+                or 0 not in allowed_roles.get(vars_list[i], [0])
             ]
+        else:
+            protected = [i for i in active if i in keep_set]
         keep = protected[0] if protected else active[0]
         for i in active:
             if i == keep:
@@ -166,50 +171,93 @@ def _count_heredity_violations(roles, vars_list, requires):
     return violations
 
 
-def _repair_heredity(roles, vars_list, requires, allowed_roles=None):
-    """Drop an active child when any of its parents is inactive.
+def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
+                           keep_indices=None):
+    """Repair strong heredity and return ``(roles, required_indices)``.
 
-    Repeats until stable so a child that is itself a parent is repaired
-    transitively.  If the child is protected (role 0 not allowed), try to
-    activate missing parents with an allowed non-zero role instead.
+    Active children that are protected (role 0 is not allowed) or explicitly
+    kept require their missing parents to be activated, recursively, with an
+    allowed nonzero role.  Other active children with a missing parent are
+    dropped conservatively.
     """
     if not requires:
-        return roles
+        return roles, set()
     index = {var: i for i, var in enumerate(vars_list)}
+    keep_set = {
+        int(i) for i in (keep_indices or ())
+        if 0 <= int(i) < len(vars_list)
+    }
+    if allowed_roles:
+        base_keep = {
+            i for i, v in enumerate(vars_list)
+            if int(roles[i]) != 0
+            and (
+                i in keep_set
+                or 0 not in allowed_roles.get(v, [0])
+            )
+        }
+    else:
+        base_keep = {
+            i for i, v in enumerate(vars_list)
+            if int(roles[i]) != 0 and i in keep_set
+        }
+
+    # Closure over every ancestor required by an active kept child.
+    needed = set()
+    stack = list(base_keep)
+    while stack:
+        i = stack.pop()
+        if i in needed:
+            continue
+        needed.add(i)
+        for parent in requires.get(vars_list[i], ()) or ():
+            pidx = index.get(parent)
+            if pidx is not None and pidx not in needed:
+                stack.append(pidx)
+
+    # Activate missing ancestors where an allowed nonzero role exists.
+    for i in list(needed):
+        if int(roles[i]) != 0:
+            continue
+        if allowed_roles:
+            nonzero = [
+                int(r) for r in allowed_roles.get(vars_list[i], [0])
+                if int(r) != 0
+            ]
+        else:
+            nonzero = [1] if i in keep_set else []
+        if nonzero:
+            roles[i] = 1 if 1 in nonzero else nonzero[0]
+
+    # Drop non-required active children with missing parents, to a fixed point.
     for _ in range(len(requires) + 1):
         changed = False
         for child, parents in requires.items():
             child_index = index.get(child)
-            if child_index is None or int(roles[child_index]) == 0:
+            if (
+                child_index is None
+                or int(roles[child_index]) == 0
+                or child_index in needed
+            ):
                 continue
-            missing = [
-                parent for parent in parents
-                if parent not in index or int(roles[index[parent]]) == 0
-            ]
-            if not missing:
-                continue
-            protected = (
-                allowed_roles is not None
-                and 0 not in allowed_roles.get(child, [0])
-            )
-            if protected:
-                for parent in missing:
-                    parent_index = index.get(parent)
-                    if parent_index is None:
-                        continue
-                    parent_allowed = [
-                        r for r in allowed_roles.get(parent, [0]) if r != 0
-                    ]
-                    if parent_allowed:
-                        roles[parent_index] = (
-                            1 if 1 in parent_allowed else parent_allowed[0]
-                        )
-                        changed = True
-            else:
+            if any(
+                parent not in index or int(roles[index[parent]]) == 0
+                for parent in (parents or ())
+            ):
                 roles[child_index] = 0
                 changed = True
         if not changed:
             break
+    return roles, needed
+
+
+def _repair_heredity(roles, vars_list, requires, allowed_roles=None,
+                     keep_indices=None):
+    """Repair strong heredity in place (see ``_repair_heredity_state``)."""
+    roles, _ = _repair_heredity_state(
+        roles, vars_list, requires,
+        allowed_roles=allowed_roles, keep_indices=keep_indices,
+    )
     return roles
 
 
@@ -355,6 +403,16 @@ class AdvancedSimulatedAnnealing:
                 if not (2 in roles or 3 in roles or 4 in roles):
                     return False
 
+            # Rule 1c: role 7 is membership-only and contributes nothing to a
+            # single-class fit.
+            has_lc = getattr(self.evaluator, "max_latent_classes", 1) > 1
+            if has_lc and len(solution) > 2 * D + 1:
+                max_lc = max(
+                    1, int(getattr(self.evaluator, "max_latent_classes", 1) or 1)
+                )
+                if int(solution[2 * D + 1]) % max_lc == 0 and 7 in roles:
+                    return False
+
             # Rule 2: mutual exclusion – at most one active per group
             mutex = getattr(self.evaluator, "mutual_exclusion", None)
             if mutex:
@@ -370,74 +428,264 @@ class AdvancedSimulatedAnnealing:
             return True
 
 
-    def repair(self, solution):
+    def repair(self, solution, min_active=0):
+        D = self.dim_core
+        roles = np.asarray(solution[:D], dtype=int).copy()
+        allowed_map = getattr(self.evaluator, "allowed_roles", {}) or {}
+        var_names = list(getattr(self.evaluator, "vars", []))
+        if len(var_names) < D:
+            var_names += [f"__var{i}" for i in range(len(var_names), D)]
+        has_allowed_map = bool(allowed_map)
+        banned = (
+            (getattr(self.evaluator, "_banned_variables", set()) or set())
+            - (getattr(self.evaluator, "_force_included_vars", set()) or set())
+        )
+        allowed_effective = {}
+        for var in var_names[:D]:
+            if var in banned:
+                allowed_effective[var] = [0]
+            elif has_allowed_map:
+                allowed_effective[var] = [
+                    int(r) for r in allowed_map.get(var, [0])
+                ]
+            else:
+                allowed_effective[var] = list(range(10))
 
-            D = self.dim_core
-            roles = solution[:D]
-            allowed_map = getattr(self.evaluator, "allowed_roles", {}) or {}
-            var_names = list(getattr(self.evaluator, "vars", []))
-            banned = (
-                (getattr(self.evaluator, "_banned_variables", set()) or set())
-                - (getattr(self.evaluator, "_force_included_vars", set()) or set())
-            )
-
-            def _allowed(idx):
-                return allowed_map.get(var_names[idx], [0])
-
-            def _eligible(idx, needed):
-                return (
-                    var_names[idx] not in banned
-                    and any(r in _allowed(idx) for r in needed)
-                )
-
-            # Roles 5 and 9 need a random term (2/3 or 2/3/4).  Pick a
-            # non-banned variable that allows one of those roles; never
-            # write a role outside allowed_roles.
-            for special, needed in ((5, (2, 3)), (9, (2, 3, 4))):
-                if special not in roles or any(r in roles for r in needed):
-                    continue
-                zero_idx = np.where(roles == 0)[0]
-                eligible_zeros = np.array(
-                    [
-                        int(j) for j in zero_idx
-                        if _eligible(int(j), needed)
-                    ],
-                    dtype=int,
-                )
-                if len(eligible_zeros) > 0:
-                    idx = int(np.random.choice(eligible_zeros))
+        # Normalise every role to an allowed value, activating protected
+        # variables whose only allowed roles are non-zero.
+        for i in range(D):
+            allowed = allowed_effective[var_names[i]]
+            role = int(roles[i])
+            if role not in allowed:
+                nonzero = [r for r in allowed if r != 0]
+                if 1 in nonzero:
+                    role = 1
+                elif nonzero:
+                    role = nonzero[0]
+                elif 0 in allowed:
+                    role = 0
                 else:
-                    eligible = [
-                        j for j in range(D)
-                        if _eligible(j, needed)
-                    ]
-                    if not eligible:
-                        continue
-                    idx = (
-                        np.random.randint(D)
-                        if len(eligible) == D
-                        else int(np.random.choice(eligible))
-                    )
-                choices = [r for r in _allowed(idx) if r in needed]
-                roles[idx] = np.random.choice(choices)
+                    role = allowed[0] if allowed else 0
+                roles[i] = role
 
-            # Mutual-exclusion repair: keep at most one active per group.
-            mutex = getattr(self.evaluator, "mutual_exclusion", None)
+        mutex = getattr(self.evaluator, "mutual_exclusion", None)
+        requires = getattr(self.evaluator, "strong_heredity", None)
+        var_index = {v: i for i, v in enumerate(var_names[:D])}
+        has_lc = getattr(self.evaluator, "max_latent_classes", 1) > 1
+        max_lc = max(1, int(getattr(self.evaluator, "max_latent_classes", 1) or 1))
+        latent_one = bool(
+            has_lc
+            and len(solution) > 2 * D + 1
+            and int(solution[2 * D + 1]) % max_lc == 0
+        )
+        min_active = max(0, min(int(min_active or 0), D))
+        min_keep = set()
+        seen = set()
+        guard = max(12, 6 * D + 2 * len(requires or {}) + 12)
+
+        for _ in range(guard):
+            before = tuple(int(r) for r in roles)
+            if before in seen:
+                break
+            seen.add(before)
+
+            # Membership roles 7/8 and variance-heterogeneity role 9 have no
+            # membership semantics in a single-class fit.  Clear them when
+            # possible; for protected variables map to an allowed role that
+            # still contributes to the fitted model.
+            if latent_one:
+                for i in range(D):
+                    if int(roles[i]) not in (7, 8, 9):
+                        continue
+                    allowed = allowed_effective[var_names[i]]
+                    if 0 in allowed:
+                        roles[i] = 0
+                        continue
+                    fallback = next(
+                        (r for r in (1, 2, 3, 4, 6, 8) if r in allowed),
+                        None,
+                    )
+                    if fallback is None and int(roles[i]) == 9 and 9 in allowed:
+                        fallback = 9
+                    if fallback is not None:
+                        roles[i] = fallback
+
+            support_roles = set()
+            if any(int(r) == 5 for r in roles):
+                support_roles.update((2, 3))
+            if any(int(r) == 9 for r in roles):
+                support_roles.update((2, 3, 4))
+            extra_keep = {
+                i for i in range(D) if int(roles[i]) in support_roles
+            }
+
+            if requires:
+                roles, needed = _repair_heredity_state(
+                    roles, var_names[:D], requires,
+                    allowed_roles=allowed_effective,
+                    keep_indices=extra_keep | min_keep,
+                )
+            else:
+                needed = {
+                    i for i in range(D)
+                    if int(roles[i]) != 0
+                    and (
+                        i in extra_keep
+                        or i in min_keep
+                        or 0 not in allowed_effective[var_names[i]]
+                    )
+                }
+
             if mutex:
                 roles = _repair_mutex(
-                    roles, var_names, mutex, rng=np.random,
-                    allowed_roles=allowed_map,
+                    roles, var_names[:D], mutex, rng=np.random,
+                    allowed_roles=allowed_effective,
+                    keep_indices=needed | extra_keep | min_keep,
                 )
 
-            requires = getattr(self.evaluator, "strong_heredity", None)
-            if requires:
-                roles = _repair_heredity(
-                    roles, var_names, requires, allowed_roles=allowed_map,
-                )
+            # Roles 5 and 9 require a supporting random term.  Add a support
+            # on a capable variable when one exists; otherwise degrade the
+            # unsupported special roles to an allowed feasible role.
+            for special, support in ((5, (2, 3)), (9, (2, 3, 4))):
+                if not any(int(r) == special for r in roles):
+                    continue
+                if any(int(r) in support for r in roles):
+                    continue
+                candidates = []
+                for i in range(D):
+                    allowed = allowed_effective[var_names[i]]
+                    if not any(r in support for r in allowed):
+                        continue
+                    if int(roles[i]) == 0:
+                        conflict = False
+                        for group in (mutex or []):
+                            if var_names[i] not in group:
+                                continue
+                            for j, v in enumerate(var_names[:D]):
+                                if (
+                                    j == i
+                                    or v not in group
+                                    or int(roles[j]) == 0
+                                ):
+                                    continue
+                                other_allowed = allowed_effective[v]
+                                if (
+                                    j in needed
+                                    or j in min_keep
+                                    or 0 not in other_allowed
+                                ):
+                                    conflict = True
+                                    break
+                            if conflict:
+                                break
+                        if conflict:
+                            continue
+                    candidates.append(i)
+                if candidates:
+                    candidates.sort(
+                        key=lambda i: (0 if int(roles[i]) != 0 else 1, i)
+                    )
+                    idx = candidates[0]
+                    allowed = allowed_effective[var_names[idx]]
+                    choice = next(r for r in support if r in allowed)
+                    roles[idx] = choice
+                else:
+                    for i in range(D):
+                        if int(roles[i]) != special:
+                            continue
+                        allowed = allowed_effective[var_names[i]]
+                        fallback = next(
+                            (
+                                r for r in (1, 2, 3, 4, 6, 8, 7, 0)
+                                if r in allowed and r != special
+                            ),
+                            None,
+                        )
+                        if fallback is not None:
+                            roles[i] = fallback
 
-            solution[:D] = roles
-            
-            return solution
+            # Enforce min_active after structural repair has settled.
+            active_now = int(np.sum(roles != 0))
+            if min_active and active_now < min_active:
+                activation_cache = {}
+
+                def _can_activate(idx, visiting=None):
+                    if idx in activation_cache:
+                        return activation_cache[idx]
+                    if visiting is None:
+                        visiting = set()
+                    if idx in visiting:
+                        return False
+                    allowed = allowed_effective[var_names[idx]]
+                    possible = [r for r in allowed if r != 0]
+                    if latent_one:
+                        possible = [r for r in possible if r != 7]
+                    if not possible:
+                        activation_cache[idx] = False
+                        return False
+                    visiting.add(idx)
+                    ok = True
+                    if requires:
+                        for parent in requires.get(var_names[idx], ()) or ():
+                            pidx = var_index.get(parent)
+                            if pidx is None or not _can_activate(pidx, visiting):
+                                ok = False
+                                break
+                    visiting.discard(idx)
+                    activation_cache[idx] = ok
+                    return ok
+
+                def _activation_role(idx):
+                    allowed = allowed_effective[var_names[idx]]
+                    nonzero = [r for r in allowed if r != 0]
+                    if latent_one:
+                        nonzero = [r for r in nonzero if r != 7]
+                    if not nonzero:
+                        return 0
+                    for r in (1, 2, 3, 4, 6, 8, 5, 9, 7):
+                        if r in nonzero:
+                            return r
+                    return nonzero[0]
+
+                need = min_active - active_now
+                options = [
+                    i for i in range(D)
+                    if int(roles[i]) == 0 and _can_activate(i)
+                ]
+
+                def _hard_mutex_conflict(i):
+                    for group in (mutex or []):
+                        if var_names[i] not in group:
+                            continue
+                        for j, v in enumerate(var_names[:D]):
+                            if (
+                                j == i
+                                or v not in group
+                                or int(roles[j]) == 0
+                            ):
+                                continue
+                            if (
+                                j in needed
+                                or j in min_keep
+                                or 0 not in allowed_effective[v]
+                            ):
+                                return True
+                    return False
+
+                options.sort(key=lambda i: (int(_hard_mutex_conflict(i)), i))
+                for idx in options[:need]:
+                    role = _activation_role(idx)
+                    if role == 0:
+                        continue
+                    roles[idx] = role
+                    min_keep.add(idx)
+
+            after = tuple(int(r) for r in roles)
+            if after == before:
+                break
+
+        solution[:D] = roles
+        return solution
     
     
     
@@ -590,9 +838,11 @@ class AdvancedSimulatedAnnealing:
             # Return if valid and changed
             # ---------------------------------
             
-            neighbor = self.repair(neighbor)
+            neighbor = self.repair(neighbor, min_active=min_active)
             if (
                     changed
+                    and int(np.sum(neighbor[:D] != 0)) >= min_active
+                    and self.is_feasible(neighbor)
                     and not self.is_same(neighbor, solution)
                 ):
                 return neighbor
@@ -630,6 +880,12 @@ class AdvancedSimulatedAnnealing:
 
             neighbor[idx] = np.random.choice(possible)
         
+        neighbor = self.repair(neighbor, min_active=min_active)
+        if (
+            int(np.sum(neighbor[:self.dim_core] != 0)) < min_active
+            or not self.is_feasible(neighbor)
+        ):
+            return solution.copy()
         if self.is_same(solution, neighbor):
             return self.generate_neighbor(solution, T, min_active=min_active+1)
         return neighbor
@@ -915,26 +1171,44 @@ class AdvancedSimulatedAnnealing:
         has_lc = getattr(self.evaluator, "max_latent_classes", 1) > 1
         allowed_roles = getattr(self.evaluator, "allowed_roles", {}) or {}
         var_names = list(getattr(self.evaluator, "vars", []))
+        if len(var_names) < D:
+            var_names += [f"__var{i}" for i in range(len(var_names), D)]
         banned = getattr(self.evaluator, "_banned_variables", set()) or set()
         force_inc = getattr(self.evaluator, "_force_included_vars", set()) or set()
         banned = banned - force_inc
+        has_allowed_map = bool(allowed_roles)
+
+        def _allowed_for(idx):
+            var = var_names[idx]
+            if var in banned:
+                return [0]
+            if has_allowed_map:
+                return [int(r) for r in allowed_roles.get(var, [0])]
+            return list(range(10))
+
         forced_idx = [
             j for j in range(D)
-            if 0 not in allowed_roles.get(var_names[j], [0])
+            if 0 not in _allowed_for(j)
         ]
         other_eligible = [
             j for j in range(D)
             if j not in forced_idx
-            and any(r != 0 for r in allowed_roles.get(var_names[j], [0]))
-            and var_names[j] not in banned
+            and any(r != 0 for r in _allowed_for(j))
         ]
+        max_active = len(forced_idx) + len(other_eligible)
+        if max_active < min_active:
+            raise ValueError(
+                f"Cannot initialize SA with at least {min_active} active "
+                f"variable(s): constraints allow at most {max_active}. "
+                "Relax bans/allowed-role restrictions or lower min_active."
+            )
         print(f"[SA init] searching for valid solution "
               f"(min_active={min_active}, dim_core={D}, dim={self.dim}, has_lc={has_lc})")
 
-        # range is inclusive of dim_core so we always try the full model.
-        # Start at the number of forced variables: they are always active.
+        # range is inclusive of max_active so we always try the largest
+        # feasible active set. Force-included variables are always active.
         start_complexity = max(min_active, len(forced_idx))
-        for complexity in range(start_complexity, D + 1):
+        for complexity in range(start_complexity, max_active + 1):
 
             for _ in range(max_attempts):
 
@@ -943,10 +1217,10 @@ class AdvancedSimulatedAnnealing:
                 # Activate `complexity` role genes. Force-included variables
                 # are always included; the rest come from variables with a
                 # non-zero role available.
-                n_extra = min(complexity - len(forced_idx), len(other_eligible))
+                n_extra = complexity - len(forced_idx)
                 extra = (
                     np.random.choice(other_eligible, size=n_extra, replace=False)
-                    if n_extra else []
+                    if n_extra > 0 else []
                 )
                 idx = list(forced_idx) + [int(j) for j in extra]
 
@@ -978,18 +1252,21 @@ class AdvancedSimulatedAnnealing:
                         solution[j] = np.random.randint(0, _max_lc + 1)
 
                 solution = self.repair(solution)
+                active_found = int(np.sum(solution[:D] != 0))
+                if active_found < min_active or not self.is_feasible(solution):
+                    continue
                 score    = evaluate_safely(self.evaluator, solution)
 
                 if self.is_valid_fitness(score):
                     score_str = " ".join(f"{v:.1f}" for v in np.asarray(score).ravel())
                     lc_val = int(solution[2 * D + 1]) + 1 if has_lc and self.dim > 2 * D + 1 else 1
                     print(f"[SA init] valid model found  "
-                          f"active={complexity}  classes={lc_val}  score={score_str}")
+                          f"active={active_found}  classes={lc_val}  score={score_str}")
                     return solution, score
 
         raise ValueError(
             f"Could not find a valid initial solution after trying "
-            f"complexities {start_complexity}..{self.dim_core} x {max_attempts} attempts. "
+            f"complexities {start_complexity}..{max_active} x {max_attempts} attempts. "
             f"Check that the fitness function returns finite values for at least "
             f"one variable combination."
         )

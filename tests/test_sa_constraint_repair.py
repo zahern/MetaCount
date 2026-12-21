@@ -125,8 +125,13 @@ def test_sa_repair_keeps_force_included_variable_in_mutex_group():
     assert repaired[1] == 1
 
 
-def _simple_evaluator(roles, *, force_include=None, heredity=None, max_latent_classes=1):
+def _simple_evaluator(roles, *, force_include=None, heredity=None,
+                      mutex=None, max_latent_classes=1):
     df = _toy(seed=3)
+    missing = [v for v in roles if v not in df.columns]
+    if missing:
+        rng = np.random.default_rng(1007)
+        df = df.assign(**{v: rng.normal(size=len(df)) for v in missing})
     builder = ExperimentBuilder(
         df=df, id_col="ID", y_col="Y", offset_col="OFFSET"
     )
@@ -137,6 +142,9 @@ def _simple_evaluator(roles, *, force_include=None, heredity=None, max_latent_cl
         c.force_include(*force_include)
     if heredity:
         c.strong_heredity(*heredity)
+    if mutex:
+        for group in mutex:
+            c.mutual_exclusion(list(group))
     return builder.build_evaluator(
         variables=list(roles),
         constraints=c,
@@ -235,7 +243,7 @@ def test_sa_repair_activates_parent_of_force_included_child(
 
 
 @pytest.mark.parametrize("protected_role", [7, 8, 9])
-def test_sa_lc_cleanup_keeps_force_included_roles(
+def test_sa_lc_cleanup_remaps_force_included_roles_to_feasible_role(
     monkeypatch, protected_role
 ):
     ev = _simple_evaluator(
@@ -243,10 +251,10 @@ def test_sa_lc_cleanup_keeps_force_included_roles(
         force_include=["AADT"],
         max_latent_classes=2,
     )
-    ev.allowed_roles["AADT"] = [protected_role]
+    ev.allowed_roles["AADT"] = [1, protected_role]
     ev.allowed_roles["X"] = [0, protected_role]
     assert "AADT" in ev._force_included_vars
-    assert ev.allowed_roles["AADT"] == [protected_role]
+    assert 0 not in ev.allowed_roles["AADT"]
     sa = AdvancedSimulatedAnnealing(ev, dimension=4 * 2 + 2, max_iter=1)
     solution = np.zeros(4 * 2 + 2, dtype=int)
     solution[:2] = [protected_role, protected_role]
@@ -257,6 +265,160 @@ def test_sa_lc_cleanup_keeps_force_included_roles(
     neighbor = sa.generate_neighbor(solution, max_attempts=1, min_active=1)
 
     assert int(neighbor[2 * 2 + 1]) == 0
-    assert int(neighbor[0]) == protected_role
+    assert int(neighbor[0]) == 1
     assert int(neighbor[1]) == 0
+    assert sa.is_feasible(neighbor)
     assert ev.build_spec(neighbor) is not None
+
+
+def test_sa_lc_cleanup_rejects_protected_role7_without_feasible_fallback(
+    monkeypatch,
+):
+    ev = _simple_evaluator(
+        {"AADT": [0, 1], "X": [0, 1]},
+        force_include=["AADT"],
+        max_latent_classes=2,
+    )
+    ev.allowed_roles["AADT"] = [7]
+    ev.allowed_roles["X"] = [0, 7]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=4 * 2 + 2, max_iter=1)
+    solution = np.zeros(4 * 2 + 2, dtype=int)
+    solution[:2] = [7, 7]
+    solution[2 * 2 + 1] = 1  # two latent classes
+    assert sa.is_feasible(solution)
+    assert ev.build_spec(solution) is not None
+
+    _force_sa_move(monkeypatch, "lc_step", step_choice=-1)
+    neighbor = sa.generate_neighbor(solution, max_attempts=1, min_active=1)
+
+    # The single-class transition is rejected because role 7 has no outcome
+    # term and cannot be remapped under the allowed roles.
+    assert int(neighbor[2 * 2 + 1]) == 1
+    assert int(neighbor[0]) == 7
+    assert sa.is_feasible(neighbor)
+    assert ev.build_spec(neighbor) is not None
+
+
+
+def test_sa_repair_chained_heredity_activates_missing_ancestors():
+    ev = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1], "C": [0, 1]},
+        force_include=["C"],
+        heredity=[("C", "B"), ("B", "A")],
+    )
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([0, 1, 1, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert repaired[0] != 0 and repaired[1] != 0 and repaired[2] != 0
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+
+
+def test_sa_repair_keeps_mutex_after_protected_heredity_activation():
+    ev = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1], "C": [0, 1]},
+        force_include=["C"],
+        heredity=[("C", "A")],
+        mutex=[("A", "B")],
+    )
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([0, 1, 1, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert repaired[0] != 0 and repaired[1] == 0 and repaired[2] != 0
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+
+
+def test_sa_repair_keeps_random_support_for_special_roles():
+    ev = _simple_evaluator(
+        {"A": [0, 1, 5], "B": [0, 1, 2], "C": [0, 1]},
+        heredity=[("B", "C")],
+    )
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    # C was dropped, so B is orphaned; repair must not drop B while role 5
+    # still needs a random term.
+    solution = np.array([5, 2, 0, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert 5 in repaired[:3]
+    assert 2 in repaired[:3] or 3 in repaired[:3]
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+
+
+def test_sa_repair_degrades_unsupported_special_role_to_allowed_role():
+    ev = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1]},
+        force_include=["A"],
+    )
+    ev.allowed_roles["A"] = [1, 9]
+    ev.allowed_roles["B"] = [0, 1]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 2 + 1, max_iter=1)
+    solution = np.array([9, 1, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert repaired[0] == 1
+    assert 9 not in repaired[:2]
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+
+
+def test_sa_repair_activates_random_support_when_available():
+    ev = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1], "C": [0, 1]},
+    )
+    ev.allowed_roles["A"] = [0, 1, 9]
+    ev.allowed_roles["B"] = [0, 1, 2]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([9, 0, 0, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert repaired[0] == 9
+    assert int(repaired[1]) == 2
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+
+
+def test_sa_generate_neighbor_respects_min_active_after_repair():
+    ev = _simple_evaluator(
+        {"A": [0, 1, 2], "B": [0, 1], "C": [0, 1]},
+        heredity=[("A", "B")],
+    )
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([2, 1, 0, 0, 0, 0, 0], dtype=int)
+    state = np.random.get_state()
+    try:
+        np.random.seed(5)
+        for _ in range(20):
+            neighbor = sa.generate_neighbor(
+                solution, max_attempts=20, min_active=2
+            )
+            assert int(np.sum(neighbor[:3] != 0)) >= 2
+            assert sa.is_feasible(neighbor)
+            assert ev.build_spec(neighbor) is not None
+        fallback = sa.generate_neighbor(
+            solution, max_attempts=0, min_active=2
+        )
+        assert int(np.sum(fallback[:3] != 0)) >= 2
+        assert sa.is_feasible(fallback)
+        assert ev.build_spec(fallback) is not None
+    finally:
+        np.random.set_state(state)
+
+
+def test_sa_initialize_valid_solution_enforces_min_active_under_bans():
+    ev = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1], "C": [0, 1]},
+    )
+    ev._banned_variables = {"B", "C"}
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+
+    with pytest.raises(ValueError, match="at least 2 active"):
+        sa.initialize_valid_solution(max_attempts=2, min_active=2)
