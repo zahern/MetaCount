@@ -318,7 +318,13 @@ def _validate_outcome_and_exposure(
             raise ValueError(
                 f"exposure column {exposure_col!r} has negative values"
             )
-        if len(y) and np.allclose(exposure, y, rtol=1e-9, atol=1e-12):
+        # A zero-exposure row may legitimately have outcome zero.  Treat
+        # identity as self-prediction only when the outcome has positive values.
+        if (
+            len(y)
+            and np.any(y > 0)
+            and np.allclose(exposure, y, rtol=1e-9, atol=1e-12)
+        ):
             raise ValueError(
                 f"outcome {outcome_col!r} and exposure {exposure_col!r} are "
                 "numerically identical; the response cannot be its own "
