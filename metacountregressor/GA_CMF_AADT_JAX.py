@@ -1101,6 +1101,26 @@ def compute_se(result, y_jax, AADT_jax, baseline_jax, locals_jax,
 # MODEL EVALUATOR  (called inside GA fitness)
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+def _stationary_gradient_converged(objective, params, bounds, tol=1e-5) -> bool:
+    """True when a polished point meets the bounded first-order condition."""
+
+    try:
+        import jax
+        x = np.asarray(params, dtype=float).reshape(-1)
+        lb = np.array([b[0] for b in bounds], dtype=float)
+        ub = np.array([b[1] for b in bounds], dtype=float)
+        g = np.asarray(jax.grad(objective)(jnp.asarray(x)), dtype=float)
+    except Exception:
+        return False
+    if not (np.isfinite(x).all() and np.isfinite(g).all()):
+        return False
+    free = ~(
+        ((x <= lb + 1e-9) & (g > 0.0))
+        | ((x >= ub - 1e-9) & (g < 0.0))
+    )
+    return bool(np.linalg.norm(g[free]) <= float(tol))
+
+
 def _newton_polish(objective, params, bounds, iters=50, tol=1e-6):
     """Damped Newton finisher using the exact JAX Hessian.
 
@@ -2163,7 +2183,12 @@ def fit_final_model(data,
     _xp, _fp = _newton_polish(objective, np.asarray(res.params), _bnds)
     if _fp < float(objective(jnp.array(res.params))):
         from types import SimpleNamespace
-        res = SimpleNamespace(params=jnp.array(_xp))
+        res = SimpleNamespace(
+            params=jnp.array(_xp),
+            state=SimpleNamespace(
+                success=_stationary_gradient_converged(objective, _xp, _bnds)
+            ),
+        )
 
     std_info = {
         "baseline_means": b_means,

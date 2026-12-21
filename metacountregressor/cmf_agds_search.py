@@ -27,7 +27,7 @@ try:
         Term,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
-        inference_from_covariance,
+        inference_from_hessian,
         is_boundary_term_name,
         is_excluded_term_name,
         rank as rank_candidates,
@@ -39,7 +39,7 @@ except ImportError:  # flat import fallback
         Term,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
-        inference_from_covariance,
+        inference_from_hessian,
         is_boundary_term_name,
         is_excluded_term_name,
         rank as rank_candidates,
@@ -94,17 +94,23 @@ def _agds_verify_candidates(
                 R=int(final_R),
                 integration=obj.integration,
                 offset_mode=obj.offset_mode,
+                with_hessian=True,
             )
             params = np.asarray(report.result.params, dtype=float)
             labels = tuple(str(v) for v in report.labels)
             boundary = {n for n in labels if is_boundary_term_name(n)}
             excluded = {n for n in labels if is_excluded_term_name(n)}
-            inference = inference_from_covariance(
+            converged = G._optimizer_converged(report.result)
+            hessian = getattr(report, "hessian", None)
+            if hessian is None:
+                hessian = np.full((len(labels), len(labels)), np.nan)
+            inference = inference_from_hessian(
+                hessian,
                 params,
-                report.cov,
                 labels,
+                expected_sign="positive",
+                converged=converged,
                 boundary_names=boundary,
-                converged=G._optimizer_converged(report.result),
             )
             terms = inference.as_terms(
                 boundary_names=boundary,
@@ -118,11 +124,12 @@ def _agds_verify_candidates(
                     id=cid,
                     bic=bic,
                     terms=terms,
-                    refit_ok=True,
+                    refit_ok=bool(converged),
                     inference_scope="post_selection_refit",
                     metadata={
                         "layout": list(layout),
                         "spec": spec,
+                        "converged": bool(converged),
                         "report": report,
                     },
                 )
@@ -1646,6 +1653,13 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                                "incumbent_bic": inc_best,
                                "generation_best_bic": gen_best}
             fit = float(selected["bic"])
+            raw_bic = fit
+            if selected.get("bic_raw") is not None:
+                try:
+                    raw_bic = float(selected["bic_raw"])
+                except (TypeError, ValueError):
+                    pass
+            ranking_score = fit
             spec = selected["spec"]
             selected_layout = list(selected["layout"])
             selected_n_insig = int(selected["n_insig"])
@@ -1680,7 +1694,9 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     cand = win.candidate
                     selected_layout = list(cand.metadata.get("layout", selected_layout))
                     spec = cand.metadata.get("spec", spec)
-                    fit = float(win.score)
+                    raw_bic = float(win.bic)
+                    ranking_score = float(win.score)
+                    fit = raw_bic
                     selected_n_insig = len(win.insignificant_terms) + len(win.unavailable_terms)
                     ranking_payload["winner"] = win.as_dict()
                     ranking_payload["winner_eligible"] = True
@@ -1689,11 +1705,14 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     selected_layout = None
                     spec = None
                     fit = float("inf")
+                    raw_bic = float("inf")
+                    ranking_score = float("inf")
                     selected_n_insig = 10**12
                     ranking_payload["reason"] = (
                         "no candidate met the final significance and refit requirements"
                     )
             out.append({"seed": s, "fitness": fit,
+                        "bic_raw": raw_bic,
                         "layout": selected_layout,
                         # The encoding without which the layout decodes to a
                         # different model: stored beside every saved layout.
@@ -1703,7 +1722,7 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "selected_n_insig": selected_n_insig,
                         "ranking_policy": policy.mode,
                         "ranking_eligible": ranking_eligible,
-                        "ranking_score": fit,
+                        "ranking_score": ranking_score,
                         "significance_ranking": ranking_payload,
                         "pareto_front": front,
                         "pareto_size": len(front),
@@ -1716,6 +1735,8 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
         else:
             layout = list(res[0])
             fit = float(res[1])
+            raw_bic = fit
+            ranking_score = fit
             # Single-objective AGDS returns the per-generation incumbent trace
             # as positions 4-6.  Persist it so a completed run can show
             # convergence, not just the final winner.
@@ -1760,7 +1781,9 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     cand = win.candidate
                     layout = list(cand.metadata.get("layout", layout))
                     spec = cand.metadata.get("spec", spec)
-                    fit = float(win.score)
+                    raw_bic = float(win.bic)
+                    ranking_score = float(win.score)
+                    fit = raw_bic
                     ranking_payload["winner"] = win.as_dict()
                     ranking_payload["winner_eligible"] = True
                 else:
@@ -1768,17 +1791,20 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                     layout = None
                     spec = None
                     fit = float("inf")
+                    raw_bic = float("inf")
+                    ranking_score = float("inf")
                     ranking_payload["reason"] = (
                         "no candidate met the final significance and refit requirements"
                     )
             out.append({"seed": s, "fitness": fit,
+                        "bic_raw": raw_bic,
                         "layout": layout,
                         "layout_encoding": obj.encoding,
                         "spec": spec, "n_evaluated": len(obj.cache),
                         "convergence": convergence,
                         "ranking_policy": policy.mode,
                         "ranking_eligible": ranking_eligible,
-                        "ranking_score": fit,
+                        "ranking_score": ranking_score,
                         "significance_ranking": ranking_payload,
                         "failure_counts": dict(diag["failure_counts"]),
                         "failures": [dict(f) for f in diag["failures"]],
@@ -2093,7 +2119,8 @@ def aadt_variation_screen(data, variables, R=20, alpha=0.05, delta=2.0,
 def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                      forbid_together=None, upper_only=None, lower_only=None,
                      shape_vars=None, min_shape_lower=0,
-                     offset_mode=None, start_params=None):
+                     offset_mode=None, start_params=None,
+                     with_hessian=False):
     """Final fit of a winning specification with inference, identification
     check, CMF catalogue and AADT attribution.
 
@@ -2192,6 +2219,7 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
     # and any comparison model can be reported on one scale.
     ll = float("nan")
     bic = float("nan")
+    hessian = None
     n_params = int(G.count_params(ru, rl, spec["model"]))
     try:
         obj = G.make_objective(y, A, B, L, ru, rl, draws, R, spec["model"],
@@ -2199,7 +2227,12 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
         ll = -float(obj(G.jnp.array(res.params)))
         if np.isfinite(ll):
             bic = float(-2.0 * ll + n_params * np.log(len(y)))
+        if with_hessian:
+            hessian = np.asarray(
+                G.jax.hessian(obj)(G.jnp.asarray(res.params)), dtype=float
+            )
     except Exception as exc:  # pragma: no cover - diagnostics only
+        hessian = None
         print(f"  [refit] fit statistics unavailable: {exc}")
 
     lrt_tests = {}
@@ -2215,7 +2248,7 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
 
     return SimpleNamespace(result=res, cov=cov, se=se, identification=ident,
                            catalogue=cat, attribution=attr, ll=ll, bic=bic,
-                           lrt=lrt_tests,
+                           lrt=lrt_tests, hessian=hessian,
                            n_params=n_params, n_obs=int(len(y)),
                            labels=labels, mean_aadt_elasticity=elast,
                            elasticity_spread=elast_spread,

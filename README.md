@@ -334,7 +334,9 @@ result = builder.run(
 | `significance_constrained` | Rejects any candidate with a required term whose p-value is missing, unavailable, or above `alpha`; eligible candidates are ranked by BIC. |
 | `significance_penalized` | Adds `penalty_per_term` per insignificant required term, plus explicit penalties for unavailable inference and missing lower-order terms. |
 
-The same policy is accepted by the legacy and hierarchical CMF search paths:
+The same policy is accepted by the legacy, hierarchical, and AGDS CMF search
+paths (`run_agds_search(..., ranking_policy=...)` also performs the final
+refit verification):
 
 ```python
 result = cmf_problem.run(

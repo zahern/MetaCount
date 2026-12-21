@@ -582,6 +582,7 @@ def _agds_fake_refit(data, spec, R=300, integration="halton", **kwargs):
         else:
             params.append(0.4)
     cov = np.diag(np.full(len(labels), 0.01))
+    hessian = np.diag(np.full(len(labels), 100.0))
     bic = 100.0 if "W" in upper else 101.0
     return SimpleNamespace(
         result=SimpleNamespace(
@@ -590,6 +591,7 @@ def _agds_fake_refit(data, spec, R=300, integration="halton", **kwargs):
         ),
         labels=tuple(labels),
         cov=cov,
+        hessian=hessian,
         bic=bic,
     )
 
@@ -673,6 +675,9 @@ def test_agds_significance_final_selection_refits_and_applies_policy(monkeypatch
 
     weak = run(RankingPolicy(mode="significance_penalized", penalty_per_term=0.5))
     assert weak["layout"] == a
+    assert weak["fitness"] == pytest.approx(100.0)
+    assert weak["bic_raw"] == pytest.approx(100.0)
+    assert weak["ranking_score"] == pytest.approx(100.5)
     assert weak["significance_ranking"]["winner"]["score"] == pytest.approx(100.5)
 
 
@@ -761,6 +766,137 @@ def test_agds_multiobjective_policy_selection_uses_policy_not_n_insig(monkeypatc
     )[0]
     assert out["layout"] == a
     assert out["significance_ranking"]["winner"]["score"] == pytest.approx(100.5)
+
+
+def test_agds_significance_marks_nonconverged_refit_ineligible(monkeypatch):
+    import metacountregressor.cmf_agds_search as agds_mod
+
+    a, _ = _agds_layouts()
+
+    class FakeAGDS:
+        def __init__(self, obj, **kwargs):
+            self.obj = obj
+
+        def run(self):
+            self.obj.cache = {("a",): {"layout": list(a), "bic": 100.0}}
+            return (list(a), 100.0)
+
+    def nonconverged(data, spec, **kwargs):
+        report = _agds_fake_refit(data, spec, **kwargs)
+        report.result.state.success = False
+        return report
+
+    monkeypatch.setattr(agds_mod, "SparseEA_AGDS", FakeAGDS)
+    monkeypatch.setattr(agds_mod, "refit_and_report", nonconverged)
+    out = agds_mod.run_agds_search(
+        _agds_data(),
+        ["X", "W"],
+        seeds=[0],
+        pop_size=2,
+        generations=1,
+        R=2,
+        n_hops=0,
+        allow_models=("poisson",),
+        allow_dists=("normal",),
+        allow_rho=(0.0,),
+        ranking_policy=RankingPolicy(
+            mode="significance_penalized", penalty_per_term=5.0
+        ),
+        ranking_final_R=2,
+    )[0]
+    assert out["layout"] is None
+    assert out["ranking_eligible"] is False
+    assert out["significance_ranking"]["winner_eligible"] is False
+    assert out["significance_ranking"]["ranked"][0]["refit_ok"] is False
+
+
+def test_agds_significance_rejects_indefinite_refit_hessian(monkeypatch):
+    import metacountregressor.cmf_agds_search as agds_mod
+
+    a, _ = _agds_layouts()
+
+    class FakeAGDS:
+        def __init__(self, obj, **kwargs):
+            self.obj = obj
+
+        def run(self):
+            self.obj.cache = {("a",): {"layout": list(a), "bic": 100.0}}
+            return (list(a), 100.0)
+
+    def indefinite(data, spec, **kwargs):
+        report = _agds_fake_refit(data, spec, **kwargs)
+        report.hessian = -np.eye(len(report.labels))
+        return report
+
+    monkeypatch.setattr(agds_mod, "SparseEA_AGDS", FakeAGDS)
+    monkeypatch.setattr(agds_mod, "refit_and_report", indefinite)
+    out = agds_mod.run_agds_search(
+        _agds_data(),
+        ["X", "W"],
+        seeds=[0],
+        pop_size=2,
+        generations=1,
+        R=2,
+        n_hops=0,
+        allow_models=("poisson",),
+        allow_dists=("normal",),
+        allow_rho=(0.0,),
+        ranking_policy="significance_constrained",
+        ranking_final_R=2,
+    )[0]
+    assert out["layout"] is None
+    assert out["ranking_eligible"] is False
+    decision = out["significance_ranking"]["ranked"][0]
+    assert decision["eligible"] is False
+    assert all(not t["available"] for t in decision["terms"])
+    assert all(np.isnan(t["p_value"]) for t in decision["terms"])
+
+
+def test_stationary_gradient_check_for_polished_fit_result():
+    import jax.numpy as jnp
+    from metacountregressor.GA_CMF_AADT_JAX import (
+        _stationary_gradient_converged,
+    )
+
+    target = jnp.asarray([1.0, -2.0])
+    objective = lambda p: jnp.sum((p - target) ** 2)
+    bounds = [(-5.0, 5.0), (-5.0, 5.0)]
+    assert _stationary_gradient_converged(objective, [1.0, -2.0], bounds)
+    assert not _stationary_gradient_converged(objective, [0.0, 0.0], bounds)
+    linear = lambda p: -jnp.sum(p)
+    assert _stationary_gradient_converged(linear, [1.0], [(0.0, 1.0)])
+
+
+def test_unified_and_non_cmf_wrappers_reject_significance_policy():
+    from metacountregressor.family_search import (
+        DurationSearchProblem,
+        LinearSearchProblem,
+        UnifiedCMFSearchProblem,
+    )
+
+    problem = UnifiedCMFSearchProblem(
+        builder=object(), evaluator=object(), metadata={}
+    )
+    with pytest.raises(ValueError, match="delphos_rl"):
+        problem.run(algo="delphos_rl", ranking_policy="significance_constrained")
+    for wrapper in (LinearSearchProblem(), DurationSearchProblem()):
+        with pytest.raises(ValueError, match="CMF searches only"):
+            wrapper.run(
+                algo="delphos_rl",
+                ranking_policy="significance_constrained",
+            )
+
+    from metacountregressor.experiment_package import ExperimentBuilder
+
+    df = pd.DataFrame(
+        {"ID": np.arange(4), "FREQ": np.ones(4), "X": np.arange(4.0)}
+    )
+    builder = ExperimentBuilder(df=df, id_col="ID", y_col="FREQ")
+    with pytest.raises(ValueError, match="CMF searches only"):
+        builder.run(
+            LinearSearchProblem(family="linear"),
+            ranking_policy="significance_constrained",
+        )
 
 
 def test_cmf_family_search_rejects_ignored_ranking_routes():

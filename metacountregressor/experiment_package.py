@@ -4744,6 +4744,12 @@ class ExperimentBuilder:
         if evaluator is None:
             raise RuntimeError("Call build_evaluator() first.")
 
+        try:
+            from .significance import coerce_ranking_policy
+        except ImportError:
+            from significance import coerce_ranking_policy
+        policy = coerce_ranking_policy(ranking_policy)
+
         # build_search() does not always hand back a bare evaluator: the
         # linear / duration / tobit families return a *search problem*
         # wrapper (LinearSearchProblem, DurationSearchProblem) that owns the
@@ -4758,6 +4764,15 @@ class ExperimentBuilder:
             and not isinstance(evaluator, StructureEvaluatorLC)
             and hasattr(evaluator, "run")
         ):
+            if (
+                policy.mode != "bic"
+                and not _skip_ranking
+                and str(getattr(evaluator, "family", "")).lower() != "cmf"
+            ):
+                raise ValueError(
+                    "ranking_policy significance modes are supported for CMF "
+                    "searches only; use mode='bic' for other families."
+                )
             forwarding = {}
             if ranking_policy is not None:
                 forwarding["ranking_policy"] = ranking_policy
@@ -4775,11 +4790,6 @@ class ExperimentBuilder:
                 **algo_kwargs,
             )
 
-        try:
-            from .significance import coerce_ranking_policy
-        except ImportError:
-            from significance import coerce_ranking_policy
-        policy = coerce_ranking_policy(ranking_policy)
         if policy.mode != "bic" and not _skip_ranking:
             if not getattr(evaluator, "cmf_metadata", None):
                 raise ValueError(

@@ -800,6 +800,12 @@ class LinearSearchProblem:
         **algorithm_kwargs,
     ):
         algo = str(algo).lower()
+        policy = coerce_ranking_policy(algorithm_kwargs.get("ranking_policy"))
+        if policy.mode != "bic":
+            raise ValueError(
+                "ranking_policy significance modes are supported for CMF "
+                "searches only; use mode='bic' for linear/tobit/survival."
+            )
         if (
             algo == "delphos_rl"
             and self.builder is not None
@@ -882,6 +888,12 @@ class DurationSearchProblem:
         **algorithm_kwargs,
     ) -> dict[str, Any]:
         algo = str(algo).lower()
+        policy = coerce_ranking_policy(algorithm_kwargs.get("ranking_policy"))
+        if policy.mode != "bic":
+            raise ValueError(
+                "ranking_policy significance modes are supported for CMF "
+                "searches only; use mode='bic' for duration searches."
+            )
         if (
             algo == "delphos_rl"
             and self.builder is not None
@@ -1218,7 +1230,14 @@ class UnifiedCMFSearchProblem:
 
     def run(self, **kwargs) -> dict[str, Any]:
         algo = str(kwargs.get("algo", "sa")).lower()
+        policy = coerce_ranking_policy(kwargs.get("ranking_policy"))
         if algo == "delphos_rl":
+            if policy.mode != "bic":
+                raise ValueError(
+                    "ranking_policy significance modes are supported for CMF "
+                    "metaheuristic searches (sa/de/hs/hc) only; got "
+                    "algo='delphos_rl'."
+                )
             # Route the RL solver through the shared state/action/reward
             # machinery.  Without this branch the call fell through to
             # ExperimentBuilder.run(), whose algorithm dispatcher does not
