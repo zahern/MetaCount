@@ -549,3 +549,25 @@ def test_sa_repair_soft_heredity_blocked_by_hard_mutex_member():
     assert sa.is_feasible(repaired)
     assert ev.build_spec(repaired) is not None
     assert repaired[0] == 0
+
+
+
+def test_sa_repair_unrelated_hard_mutex_member_does_not_block_support():
+    ev = _simple_evaluator(
+        {"A": [1, 5], "B": [0, 1, 2, 3, 5], "C": [0, 1], "D": [5]},
+        force_include=["D"],
+        mutex=[("D", "C")],
+    )
+    ev.allowed_roles["A"] = [1, 5]
+    ev.allowed_roles["B"] = [0, 1, 2, 3, 5]
+    ev.allowed_roles["C"] = [0, 1]
+    ev.allowed_roles["D"] = [5]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 4 + 1, max_iter=1)
+    solution = np.array([5, 5, 1, 5, 0, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+    assert repaired[3] == 5
+    assert any(r in (2, 3, 4) for r in repaired[:4])

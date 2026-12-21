@@ -245,6 +245,8 @@ def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
             names = {vars_list[j] for j in closure}
             for group in mutex_groups:
                 group_set = set(group)
+                if not (names & group_set):
+                    continue
                 if len(names & group_set) > 1:
                     return True
                 for k, v in enumerate(vars_list):
@@ -606,6 +608,8 @@ class AdvancedSimulatedAnnealing:
             names.update(var_names[j] for j in closure)
             for group in mutex:
                 group_set = set(group)
+                if not (names & group_set):
+                    continue
                 if len(names & group_set) > 1:
                     return True
                 for k, v in enumerate(var_names):
