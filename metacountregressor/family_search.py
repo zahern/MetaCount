@@ -244,6 +244,7 @@ def candidate_from_fit_result(
         bic=float(bic),
         terms=terms,
         refit_ok=True,
+        inference_scope="post_selection_refit",
         metadata=meta,
     )
 

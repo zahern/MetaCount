@@ -363,7 +363,8 @@ How inference is handled:
   insignificant/unavailable terms, and hierarchy violations, and
   `result["fit_result"]` holds the final fit.
 - P-values computed during the search are exploratory. Refit the selected
-  specification before reporting post-selection inference.
+  specification before reporting post-selection inference; decisions carry
+  `inference_scope="exploratory"` or `"post_selection_refit"` accordingly.
 
 Runnable regression tests:
 

@@ -124,12 +124,14 @@ class Candidate:
     estimates: dict[str, float] = field(default_factory=dict)
     covariance: Optional[np.ndarray] = None
     parameter_names: tuple[str, ...] = ()
+    inference_scope: str = "exploratory"
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.id = str(self.id)
         self.terms = tuple(self.terms or ())
         self.parameter_names = tuple(str(n) for n in (self.parameter_names or ()))
+        self.inference_scope = str(self.inference_scope or "exploratory")
         if not isinstance(self.estimates, dict):
             self.estimates = dict(self.estimates or {})
         if not isinstance(self.metadata, dict):
@@ -775,6 +777,7 @@ class RankingDecision:
             "hierarchy_violations": list(self.hierarchy_violations),
             "refit_required": bool(self.refit_required),
             "refit_ok": self.candidate.refit_ok,
+            "inference_scope": self.candidate.inference_scope,
             "terms": [
                 {
                     "name": t.name,
