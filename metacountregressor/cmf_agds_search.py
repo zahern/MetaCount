@@ -22,6 +22,54 @@ from scipy.stats import chi2
 from . import GA_CMF_AADT_JAX as G
 from .metaheuristics import SparseEA_AGDS
 try:
+    from .significance import (
+        Candidate,
+        Term,
+        coerce_ranking_policy,
+        evaluate as evaluate_ranking,
+        terms_from_mapping,
+    )
+except ImportError:  # flat import fallback
+    from significance import (
+        Candidate,
+        Term,
+        coerce_ranking_policy,
+        evaluate as evaluate_ranking,
+        terms_from_mapping,
+    )
+
+
+def _candidate_from_cmf_info(info, bic, candidate_id):
+    payload = dict(info or {})
+    terms = payload.get("significance_terms")
+    if terms is None:
+        p_values = payload.get("p_values")
+        if p_values:
+            terms = terms_from_mapping(
+                p_values,
+                estimates=payload.get("coefficients"),
+                standard_errors=payload.get("standard_errors"),
+                available=payload.get("p_values_available"),
+            )
+        else:
+            terms = (
+                Term(
+                    name="__inference__",
+                    required=True,
+                    available=False,
+                    reason="significance inference missing from estimator result",
+                ),
+            )
+    else:
+        terms = tuple(terms)
+    return Candidate(
+        id=str(candidate_id),
+        bic=float(bic),
+        terms=terms,
+        refit_ok=None,
+        metadata={"legacy_fitness": float(payload.get("fitness", bic))},
+    )
+try:
     from .search_errors import (
         InvalidSpecificationError,
         NumericalEstimationError,
@@ -404,7 +452,8 @@ class CMFAGDSObjective:
                  min_shape_lower=0, min_elasticity_spread=0.0,
                  max_insig=None, pareto=False, offset_mode="log_length",
                  cmf_form="auto", allow_both=True, group=None,
-                 group_choices=(), genes="slots"):
+                 group_choices=(), genes="slots", ranking_policy=None):
+        self.ranking_policy = coerce_ranking_policy(ranking_policy)
         # The column the random coefficients are drawn over.  It travels with
         # the objective because it is part of the specification: without it a
         # random parameter is heterogeneity across rows, and the partial-pooling
@@ -1315,6 +1364,7 @@ class CMFAGDSObjective:
         coefficients = {}
         fp = failure_fingerprint(sp)
         failed = False
+        gate_rejected = False
         try:
             fit, info = G.evaluate_model(
                 sol, self.data, self.variables, self.variables,
@@ -1325,6 +1375,11 @@ class CMFAGDSObjective:
                 offset_mode=self.offset_mode,
                 group_col=self.layout_group(layout))
             fit = float(fit)
+            raw_value = info.get("bic", fit) if isinstance(info, dict) else fit
+            try:
+                raw_bic = float(raw_value)
+            except (TypeError, ValueError):
+                raw_bic = float("nan")
             coefficients = dict((info or {}).get("coefficients") or {})
             n_insig = (info or {}).get("n_insig")
             if n_insig is None:
@@ -1347,8 +1402,10 @@ class CMFAGDSObjective:
                     if (spread is None or not np.isfinite(spread)
                             or spread < self.min_elasticity_spread):
                         fit = 1e12
+                        gate_rejected = True
                 if self.max_insig is not None and n_insig > self.max_insig:
                     fit = 1e12
+                    gate_rejected = True
         except Exception as exc:
             expected = expected_failure(exc, context="CMF AGDS evaluation")
             if expected is None and isinstance(exc, RuntimeError):
@@ -1360,10 +1417,33 @@ class CMFAGDSObjective:
                 raise
             self.failure_tracker.record(expected, fingerprint=fp)
             fit = 1e12
+            raw_bic = 1e12
             n_insig = 1e12
             coefficients = {}
             failed = True
-        result = {"layout": list(layout), "bic": fit, "n_insig": n_insig}
+        ranking_summary = None
+        if not failed:
+            candidate = _candidate_from_cmf_info(
+                info,
+                raw_bic,
+                ",".join(str(int(v)) for v in layout),
+            )
+            decision = evaluate_ranking(candidate, self.ranking_policy, final=False)
+            ranking_summary = decision.as_dict()
+            if gate_rejected:
+                fit = 1e12
+            elif np.isfinite(decision.score) and decision.score < 1e12:
+                fit = float(decision.score)
+            else:
+                fit = 1e12
+        result = {
+            "layout": list(layout),
+            "bic": fit,
+            "bic_raw": raw_bic,
+            "n_insig": n_insig,
+        }
+        if ranking_summary is not None:
+            result["ranking_summary"] = ranking_summary
         if coefficients:
             result["coefficients"] = coefficients
         if not failed and float(fit) < 1e12:

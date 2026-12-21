@@ -298,10 +298,78 @@ which model family you need.
 | Distribution restrictions | `.allow_random(..., distributions=[...])` | [Constraint cookbook](https://github.com/zahern/MetaCount#constraint-cookbook) |
 | Multi-objective search (BIC plus test error) | `mode='multi'` with `algo='de'` or `algo='hs'` | [Search algorithms](https://github.com/zahern/MetaCount#search-algorithms) |
 | Sparse variable selection | `algo='agds'` | [Search algorithms](https://github.com/zahern/MetaCount#search-algorithms) |
+| Significance-aware CMF ranking | `ranking_policy='significance_constrained'` or `'significance_penalized'` | [Significance-aware ranking](https://github.com/zahern/MetaCount#significance-aware-ranking) |
 | Checkpoint and resume | `SearchOutputConfig(checkpoint_every=...)` | [Output and results](https://github.com/zahern/MetaCount#output-and-results) |
 | HPC batch or parallel seeds | `max_time`, PBS/SLURM templates | [HPC search](https://github.com/zahern/MetaCount#hpc-search) |
 | Bayesian uncertainty | `builder.build_bayesian_model(result)` | [Bayesian compilation](https://github.com/zahern/MetaCount#bayesian-compilation) |
 | Let a wizard write the spec | `metacount-copilot` | [Copilot](https://github.com/zahern/MetaCount#optional-let-the-copilot-write-the-specification) |
+
+---
+
+## Significance-aware ranking
+
+CMF searches can rank candidates on more than BIC. The default mode remains
+`bic`, so existing searches are unchanged unless you opt in:
+
+```python
+from metacountregressor import RankingPolicy
+
+policy = RankingPolicy(
+    mode="significance_constrained",   # or "significance_penalized"
+    alpha=0.05,
+    penalty_per_term=5.0,              # penalized mode only
+)
+
+result = builder.run(
+    evaluator,
+    algo="sa",
+    max_iter=1000,
+    ranking_policy=policy,
+)
+```
+
+| Mode | What it does |
+| --- | --- |
+| `bic` | Default. Eligible by finite BIC only; no significance gate. |
+| `significance_constrained` | Rejects any candidate with a required term whose p-value is missing, unavailable, or above `alpha`; eligible candidates are ranked by BIC. |
+| `significance_penalized` | Adds `penalty_per_term` per insignificant required term, plus explicit penalties for unavailable inference and missing lower-order terms. |
+
+The same policy is accepted by the legacy and hierarchical CMF search paths:
+
+```python
+result = cmf_problem.run(
+    ...,
+    ranking_policy="significance_constrained",
+    ranking_max_candidates=20,
+)
+```
+
+How inference is handled:
+
+- Coefficient p-values are two-sided normal Wald values
+  `2 * norm.sf(abs(beta / se))`, computed from the exact observed-information
+  Hessian and the correctly aligned parameter vector.
+- A singular, indefinite, asymmetric, or ill-conditioned Hessian, a
+  non-converged optimizer, a zero variance, or a non-positive SE reports
+  inference unavailable instead of a fabricated p-value.
+- Random-effect SDs at the boundary are not tested with ordinary Wald
+  inference. They are marked unavailable or use the boundary likelihood-ratio
+  mixture `0.5 * chi2_0 + 0.5 * chi2_1`.
+- Joint tests use `b * Cov^-1 * b ~ chi2(df)` with a positive-definite
+  covariance sub-block. Terms can declare `lower_order_terms` for hierarchy
+  checks.
+- In significance modes the final winner is refitted; a failed refit is
+  ineligible. `result["significance_ranking"]` records the winner, score,
+  insignificant/unavailable terms, and hierarchy violations, and
+  `result["fit_result"]` holds the final fit.
+- P-values computed during the search are exploratory. Refit the selected
+  specification before reporting post-selection inference.
+
+Runnable regression tests:
+
+```bash
+pytest tests/test_significance_ranking.py -q
+```
 
 ---
 

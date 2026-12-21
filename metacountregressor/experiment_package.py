@@ -4715,6 +4715,9 @@ class ExperimentBuilder:
         output_config: Optional[SearchOutputConfig] = None,
         max_time:   Optional[float] = None,
         refit:      bool = True,
+        ranking_policy: Any = None,
+        ranking_max_candidates: int = 20,
+        _skip_ranking: bool = False,
         **algo_kwargs,
     ) -> dict:
         """
@@ -4723,6 +4726,9 @@ class ExperimentBuilder:
         algo : "sa"  Simulated Annealing (recommended for single mode)
                "de"  Differential Evolution NSGA2 (multi mode)
                "hs"  Harmony Search NSGA2 (multi mode)
+        ranking_policy : optional ``RankingPolicy``, mode name, or mapping.
+               ``bic`` is the default.  The significance modes apply to CMF
+               searches and perform the required final refit verification.
         max_time : wall-time stop in seconds (per SA restart; None = no limit).
         refit : run the end-of-search summary refit; pass False for
                 intermediate chunks of a chunked search to skip a full MLE
@@ -4752,6 +4758,10 @@ class ExperimentBuilder:
             and not isinstance(evaluator, StructureEvaluatorLC)
             and hasattr(evaluator, "run")
         ):
+            forwarding = {}
+            if ranking_policy is not None:
+                forwarding["ranking_policy"] = ranking_policy
+                forwarding["ranking_max_candidates"] = ranking_max_candidates
             return self.run_search(
                 evaluator,
                 algo=algo,
@@ -4761,7 +4771,46 @@ class ExperimentBuilder:
                 output_config=output_config,
                 max_time=max_time,
                 refit=refit,
+                **forwarding,
                 **algo_kwargs,
+            )
+
+        try:
+            from .significance import coerce_ranking_policy
+        except ImportError:
+            from significance import coerce_ranking_policy
+        policy = coerce_ranking_policy(ranking_policy)
+        if policy.mode != "bic" and not _skip_ranking:
+            if not getattr(evaluator, "cmf_metadata", None):
+                raise ValueError(
+                    "ranking_policy significance modes are supported for CMF "
+                    "searches only; use mode='bic' for other families."
+                )
+            base_result = self.run(
+                evaluator=evaluator,
+                algo=algo,
+                max_iter=max_iter,
+                n_jobs=n_jobs,
+                seed=seed,
+                config_id=config_id,
+                output_config=output_config,
+                max_time=max_time,
+                refit=False,
+                _skip_ranking=True,
+                **algo_kwargs,
+            )
+            try:
+                from .family_search import rerank_hierarchical_cmf_result
+            except ImportError:
+                from family_search import rerank_hierarchical_cmf_result
+            final_r = max(500, int(getattr(evaluator, "R", 500) or 500))
+            return rerank_hierarchical_cmf_result(
+                self,
+                evaluator,
+                base_result,
+                policy,
+                final_R=final_r,
+                max_candidates=int(ranking_max_candidates or 20),
             )
 
         D   = len(evaluator.vars)
