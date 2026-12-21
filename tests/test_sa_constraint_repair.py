@@ -528,3 +528,24 @@ def test_sa_repair_soft_heredity_mutex_cycle_resolves():
     assert repaired[0] != 0
     assert not (repaired[1] != 0 and repaired[2] != 0)
     assert repaired[1] == 0 and repaired[2] != 0
+
+
+
+def test_sa_repair_soft_heredity_blocked_by_hard_mutex_member():
+    ev = _simple_evaluator(
+        {"A": [0, 1, 2, 3, 5], "B": [0, 1, 2, 3, 5], "C": [2, 5]},
+        force_include=["C"],
+        heredity=[("A", "B")],
+        mutex=[("B", "C")],
+    )
+    ev.allowed_roles["A"] = [0, 1, 2, 3, 5]
+    ev.allowed_roles["B"] = [0, 1, 2, 3, 5]
+    ev.allowed_roles["C"] = [2, 5]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([2, 0, 5, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+    assert repaired[0] == 0

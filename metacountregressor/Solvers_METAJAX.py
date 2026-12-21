@@ -196,13 +196,14 @@ def _count_heredity_violations(roles, vars_list, requires):
 
 
 def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
-                           keep_indices=None):
+                           keep_indices=None, mutex_groups=None):
     """Repair strong heredity and return ``(roles, required_indices)``.
 
     Active children that are protected (role 0 is not allowed) or explicitly
     kept require their missing parents to be activated, recursively, with an
     allowed nonzero role.  A soft-kept child whose ancestry cannot be
-    activated is not protected and is dropped like any other orphan.
+    activated, or whose ancestry conflicts with an active hard-protected
+    member of a mutual-exclusion group, is not protected and is dropped.
     """
     if not requires:
         return roles, set()
@@ -220,6 +221,42 @@ def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
             for i, v in enumerate(vars_list)
         }
         activatable = {}
+        closure_cache = {}
+
+        def _ancestor_closure(i):
+            if i in closure_cache:
+                return closure_cache[i]
+            closure = set()
+            stack = [i]
+            while stack:
+                child = stack.pop()
+                for parent in requires.get(vars_list[child], ()) or ():
+                    pidx = index.get(parent)
+                    if pidx is not None and pidx not in closure:
+                        closure.add(pidx)
+                        stack.append(pidx)
+            closure_cache[i] = closure
+            return closure
+
+        def _soft_mutex_blocked(i):
+            if not mutex_groups:
+                return False
+            closure = _ancestor_closure(i) | {i}
+            names = {vars_list[j] for j in closure}
+            for group in mutex_groups:
+                group_set = set(group)
+                if len(names & group_set) > 1:
+                    return True
+                for k, v in enumerate(vars_list):
+                    if (
+                        int(roles[k]) == 0
+                        or v not in group_set
+                        or v in names
+                    ):
+                        continue
+                    if 0 not in allowed_roles.get(v, [0]):
+                        return True
+            return False
 
         def _can_activate(i, visiting=None):
             if i in activatable:
@@ -254,7 +291,11 @@ def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
         base_keep = set(hard_base)
         base_keep.update(
             i for i in soft_base
-            if i not in hard_base and _can_activate(i)
+            if (
+                i not in hard_base
+                and _can_activate(i)
+                and not _soft_mutex_blocked(i)
+            )
         )
         # An impossible hard-protected ancestry is retained rather than
         # silently violating allowed_roles; callers validate feasibility.
@@ -561,14 +602,25 @@ class AdvancedSimulatedAnnealing:
             if not mutex:
                 return False
             closure = _heredity_closure(idx)
-            if not closure:
-                return False
             names = {var_names[idx]}
             names.update(var_names[j] for j in closure)
-            return any(
-                len(names.intersection(group)) > 1
-                for group in mutex
-            )
+            for group in mutex:
+                group_set = set(group)
+                if len(names & group_set) > 1:
+                    return True
+                for k, v in enumerate(var_names):
+                    if (
+                        int(roles[k]) == 0
+                        or v not in group_set
+                        or v in names
+                    ):
+                        continue
+                    if (
+                        k in min_keep
+                        or 0 not in allowed_effective[v]
+                    ):
+                        return True
+            return False
 
         def _can_activate(idx, visiting=None):
             if idx in activation_cache:
@@ -638,6 +690,7 @@ class AdvancedSimulatedAnnealing:
             if state_key in seen:
                 break
             seen.add(state_key)
+            activation_cache.clear()
             iteration_changed = False
             step_before = tuple(int(r) for r in roles)
 
@@ -679,6 +732,7 @@ class AdvancedSimulatedAnnealing:
                     roles, var_names, requires,
                     allowed_roles=allowed_effective,
                     keep_indices=extra_keep | min_keep,
+                    mutex_groups=mutex,
                 )
             else:
                 needed = {
@@ -750,6 +804,7 @@ class AdvancedSimulatedAnnealing:
             step_before = tuple(int(r) for r in roles)
 
             # Enforce min_active after structural repair has settled.
+            activation_cache.clear()
             active_now = int(np.sum(roles != 0))
             if min_active and active_now < min_active:
                 need = min_active - active_now
