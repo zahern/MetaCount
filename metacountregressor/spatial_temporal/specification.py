@@ -6,12 +6,13 @@ temporal features, event-relative windows, interactions and offset/exposure
 semantics.  It deliberately contains no family, link, dispersion, optimizer or
 search-penalty settings.
 
-The shared :class:`TemporalSpec` is defined once in this module.  It carries the
-new deterministic spatial-temporal configuration fields and the legacy
-search-decision fields required by the existing temporal families.  The legacy
-:class:`metacountregressor.temporal_design.TemporalSpec` public entry point and
-the package-level ``TemporalSpec`` both re-export this same class.  Existing
-temporal public entry points are unchanged.
+The canonical :class:`TemporalSpec` is defined here and is authoritative for
+the shared spatial-temporal layer.  It describes general temporal effects;
+:class:`EventSpec` describes event-relative effects; :class:`SpatialSpec`
+describes spatial structure; and :class:`SpatialTemporalSpec` composes them.
+This package does not import legacy temporal estimators or CMF modules.
+Legacy search decisions are mapped explicitly through
+:mod:`metacountregressor.temporal_spec_compat`.
 
 Capability negotiation contract
 -------------------------------
@@ -38,7 +39,6 @@ import datetime as _dt
 import hashlib
 import json
 import math
-import numbers
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -834,33 +834,6 @@ class SpatialSpec(_SpecBase):
         return _SpecBase.__hash__(self)
 
 
-# Legacy temporal-family constants are the single source of truth for the
-# existing search API.  temporal_design re-exports these names unchanged.
-GENERAL_FAMILIES = ("none", "hour_dummies", "fourier")
-CALENDAR_FAMILIES = ("none", "weekday")
-EVENT_FAMILIES = ("none", "phases", "relative_linear", "piecewise")
-INTERACTION_FAMILIES = (
-    "none",
-    "distance_phase",
-    "lanes_clock",
-    "road_class_phase",
-    "speed_limit_postgame",
-)
-HETEROGENEITY_FAMILIES = (
-    "none",
-    "grouped",
-    "segment_effects",
-    "random_coefficients",
-)
-
-_LEGACY_SPEC_FIELDS = (
-    "general",
-    "order",
-    "calendar",
-    "event",
-    "interaction",
-    "heterogeneity",
-)
 _TEMPORAL_CONFIG_FIELDS = (
     "time_col",
     "frequency",
@@ -872,57 +845,19 @@ _TEMPORAL_CONFIG_FIELDS = (
     "harmonics",
     "reference_levels",
 )
-_TEMPORAL_SPEC_FIELDS = _LEGACY_SPEC_FIELDS + _TEMPORAL_CONFIG_FIELDS
-_LEGACY_PHASE_INTERACTIONS = (
-    "distance_phase",
-    "road_class_phase",
-    "speed_limit_postgame",
-)
-_LEGACY_SEMANTIC_FIELDS = (
-    "general",
-    "calendar",
-    "event",
-    "interaction",
-    "heterogeneity",
-)
-_LEGACY_SPEC_FAMILIES = (
-    ("general", GENERAL_FAMILIES),
-    ("calendar", CALENDAR_FAMILIES),
-    ("event", EVENT_FAMILIES),
-    ("interaction", INTERACTION_FAMILIES),
-    ("heterogeneity", HETEROGENEITY_FAMILIES),
-)
-_DEFAULT_TEMPORAL_CONFIG_PAYLOAD = {
-    "time_col": "timestamp",
-    "frequency": "hourly",
-    "time_unit": "hours",
-    "time_zone": "UTC",
-    "reference_origin": "1970-01-01T00:00:00+00:00",
-    "trend": "none",
-    "cyclic": [],
-    "harmonics": [],
-    "reference_levels": {},
-}
 
 
 @dataclass(frozen=True)
 class TemporalSpec(_SpecBase):
-    """Immutable shared temporal specification.
+    """Immutable canonical general-temporal configuration.
 
-    The first six fields retain the legacy temporal search API, including its
-    positional constructor and defaults.  The remaining fields configure the
-    deterministic spatial-temporal feature contract.  Both APIs use this one
-    class; :mod:`metacountregressor.temporal_design` re-exports it.
+    This class describes the general temporal component only: time axis,
+    frequency, time zone, reference origin, trend and cyclic/harmonic forms.
+    Event-relative effects live in :class:`EventSpec`; spatial structure lives
+    in :class:`SpatialSpec`; :class:`SpatialTemporalSpec` composes them.
+    Legacy search-decision fields are intentionally not part of this class.
     """
 
-    # Legacy search-decision fields (preserved public API and defaults).
-    general: str = "fourier"
-    order: int = 1
-    calendar: str = "weekday"
-    event: str = "phases"
-    interaction: str = "none"
-    heterogeneity: str = "none"
-    # Shared deterministic temporal configuration fields.
     time_col: str = "timestamp"
     frequency: Any = "hourly"
     time_unit: str = "hours"
@@ -934,16 +869,10 @@ class TemporalSpec(_SpecBase):
     reference_levels: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
-    _FIELDS: ClassVar[tuple[str, ...]] = _TEMPORAL_SPEC_FIELDS
-    _SCHEMA: ClassVar[str] = "temporal_spec_v1"
+    _FIELDS: ClassVar[tuple[str, ...]] = _TEMPORAL_CONFIG_FIELDS
+    _SCHEMA: ClassVar[str] = "temporal_configuration_spec_v1"
 
     def __post_init__(self) -> None:
-        if isinstance(self.order, bool) or not isinstance(
-            self.order, numbers.Integral
-        ):
-            raise ValueError("order must be an integer in 1..3")
-        object.__setattr__(self, "order", int(self.order))
-
         time_col = _check_non_empty_str(self.time_col, "time_col")
         time_unit = _normalise_time_unit(self.time_unit)
         frequency = _normalise_frequency_value(self.frequency, time_unit)
@@ -989,26 +918,9 @@ class TemporalSpec(_SpecBase):
         object.__setattr__(self, "reference_levels", reference_levels)
         self.validate()
 
-    def _validate_legacy_fields(self) -> None:
-        for name, allowed in _LEGACY_SPEC_FAMILIES:
-            value = getattr(self, name)
-            if value not in allowed:
-                raise ValueError(
-                    f"{name} must be one of {list(allowed)}; got {value!r}"
-                )
-        if not 1 <= self.order <= 3:
-            raise ValueError("order must be 1..3")
-        if (
-            self.interaction in _LEGACY_PHASE_INTERACTIONS
-            and self.event != "phases"
-        ):
-            raise ValueError(
-                f"{self.interaction} requires event='phases'; got {self.event!r}"
-            )
-        if self.interaction == "lanes_clock" and self.general != "fourier":
-            raise ValueError("lanes_clock requires general='fourier'")
+    def validate(self) -> None:
+        """Validate the general temporal configuration."""
 
-    def _validate_config_fields(self) -> None:
         _check_non_empty_str(self.time_col, "time_col")
         time_unit = _normalise_time_unit(self.time_unit)
         _seconds, calendar = _parse_frequency(self.frequency, time_unit)
@@ -1036,76 +948,6 @@ class TemporalSpec(_SpecBase):
         _normalise_time_zone(self.time_zone)
         _normalise_reference_origin(self.reference_origin)
 
-    def validate(self) -> None:
-        """Validate legacy search fields and shared temporal configuration."""
-
-        self._validate_legacy_fields()
-        self._validate_config_fields()
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return legacy fields, plus configuration fields when non-default."""
-
-        payload = {
-            name: getattr(self, name) for name in _LEGACY_SPEC_FIELDS
-        }
-        config_payload = {
-            "time_col": self.time_col,
-            "frequency": self.frequency,
-            "time_unit": self.time_unit,
-            "time_zone": self.time_zone,
-            "reference_origin": self.reference_origin,
-            "trend": self.trend,
-            "cyclic": _json_safe(self.cyclic),
-            "harmonics": [_json_safe(term.to_dict()) for term in self.harmonics],
-            "reference_levels": _json_safe(self.reference_levels),
-        }
-        if config_payload != _DEFAULT_TEMPORAL_CONFIG_PAYLOAD:
-            payload.update(config_payload)
-        return payload
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> "TemporalSpec":
-        if not isinstance(payload, Mapping):
-            raise TypeError("TemporalSpec payload must be a mapping")
-        unknown = sorted(set(payload) - set(_TEMPORAL_SPEC_FIELDS))
-        if unknown:
-            raise ValueError(
-                f"Unknown TemporalSpec fields: {', '.join(unknown)}"
-            )
-        return cls(**dict(payload))
-
-    def canonical_payload(self) -> dict[str, Any]:
-        """Return the semantic payload; irrelevant order digits are removed.
-
-        Legacy specs keep the ``temporal_spec_v1`` payload unchanged.  The
-        spatial-temporal configuration is added only when it differs from the
-        legacy defaults so existing canonical hashes stay stable.
-        """
-
-        payload = {
-            "schema": "temporal_spec_v1",
-            "general": self.general,
-            "order": self.order if self.general == "fourier" else None,
-            "calendar": self.calendar,
-            "event": self.event,
-            "interaction": self.interaction,
-            "heterogeneity": self.heterogeneity,
-        }
-        config_payload = {
-            "time_col": self.time_col,
-            "frequency": self.frequency,
-            "time_unit": self.time_unit,
-            "time_zone": self.time_zone,
-            "reference_origin": self.reference_origin,
-            "trend": self.trend,
-            "cyclic": _json_safe(self.cyclic),
-            "harmonics": [_json_safe(term.to_dict()) for term in self.harmonics],
-            "reference_levels": _json_safe(self.reference_levels),
-        }
-        if config_payload != _DEFAULT_TEMPORAL_CONFIG_PAYLOAD:
-            payload["spatial_temporal"] = config_payload
-        return payload
-
     @property
     def frequency_seconds(self) -> Optional[float]:
         seconds, _calendar = _parse_frequency(self.frequency, self.time_unit)
@@ -1115,21 +957,6 @@ class TemporalSpec(_SpecBase):
     def is_calendar_frequency(self) -> bool:
         _seconds, calendar = _parse_frequency(self.frequency, self.time_unit)
         return calendar is not None
-
-    def complexity_key(self) -> tuple[int, int, str]:
-        active = sum(
-            getattr(self, name) != "none"
-            for name in _LEGACY_SEMANTIC_FIELDS
-        )
-        order = self.order if self.general == "fourier" else 0
-        return (int(active), int(order), self.canonical_json())
-
-    def group_names(self) -> tuple[str, ...]:
-        return tuple(
-            name
-            for name in _LEGACY_SEMANTIC_FIELDS
-            if getattr(self, name) != "none"
-        )
 
     def __hash__(self) -> int:
         return _SpecBase.__hash__(self)

@@ -262,6 +262,10 @@ __all__ = [
     "UnsupportedCapabilityError",
     "CAPABILITY_CONTRACT",
     "PR_A_CAPABILITIES",
+    # Explicit legacy-to-canonical temporal specification mapping
+    "legacy_to_canonical_spec",
+    "UnsupportedLegacySpecError",
+    "LEGACY_SPEC_MAPPING",
     # Separable temporal families and production temporal search
     "TemporalSpec",
     "TemporalBaseline",
@@ -568,6 +572,12 @@ _EXPORTS = {
         "spatial_temporal.specification", "CAPABILITY_CONTRACT"),
     "PR_A_CAPABILITIES": (
         "spatial_temporal.specification", "PR_A_CAPABILITIES"),
+    "legacy_to_canonical_spec": (
+        "temporal_spec_compat", "legacy_to_canonical_spec"),
+    "UnsupportedLegacySpecError": (
+        "temporal_spec_compat", "UnsupportedLegacySpecError"),
+    "LEGACY_SPEC_MAPPING": (
+        "temporal_spec_compat", "LEGACY_SPEC_MAPPING"),
     # Separable temporal families and production temporal search
     "TemporalSpec": ("temporal_families", "TemporalSpec"),
     "TemporalBaseline": ("temporal_families", "TemporalBaseline"),

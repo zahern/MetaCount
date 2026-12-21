@@ -670,14 +670,22 @@ def test_specification_import_and_creation_do_not_require_cmf():
     script = """
 import sys
 
-class BlockCMF:
+class BlockLegacyAndCMF:
     def find_spec(self, fullname, path=None, target=None):
         parts = fullname.split(".")
-        if "cmf_package" in parts or "cmf_hierarchy" in parts:
-            raise ImportError("blocked CMF import: " + fullname)
+        if (
+            "cmf_package" in parts
+            or "cmf_hierarchy" in parts
+            or "temporal_design" in parts
+            or "temporal_families" in parts
+            or "temporal_fitting" in parts
+            or "temporal_spec_compat" in parts
+        ):
+            raise ImportError("blocked legacy/CMF import: " + fullname)
         return None
 
-sys.meta_path.insert(0, BlockCMF())
+sys.meta_path.insert(0, BlockLegacyAndCMF())
+
 from metacountregressor.spatial_temporal import (
     EventSpec,
     HarmonicTerm,
@@ -705,7 +713,14 @@ spec = SpatialTemporalSpec(
 assert spec.required_capabilities()
 assert not any(
     name in sys.modules
-    for name in ("metacountregressor.cmf_package", "metacountregressor.cmf_hierarchy")
+    for name in (
+        "metacountregressor.cmf_package",
+        "metacountregressor.cmf_hierarchy",
+        "metacountregressor.temporal_design",
+        "metacountregressor.temporal_families",
+        "metacountregressor.temporal_fitting",
+        "metacountregressor.temporal_spec_compat",
+    )
 )
 print("ok")
 """
@@ -720,7 +735,7 @@ print("ok")
     assert completed.stdout.strip() == "ok"
 
 
-def test_legacy_public_temporal_entry_point_uses_the_same_class():
+def test_legacy_temporal_spec_public_api_is_unchanged_and_distinct():
     from metacountregressor.temporal_families import (
         TemporalSpec as LegacyTemporalSpec,
     )
@@ -728,10 +743,10 @@ def test_legacy_public_temporal_entry_point_uses_the_same_class():
         TemporalSpec as DesignTemporalSpec,
     )
 
-    # One class is the source of truth for both public import paths.
+    # Existing entry points still share the legacy class and schema.
     assert metacountregressor.TemporalSpec is LegacyTemporalSpec
     assert LegacyTemporalSpec is DesignTemporalSpec
-    assert DesignTemporalSpec is TemporalSpec
+    assert DesignTemporalSpec is not TemporalSpec
 
     legacy = LegacyTemporalSpec("none", calendar="none", event="none")
     assert legacy.canonical_hash()
@@ -748,10 +763,10 @@ def test_legacy_public_temporal_entry_point_uses_the_same_class():
         "heterogeneity": "none",
     }
     assert legacy.to_dict() == legacy_payload
-    assert TemporalSpec.from_dict(legacy_payload) == legacy
+    assert LegacyTemporalSpec.from_dict(legacy_payload) == legacy
 
-    # The same class accepts the new spatial-temporal configuration fields.
-    unified = TemporalSpec(
+    # The canonical class describes general temporal configuration only.
+    canonical = TemporalSpec(
         time_col="stamp",
         frequency="15min",
         time_unit="minutes",
@@ -762,18 +777,295 @@ def test_legacy_public_temporal_entry_point_uses_the_same_class():
         harmonics=(HarmonicTerm(24.0, 2),),
         reference_levels={"weekday": 0},
     )
-    assert unified.general == "fourier"
-    assert unified.event == "phases"
-    assert unified.time_col == "stamp"
-    assert unified.trend == "quadratic"
-    assert unified.frequency_seconds == 900.0
-    assert unified.is_calendar_frequency is False
-    assert TemporalSpec.from_dict(unified.to_dict()) == unified
-    assert unified.fingerprint() == unified.canonical_hash()
-    assert json.loads(unified.canonical_json())["spatial_temporal"]["trend"] == "quadratic"
+    for field_name in (
+        "general",
+        "order",
+        "calendar",
+        "event",
+        "interaction",
+        "heterogeneity",
+    ):
+        assert not hasattr(canonical, field_name)
+        with pytest.raises(TypeError):
+            TemporalSpec(**{field_name: "none"})  # type: ignore[arg-type]
+    assert canonical.time_col == "stamp"
+    assert canonical.trend == "quadratic"
+    assert canonical.frequency_seconds == 900.0
+    assert canonical.is_calendar_frequency is False
+    assert TemporalSpec.from_dict(canonical.to_dict()) == canonical
+    assert json.loads(canonical.canonical_json())["schema"] == (
+        "temporal_configuration_spec_v1"
+    )
+    with pytest.raises(SpecificationError, match="Unknown TemporalSpec fields"):
+        TemporalSpec.from_dict(legacy_payload)
 
-    # Top-level new names are available and share the same class.
-    assert metacountregressor.TemporalSpec is TemporalSpec
+    # Top-level canonical names are available and share the same classes.
     assert metacountregressor.SpatialTemporalSpec is SpatialTemporalSpec
     assert metacountregressor.SpatialSpec is SpatialSpec
     assert metacountregressor.EventSpec is EventSpec
+    assert metacountregressor.legacy_to_canonical_spec is (
+        __import__(
+            "metacountregressor.temporal_spec_compat",
+            fromlist=["legacy_to_canonical_spec"],
+        ).legacy_to_canonical_spec
+    )
+
+
+def test_explicit_legacy_mapping_table_documents_every_legacy_family():
+    from metacountregressor.temporal_spec_compat import LEGACY_SPEC_MAPPING
+
+    assert set(LEGACY_SPEC_MAPPING) == {
+        "general",
+        "calendar",
+        "event",
+        "interaction",
+        "heterogeneity",
+    }
+    assert set(LEGACY_SPEC_MAPPING["general"]) == {
+        "none",
+        "hour_dummies",
+        "fourier",
+    }
+    assert set(LEGACY_SPEC_MAPPING["event"]) == {
+        "none",
+        "phases",
+        "relative_linear",
+        "piecewise",
+    }
+    assert set(LEGACY_SPEC_MAPPING["heterogeneity"]) == {
+        "none",
+        "grouped",
+        "segment_effects",
+        "random_coefficients",
+    }
+    assert "Unsupported" in LEGACY_SPEC_MAPPING["event"]["piecewise"]
+    assert "Unsupported" in LEGACY_SPEC_MAPPING["heterogeneity"]["grouped"]
+
+
+def _mapped_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "unit_id": ["S1", "S1", "S1"],
+            "timestamp": pd.to_datetime(
+                [
+                    "2024-01-01 17:00:00+10:00",
+                    "2024-01-01 19:00:00+10:00",
+                    "2024-01-01 21:00:00+10:00",
+                ]
+            ),
+            "event_id": ["F1", "F1", "F1"],
+            "event_start": pd.to_datetime(
+                ["2024-01-01 18:00:00+10:00"] * 3
+            ),
+            "event_end": pd.to_datetime(
+                ["2024-01-01 20:00:00+10:00"] * 3
+            ),
+            "stadium_distance": [100.0, 120.0, 80.0],
+            "lanes": [2.0, 4.0, 2.0],
+            "road_class": ["A", "B", "A"],
+            "speed_limit": [60.0, 50.0, 60.0],
+            "exposure": [1.0, 2.0, 1.5],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("legacy_kwargs", "expected_cyclic", "expected_harmonics", "event_expected"),
+    [
+        (
+            {},
+            ("weekday",),
+            (HarmonicTerm(24.0, 1),),
+            True,
+        ),
+        (
+            {
+                "general": "hour_dummies",
+                "calendar": "none",
+                "event": "none",
+            },
+            ("hour_of_day",),
+            (),
+            False,
+        ),
+        (
+            {
+                "general": "fourier",
+                "order": 2,
+                "calendar": "none",
+                "event": "none",
+            },
+            (),
+            (HarmonicTerm(24.0, 2),),
+            False,
+        ),
+        (
+            {
+                "general": "none",
+                "calendar": "weekday",
+                "event": "none",
+            },
+            ("weekday",),
+            (),
+            False,
+        ),
+    ],
+)
+def test_supported_general_and_calendar_legacy_modes_map_to_canonical(
+    legacy_kwargs, expected_cyclic, expected_harmonics, event_expected
+):
+    from metacountregressor.temporal_design import TemporalSpec as LegacyTemporalSpec
+    from metacountregressor.temporal_spec_compat import legacy_to_canonical_spec
+
+    legacy = LegacyTemporalSpec(**legacy_kwargs)
+    spec = legacy_to_canonical_spec(
+        legacy,
+        time_zone="Australia/Brisbane",
+        reference_origin="2024-01-01T00:00:00+10:00",
+        exposure_col="exposure",
+    )
+    assert isinstance(spec, SpatialTemporalSpec)
+    assert isinstance(spec.temporal, TemporalSpec)
+    assert spec.temporal.cyclic == expected_cyclic
+    assert spec.temporal.harmonics == expected_harmonics
+    assert (spec.event is not None) is event_expected
+    if event_expected:
+        assert [window.name for window in spec.event.windows] == [
+            "pre",
+            "during",
+            "post",
+        ]
+        assert spec.event.window_unit == "hours"
+    assert spec.spatial.fixed_effects == ()
+    assert spec.interactions == ()
+    assert spec.exposure_col == "exposure"
+    spec.validate(_mapped_frame())
+    assert spec.validate_capabilities(PR_A_CAPABILITIES) is None
+
+
+@pytest.mark.parametrize(
+    ("interaction", "expected_spatial", "expected_interactions", "legacy_kwargs"),
+    [
+        (
+            "distance_phase",
+            ("stadium_distance",),
+            (
+                InteractionTerm("stadium_distance", "pre"),
+                InteractionTerm("stadium_distance", "post"),
+            ),
+            {"general": "none", "calendar": "none"},
+        ),
+        (
+            "lanes_clock",
+            ("lanes",),
+            (InteractionTerm("lanes", "harmonic"),),
+            {"general": "fourier", "order": 2, "calendar": "none", "event": "none"},
+        ),
+        (
+            "road_class_phase",
+            ("road_class",),
+            (
+                InteractionTerm("road_class", "pre"),
+                InteractionTerm("road_class", "post"),
+            ),
+            {"general": "none", "calendar": "none"},
+        ),
+        (
+            "speed_limit_postgame",
+            ("speed_limit",),
+            (InteractionTerm("speed_limit", "post"),),
+            {"general": "none", "calendar": "none"},
+        ),
+    ],
+)
+def test_legacy_interactions_map_to_canonical_spatial_temporal_terms(
+    interaction, expected_spatial, expected_interactions, legacy_kwargs
+):
+    from metacountregressor.temporal_design import TemporalSpec as LegacyTemporalSpec
+    from metacountregressor.temporal_spec_compat import legacy_to_canonical_spec
+
+    legacy = LegacyTemporalSpec(interaction=interaction, **legacy_kwargs)
+    spec = legacy_to_canonical_spec(legacy, exposure_col="exposure")
+    assert spec.spatial.fixed_effects == expected_spatial
+    assert spec.interactions == expected_interactions
+    assert INTERACTIONS in spec.required_capabilities()
+    spec.validate(_mapped_frame())
+
+
+def test_legacy_mapping_preserves_existing_spatial_spec_and_adds_missing_terms():
+    from metacountregressor.temporal_design import TemporalSpec as LegacyTemporalSpec
+    from metacountregressor.temporal_spec_compat import legacy_to_canonical_spec
+
+    spatial = SpatialSpec(
+        unit_col="segment_id",
+        fixed_effects=("lanes",),
+        categorical_terms=(),
+    )
+    legacy = LegacyTemporalSpec(
+        general="none",
+        calendar="none",
+        interaction="speed_limit_postgame",
+        heterogeneity="none",
+    )
+    spec = legacy_to_canonical_spec(legacy, spatial=spatial)
+    assert spec.spatial.unit_col == "segment_id"
+    assert spec.spatial.fixed_effects == ("lanes", "speed_limit")
+    assert spec.interactions == (InteractionTerm("speed_limit", "post"),)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("event", "relative_linear"),
+        ("event", "piecewise"),
+        ("heterogeneity", "grouped"),
+        ("heterogeneity", "segment_effects"),
+        ("heterogeneity", "random_coefficients"),
+    ],
+)
+def test_unsupported_legacy_modes_raise_explicit_errors(field_name, value):
+    from metacountregressor.temporal_design import TemporalSpec as LegacyTemporalSpec
+    from metacountregressor.temporal_spec_compat import (
+        UnsupportedLegacySpecError,
+        legacy_to_canonical_spec,
+    )
+
+    legacy = LegacyTemporalSpec(**{field_name: value})
+    with pytest.raises(UnsupportedLegacySpecError) as exc_info:
+        legacy_to_canonical_spec(legacy)
+    message = str(exc_info.value)
+    assert field_name in message
+    assert repr(value) in message
+    assert "cannot be mapped" in message
+
+
+def test_mapping_rejects_non_legacy_input_and_invalid_spatial_input():
+    from metacountregressor.temporal_design import TemporalSpec as LegacyTemporalSpec
+    from metacountregressor.temporal_spec_compat import legacy_to_canonical_spec
+
+    with pytest.raises(TypeError, match="legacy_spec must be"):
+        legacy_to_canonical_spec(TemporalSpec())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="spatial must be"):
+        legacy_to_canonical_spec(
+            LegacyTemporalSpec(), spatial="segment_id"  # type: ignore[arg-type]
+        )
+
+
+def test_different_canonical_specs_have_distinct_fingerprints():
+    specs = [
+        SpatialTemporalSpec(),
+        SpatialTemporalSpec(temporal=TemporalSpec(trend="linear")),
+        SpatialTemporalSpec(temporal=TemporalSpec(cyclic=("weekday",))),
+        SpatialTemporalSpec(
+            temporal=TemporalSpec(harmonics=(HarmonicTerm(24.0),))
+        ),
+        SpatialTemporalSpec(spatial=SpatialSpec(fixed_effects=("lanes",))),
+        SpatialTemporalSpec(event=EventSpec()),
+        SpatialTemporalSpec(
+            spatial=SpatialSpec(fixed_effects=("lanes",)),
+            event=EventSpec(),
+            interactions=(InteractionTerm("lanes", "pre"),),
+        ),
+    ]
+    assert len({spec.fingerprint() for spec in specs}) == len(specs)
+    assert len({spec.canonical_json() for spec in specs}) == len(specs)

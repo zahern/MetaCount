@@ -17,25 +17,6 @@ import numpy as np
 import pandas as pd
 
 try:
-    from .spatial_temporal.specification import (
-        CALENDAR_FAMILIES,
-        EVENT_FAMILIES,
-        GENERAL_FAMILIES,
-        HETEROGENEITY_FAMILIES,
-        INTERACTION_FAMILIES,
-        TemporalSpec,
-    )
-except ImportError:  # flat module imports
-    from spatial_temporal.specification import (
-        CALENDAR_FAMILIES,
-        EVENT_FAMILIES,
-        GENERAL_FAMILIES,
-        HETEROGENEITY_FAMILIES,
-        INTERACTION_FAMILIES,
-        TemporalSpec,
-    )
-
-try:
     from .temporal_validation import (
         TemporalFeatureProvenance,
         TemporalLeakageError,
@@ -72,12 +53,73 @@ __all__ = [
 ]
 
 
+GENERAL_FAMILIES = ("none", "hour_dummies", "fourier")
+
+
+CALENDAR_FAMILIES = ("none", "weekday")
+
+
+EVENT_FAMILIES = ("none", "phases", "relative_linear", "piecewise")
+
+
+INTERACTION_FAMILIES = (
+    "none",
+    "distance_phase",
+    "lanes_clock",
+    "road_class_phase",
+    "speed_limit_postgame",
+)
+
+
+HETEROGENEITY_FAMILIES = (
+    "none",
+    "grouped",
+    "segment_effects",
+    "random_coefficients",
+)
+
+
+_SPEC_FIELDS = (
+    "general",
+    "order",
+    "calendar",
+    "event",
+    "interaction",
+    "heterogeneity",
+)
+
+
+_PHASE_INTERACTIONS = (
+    "distance_phase",
+    "road_class_phase",
+    "speed_limit_postgame",
+)
+
+
 _INTERACTION_PARENT_GROUPS = {
     "distance_phase": ("event",),
     "lanes_clock": ("general",),
     "road_class_phase": ("event",),
     "speed_limit_postgame": ("event",),
 }
+
+
+_SEMANTIC_FIELDS = (
+    "general",
+    "calendar",
+    "event",
+    "interaction",
+    "heterogeneity",
+)
+
+
+_SPEC_FAMILIES = (
+    ("general", GENERAL_FAMILIES),
+    ("calendar", CALENDAR_FAMILIES),
+    ("event", EVENT_FAMILIES),
+    ("interaction", INTERACTION_FAMILIES),
+    ("heterogeneity", HETEROGENEITY_FAMILIES),
+)
 
 
 _PHASE_TERMS = (("pre", "pre_game"), ("post", "post_game"))
@@ -127,6 +169,100 @@ def _stable_hash(payload: Any) -> str:
         allow_nan=False,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class TemporalSpec:
+    """Legacy serialisable temporal search decision.
+
+    ``general`` controls clock time, ``calendar`` controls weekday, ``event``
+    controls fixture-relative time, ``interaction`` controls a phase/time
+    interaction, and ``heterogeneity`` controls how the selected temporal terms
+    enter the count model.
+
+    This class is retained for the existing temporal-family public API.  New
+    spatial-temporal code must use
+    :class:`metacountregressor.spatial_temporal.TemporalSpec`.  Use
+    :func:`metacountregressor.temporal_spec_compat.legacy_to_canonical_spec` to
+    map supported legacy decisions to the canonical specification.
+    """
+
+    general: str = "fourier"
+    order: int = 1
+    calendar: str = "weekday"
+    event: str = "phases"
+    interaction: str = "none"
+    heterogeneity: str = "none"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.order, bool) or not isinstance(
+            self.order, (int, np.integer)
+        ):
+            raise ValueError("order must be an integer in 1..3")
+        object.__setattr__(self, "order", int(self.order))
+        self.validate()
+
+    def validate(self) -> None:
+        for name, allowed in _SPEC_FAMILIES:
+            value = getattr(self, name)
+            if value not in allowed:
+                raise ValueError(
+                    f"{name} must be one of {list(allowed)}; got {value!r}"
+                )
+        if not 1 <= self.order <= 3:
+            raise ValueError("order must be 1..3")
+        if self.interaction in _PHASE_INTERACTIONS and self.event != "phases":
+            raise ValueError(
+                f"{self.interaction} requires event='phases'; got {self.event!r}"
+            )
+        if self.interaction == "lanes_clock" and self.general != "fourier":
+            raise ValueError("lanes_clock requires general='fourier'")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in _SPEC_FIELDS}
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "TemporalSpec":
+        if not isinstance(payload, Mapping):
+            raise TypeError("TemporalSpec payload must be a mapping")
+        unknown = sorted(set(payload) - set(_SPEC_FIELDS))
+        if unknown:
+            raise ValueError(f"Unknown TemporalSpec fields: {', '.join(unknown)}")
+        return cls(**dict(payload))
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Return the semantic payload; irrelevant order digits are removed."""
+        return {
+            "schema": "temporal_spec_v1",
+            "general": self.general,
+            "order": self.order if self.general == "fourier" else None,
+            "calendar": self.calendar,
+            "event": self.event,
+            "interaction": self.interaction,
+            "heterogeneity": self.heterogeneity,
+        }
+
+    def canonical_json(self) -> str:
+        return json.dumps(
+            self.canonical_payload(), sort_keys=True, separators=(",", ":")
+        )
+
+    def canonical_hash(self) -> str:
+        return _stable_hash(self.canonical_payload())
+
+    def complexity_key(self) -> tuple[int, int, str]:
+        active = sum(
+            getattr(self, name) != "none" for name in _SEMANTIC_FIELDS
+        )
+        order = self.order if self.general == "fourier" else 0
+        return (int(active), int(order), self.canonical_json())
+
+    def group_names(self) -> tuple[str, ...]:
+        return tuple(
+            name
+            for name in _SEMANTIC_FIELDS
+            if getattr(self, name) != "none"
+        )
 
 
 @dataclass(frozen=True)
