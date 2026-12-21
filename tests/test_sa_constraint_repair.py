@@ -571,3 +571,24 @@ def test_sa_repair_unrelated_hard_mutex_member_does_not_block_support():
     assert ev.build_spec(repaired) is not None
     assert repaired[3] == 5
     assert any(r in (2, 3, 4) for r in repaired[:4])
+
+
+
+def test_sa_repair_mutex_prefers_mandatory_heredity_parent_over_support():
+    ev = _simple_evaluator(
+        {"B": [1, 2, 5], "C": [0, 1, 3, 5], "D": [0, 1, 2, 3, 5]},
+        force_include=["B"],
+        heredity=[("B", "D")],
+        mutex=[("C", "D")],
+    )
+    ev.allowed_roles["B"] = [1, 2, 5]
+    ev.allowed_roles["C"] = [0, 1, 3, 5]
+    ev.allowed_roles["D"] = [0, 1, 2, 3, 5]
+    sa = AdvancedSimulatedAnnealing(ev, dimension=2 * 3 + 1, max_iter=1)
+    solution = np.array([5, 3, 2, 0, 0, 0, 0], dtype=int)
+
+    repaired = sa.repair(solution.copy())
+
+    assert sa.is_feasible(repaired)
+    assert ev.build_spec(repaired) is not None
+    assert repaired[0] != 0 and repaired[1] == 0 and repaired[2] != 0

@@ -119,18 +119,18 @@ def _count_mutex_violations(roles, vars_list, mutex_groups):
 
 
 def _repair_mutex(roles, vars_list, mutex_groups, rng=None, allowed_roles=None,
-                  keep_indices=None, requires=None):
+                  keep_indices=None, requires=None, priority_indices=None):
     """Force at most one active variable per mutual-exclusion group.
 
-    Variables that must stay active (protected nonzero-only roles, then
-    ``keep_indices``) take precedence when choosing the survivor.  Within a
-    keep class, a variable whose heredity ancestry requires another member of
-    the same group is avoided because it cannot remain active under the
-    mutex constraint.
+    Survivors are chosen in priority order: variables whose role 0 is not
+    allowed, then ``priority_indices`` (mandatory heredity closure/min-active
+    keeps), then soft ``keep_indices``.  Within a tier, a variable whose
+    heredity ancestry requires another member of the same group is avoided.
     """
     if rng is None:
         rng = np.random
     keep_set = {int(i) for i in (keep_indices or ())}
+    priority_set = {int(i) for i in (priority_indices or ())}
 
     def _requires_group_member(idx, group):
         if not requires:
@@ -160,9 +160,12 @@ def _repair_mutex(roles, vars_list, mutex_groups, rng=None, allowed_roles=None,
                 i for i in active
                 if 0 not in allowed_roles.get(vars_list[i], [0])
             ]
+        priority_kept = [i for i in active if i in priority_set]
         soft_kept = [i for i in active if i in keep_set]
         if hard_protected:
             pool = hard_protected
+        elif priority_kept:
+            pool = priority_kept
         elif soft_kept:
             pool = soft_kept
         else:
@@ -196,7 +199,8 @@ def _count_heredity_violations(roles, vars_list, requires):
 
 
 def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
-                           keep_indices=None, mutex_groups=None):
+                           keep_indices=None, mutex_groups=None,
+                           priority_indices=None):
     """Repair strong heredity and return ``(roles, required_indices)``.
 
     Active children that are protected (role 0 is not allowed) or explicitly
@@ -210,6 +214,10 @@ def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
     index = {var: i for i, var in enumerate(vars_list)}
     keep_set = {
         int(i) for i in (keep_indices or ())
+        if 0 <= int(i) < len(vars_list)
+    }
+    priority_set = {
+        int(i) for i in (priority_indices or ())
         if 0 <= int(i) < len(vars_list)
     }
     if allowed_roles:
@@ -256,7 +264,10 @@ def _repair_heredity_state(roles, vars_list, requires, allowed_roles=None,
                         or v in names
                     ):
                         continue
-                    if 0 not in allowed_roles.get(v, [0]):
+                    if (
+                        0 not in allowed_roles.get(v, [0])
+                        or k in priority_set
+                    ):
                         return True
             return False
 
@@ -600,12 +611,36 @@ class AdvancedSimulatedAnnealing:
                         stack.append(pidx)
             return closure
 
+        def _mandatory_indices():
+            roots = {
+                i for i in range(D)
+                if int(roles[i]) != 0
+                and (
+                    0 not in allowed_effective[var_names[i]]
+                    or i in min_keep
+                )
+            }
+            mandatory = set()
+            stack = list(roots)
+            while stack:
+                i = stack.pop()
+                if i in mandatory:
+                    continue
+                mandatory.add(i)
+                if requires:
+                    for parent in requires.get(var_names[i], ()) or ():
+                        pidx = var_index.get(parent)
+                        if pidx is not None and pidx not in mandatory:
+                            stack.append(pidx)
+            return mandatory
+
         def _closure_mutex_conflict(idx):
             if not mutex:
                 return False
             closure = _heredity_closure(idx)
             names = {var_names[idx]}
             names.update(var_names[j] for j in closure)
+            mandatory = _mandatory_indices()
             for group in mutex:
                 group_set = set(group)
                 if not (names & group_set):
@@ -621,6 +656,7 @@ class AdvancedSimulatedAnnealing:
                         continue
                     if (
                         k in min_keep
+                        or k in mandatory
                         or 0 not in allowed_effective[v]
                     ):
                         return True
@@ -737,6 +773,7 @@ class AdvancedSimulatedAnnealing:
                     allowed_roles=allowed_effective,
                     keep_indices=extra_keep | min_keep,
                     mutex_groups=mutex,
+                    priority_indices=_mandatory_indices(),
                 )
             else:
                 needed = {
@@ -758,6 +795,7 @@ class AdvancedSimulatedAnnealing:
                     allowed_roles=allowed_effective,
                     keep_indices=needed | extra_keep | min_keep,
                     requires=requires,
+                    priority_indices=_mandatory_indices() | min_keep,
                 )
             if tuple(int(r) for r in roles) != step_before:
                 iteration_changed = True
