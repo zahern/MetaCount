@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Hashable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -56,9 +56,25 @@ except ImportError:  # flat module imports
     from validation import ValidationFolds, make_folds
 
 try:
-    from .temporal_validation import validate_temporal_features
+    from .temporal_validation import (
+        TemporalFeatureProvenance,
+        normalise_feature_provenance,
+        validate_temporal_features,
+    )
 except ImportError:  # flat module imports
-    from temporal_validation import validate_temporal_features
+    from temporal_validation import (
+        TemporalFeatureProvenance,
+        normalise_feature_provenance,
+        validate_temporal_features,
+    )
+
+try:
+    from ._version import __version__ as _SOFTWARE_VERSION
+except ImportError:  # flat module imports
+    try:
+        from _version import __version__ as _SOFTWARE_VERSION
+    except ImportError:  # pragma: no cover
+        _SOFTWARE_VERSION = "unknown"
 
 __all__ = [
     "TemporalFittedModel",
@@ -78,6 +94,8 @@ _COUNT_FAMILIES = ("poisson", "nb", "nb1")
 
 
 _NB_FAMILIES = ("nb", "nb1")
+
+_UNSET = object()
 
 
 @dataclass
@@ -391,6 +409,91 @@ def _frame_fingerprint(
     )
     digest.update(hashed_rows.tobytes())
     return digest.hexdigest()
+
+
+def _cache_identity_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, (str, int, float, bool, pd.Timestamp, np.datetime64)):
+        return _json_safe(value)
+    if isinstance(value, np.generic):
+        return _json_safe(value)
+    if isinstance(value, (pd.Series, pd.Index)):
+        values = _json_safe(value.tolist())
+        return {
+            "length": int(len(value)),
+            "value_hash": _stable_hash(values),
+        }
+    safe = _json_safe(value)
+    if isinstance(safe, (list, tuple)) and len(safe) <= 16:
+        return list(safe)
+    return {"value_hash": _stable_hash(safe)}
+
+
+def _slice_temporal_field(
+    value: Any, positions: np.ndarray, n_total: int
+) -> Any:
+    if value is None or isinstance(value, (str, bytes)):
+        return value
+    if isinstance(value, pd.Series):
+        if len(value) == n_total:
+            return value.iloc[positions].reset_index(drop=True)
+        return value
+    if isinstance(value, pd.Index):
+        if len(value) == n_total:
+            return value.take(positions)
+        return value
+    if isinstance(value, np.ndarray):
+        if value.ndim > 0 and value.shape[0] == n_total:
+            return value[positions]
+        return value
+    if isinstance(value, (list, tuple)):
+        if len(value) == n_total:
+            return [value[int(index)] for index in positions]
+        return value
+    return value
+
+
+def _slice_feature_provenance(
+    provenance: Any, positions: np.ndarray, n_total: int
+) -> Any:
+    if provenance is None:
+        return None
+    records = normalise_feature_provenance(provenance)
+    if not records:
+        return provenance
+    sliced: list[TemporalFeatureProvenance] = []
+    for record in records:
+        sliced.append(
+            TemporalFeatureProvenance(
+                feature_name=record.feature_name,
+                observation_time=_slice_temporal_field(
+                    record.observation_time, positions, n_total
+                ),
+                available_at=_slice_temporal_field(
+                    record.available_at, positions, n_total
+                ),
+                forecast_issue_time=_slice_temporal_field(
+                    record.forecast_issue_time, positions, n_total
+                ),
+                source_type=record.source_type,
+            )
+        )
+    if isinstance(provenance, TemporalFeatureProvenance):
+        return sliced[0]
+    return sliced
+
+
+def _validation_subset(
+    forecast_issue_time: Any,
+    feature_provenance: Any,
+    positions: np.ndarray,
+    n_total: int,
+) -> tuple[Any, Any]:
+    return (
+        _slice_temporal_field(forecast_issue_time, positions, n_total),
+        _slice_feature_provenance(feature_provenance, positions, n_total),
+    )
 
 
 def _warm_context_payload(
@@ -738,6 +841,9 @@ def _fit_outcome_on_train(
     role: str,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
+    forecast_horizon: Any = None,
+    test_forecast_issue_time: Any = _UNSET,
+    test_feature_provenance: Any = _UNSET,
 ) -> _OutcomeFitResult:
     spec.validate()
     if family not in _COUNT_FAMILIES:
@@ -778,14 +884,59 @@ def _fit_outcome_on_train(
         group_id_col=group_id_col,
     )
     warm_context = _stable_hash(warm_payload)
-    cache_payload = {
-        **warm_payload,
-        "spec": spec.canonical_payload(),
-        "test_fingerprint": (
-            _frame_fingerprint(test_frame, list(test_frame.columns))
-            if test_frame is not None
-            else "full-fit"
+    design_signature = design.signature()
+    provenance_metadata = design.metadata.get("feature_provenance")
+    test_fingerprint = (
+        _frame_fingerprint(test_frame, list(test_frame.columns))
+        if test_frame is not None
+        else "full-fit"
+    )
+    if fixture_col in train_frame.columns:
+        train_fixtures = sorted(
+            {
+                str(value)
+                for value in train_frame[fixture_col].dropna().unique().tolist()
+            }
+        )
+    else:
+        train_fixtures = []
+    training_partition = {
+        "n_rows": int(len(train_frame)),
+        "fixture_ids": train_fixtures,
+        "fingerprint": _stable_hash(
+            [str(label) for label in train_frame.index.tolist()]
         ),
+    }
+    # ``information_snapshot`` fingerprints the validation/forecast frame
+    # supplied with this fit.  Provenance metadata has a separate fingerprint
+    # so changed feature availability always produces a distinct cache entry.
+    cache_identity = {
+        "model_specification": spec.canonical_payload(),
+        "training_data_fingerprint": train_fingerprint,
+        "training_partition": training_partition,
+        "feature_transformation": {
+            "design_config": design_config.to_dict(),
+            "design_signature": design_signature,
+        },
+        "feature_provenance": (
+            _stable_hash(provenance_metadata)
+            if provenance_metadata is not None
+            else None
+        ),
+        "forecast_issue_time": _cache_identity_value(forecast_issue_time),
+        "forecast_horizon": _cache_identity_value(forecast_horizon),
+        "likelihood_settings": {
+            "family": family,
+            "R": int(R),
+            "outcome": outcome_col,
+            "exposure": exposure_col or "none",
+        },
+        "software_version": _SOFTWARE_VERSION,
+        "information_snapshot": test_fingerprint,
+    }
+    cache_payload = {
+        "warm_context": warm_context,
+        "cache_identity": cache_identity,
         "role": role,
     }
     cache_key = _stable_hash(cache_payload)
@@ -846,7 +997,6 @@ def _fit_outcome_on_train(
                 row_id_col=_MODEL_ROOT,
                 R=R,
             )
-    design_signature = design.signature()
     model_hash = _stable_hash(
         {
             "spec": spec.canonical_payload(),
@@ -872,6 +1022,9 @@ def _fit_outcome_on_train(
         "role": role,
         "cache_key": cache_key,
         "warm_context": warm_context,
+        "cache_identity": cache_identity,
+        "forecast_issue_time": cache_identity["forecast_issue_time"],
+        "forecast_horizon": cache_identity["forecast_horizon"],
         "groups": groups_payload,
         "selected_groups": {
             name: list(members)
@@ -941,6 +1094,16 @@ def _fit_outcome_on_train(
             test_y, test_exposure = _validate_outcome_and_exposure(
                 test_frame, outcome_col, exposure_col, fork="predict"
             )
+            test_issue = (
+                forecast_issue_time
+                if test_forecast_issue_time is _UNSET
+                else test_forecast_issue_time
+            )
+            test_provenance = (
+                feature_provenance
+                if test_feature_provenance is _UNSET
+                else test_feature_provenance
+            )
             test_design = build_temporal_design(
                 test_frame,
                 spec,
@@ -948,8 +1111,8 @@ def _fit_outcome_on_train(
                 baseline=design.baseline,
                 drop_constant=False,
                 check_rank=False,
-                forecast_issue_time=forecast_issue_time,
-                feature_provenance=feature_provenance,
+                forecast_issue_time=test_issue,
+                feature_provenance=test_provenance,
                 required_features=tuple(base_terms),
             )
             prediction = _active_predict_from_state()(
@@ -1031,6 +1194,7 @@ class _FitContext:
     warm_start: bool
     forecast_issue_time: Any = None
     feature_provenance: Any = None
+    forecast_horizon: Any = None
 
     def fit(
         self,
@@ -1040,6 +1204,8 @@ class _FitContext:
         test_frame: Optional[pd.DataFrame] = None,
         fold_id: Optional[Hashable] = None,
         role: str,
+        test_forecast_issue_time: Any = _UNSET,
+        test_feature_provenance: Any = _UNSET,
     ) -> _OutcomeFitResult:
         return _fit_outcome_on_train(
             train_frame,
@@ -1061,6 +1227,9 @@ class _FitContext:
             role=role,
             forecast_issue_time=self.forecast_issue_time,
             feature_provenance=self.feature_provenance,
+            forecast_horizon=self.forecast_horizon,
+            test_forecast_issue_time=test_forecast_issue_time,
+            test_feature_provenance=test_feature_provenance,
         )
 
 
@@ -1256,6 +1425,7 @@ def fit_temporal_model(
     warm_start: bool = True,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
+    forecast_horizon: Any = None,
 ) -> TemporalFittedModel:
     """Fit one temporal specification with the production count likelihood.
 
@@ -1282,6 +1452,7 @@ def fit_temporal_model(
         warm_start=warm_start,
         forecast_issue_time=forecast_issue_time,
         feature_provenance=feature_provenance,
+        forecast_horizon=forecast_horizon,
     )
     record, state, design, _, _ = fit_context.fit(
         frame, spec=spec, role="full-fit"
@@ -1329,6 +1500,7 @@ def fit_temporal_search(
     expand_neighbours: bool = False,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
+    forecast_horizon: Any = None,
     _default_specs_fn: Optional[Callable[..., list[TemporalSpec]]] = None,
 ) -> TemporalSearchResult:
     """Compare temporal specifications with fixture-disjoint held-out data.
@@ -1425,6 +1597,9 @@ def fit_temporal_search(
         history=history,
         use_cache=use_cache,
         warm_start=warm_start,
+        forecast_issue_time=forecast_issue_time,
+        feature_provenance=feature_provenance,
+        forecast_horizon=forecast_horizon,
     )
 
     if specs is None:
@@ -1517,12 +1692,39 @@ def fit_temporal_search(
             test_frame = working.iloc[fold.test_positions].reset_index(drop=True)
             # Keep original labels in predictions for the caller.
             test_labels = original_index.take(fold.test_positions)
-            record, state, _, predictions, _ = fit_context.fit(
+            fold_context = fit_context
+            test_issue_time: Any = _UNSET
+            test_provenance: Any = _UNSET
+            if (
+                fit_context.forecast_issue_time is not None
+                or fit_context.feature_provenance is not None
+            ):
+                n_total = len(working)
+                train_issue, train_provenance = _validation_subset(
+                    fit_context.forecast_issue_time,
+                    fit_context.feature_provenance,
+                    np.asarray(fold.train_positions, dtype=int),
+                    n_total,
+                )
+                test_issue_time, test_provenance = _validation_subset(
+                    fit_context.forecast_issue_time,
+                    fit_context.feature_provenance,
+                    np.asarray(fold.test_positions, dtype=int),
+                    n_total,
+                )
+                fold_context = replace(
+                    fit_context,
+                    forecast_issue_time=train_issue,
+                    feature_provenance=train_provenance,
+                )
+            record, state, _, predictions, _ = fold_context.fit(
                 train_frame,
                 test_frame=test_frame,
                 spec=spec,
                 fold_id=fold.fold_id,
                 role="fold",
+                test_forecast_issue_time=test_issue_time,
+                test_feature_provenance=test_provenance,
             )
             if predictions is not None:
                 labelled = predictions.copy()

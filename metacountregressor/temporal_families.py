@@ -174,6 +174,7 @@ def fit_temporal_model(
     warm_start: bool = True,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
+    forecast_horizon: Any = None,
 ) -> TemporalFittedModel:
     """Fit one temporal specification with the production count likelihood.
 
@@ -197,6 +198,7 @@ def fit_temporal_model(
         warm_start=warm_start,
         forecast_issue_time=forecast_issue_time,
         feature_provenance=feature_provenance,
+        forecast_horizon=forecast_horizon,
     )
 
 
@@ -224,6 +226,7 @@ def fit_temporal_search(
     expand_neighbours: bool = False,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
+    forecast_horizon: Any = None,
 ) -> TemporalSearchResult:
     """Compare temporal specifications with fixture-disjoint held-out data.
 
@@ -265,5 +268,6 @@ def fit_temporal_search(
         expand_neighbours=expand_neighbours,
         forecast_issue_time=forecast_issue_time,
         feature_provenance=feature_provenance,
+        forecast_horizon=forecast_horizon,
         _default_specs_fn=default_temporal_specs,
     )

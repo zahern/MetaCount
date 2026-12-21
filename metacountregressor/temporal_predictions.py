@@ -45,6 +45,39 @@ def _coerce_fitted_model(
     )
 
 
+def _broadcast_export_column(
+    value: Any, n_rows: int, label: str
+) -> Any:
+    if isinstance(value, pd.Series):
+        if len(value) != n_rows:
+            raise ValueError(
+                f"{label} has length {len(value)}; expected {n_rows}"
+            )
+        return value.reset_index(drop=True).to_numpy()
+    if isinstance(value, pd.Index):
+        if len(value) != n_rows:
+            raise ValueError(
+                f"{label} has length {len(value)}; expected {n_rows}"
+            )
+        return value.to_numpy()
+    if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            return [value.item()] * n_rows
+        flat = value.reshape(-1)
+        if flat.size != n_rows:
+            raise ValueError(
+                f"{label} has length {flat.size}; expected {n_rows}"
+            )
+        return flat
+    if isinstance(value, (list, tuple)):
+        if len(value) != n_rows:
+            raise ValueError(
+                f"{label} has length {len(value)}; expected {n_rows}"
+            )
+        return list(value)
+    return [value] * n_rows
+
+
 def export_segment_bin_predictions(
     frame: pd.DataFrame,
     *,
@@ -58,6 +91,7 @@ def export_segment_bin_predictions(
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
     target_time: Any = None,
+    forecast_horizon: Any = None,
 ) -> pd.DataFrame:
     """Export segment-by-bin speeding and hard-braking predictions.
 
@@ -66,6 +100,9 @@ def export_segment_bin_predictions(
     Zero-exposure rows receive zero predictions; exposure is never used as a
     predictor.  When ``forecast_issue_time`` or ``feature_provenance`` is
     supplied, each model validates feature availability before prediction.
+    Supplying ``forecast_issue_time``, ``target_time`` or
+    ``forecast_horizon`` adds the corresponding forecast metadata columns to
+    the export; existing calls without these arguments keep the old columns.
     """
     speeding = _coerce_fitted_model(speeding_model, role="speeding")
     braking = _coerce_fitted_model(braking_model, role="braking")
@@ -79,6 +116,16 @@ def export_segment_bin_predictions(
             "speeding_model and braking_model must fit different outcome columns"
         )
     output = frame[[fixture_col, segment_col, bin_col]].reset_index(drop=True).copy()
+    metadata_columns = (
+        ("forecast_issue_time", forecast_issue_time),
+        ("forecast_target_time", target_time),
+        ("forecast_horizon", forecast_horizon),
+    )
+    for name, value in metadata_columns:
+        if value is not None:
+            output[name] = _broadcast_export_column(
+                value, len(frame), name
+            )
     speeding_mean = speeding.predict(
         frame,
         forecast_issue_time=forecast_issue_time,
@@ -503,6 +550,7 @@ def compare_temporal_model_surfaces(
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
     target_time: Any = None,
+    forecast_horizon: Any = None,
 ) -> dict[str, Any]:
     """Export fitted model pairs and compare their forecast decisions.
 
@@ -559,6 +607,7 @@ def compare_temporal_model_surfaces(
             forecast_issue_time=forecast_issue_time,
             feature_provenance=feature_provenance,
             target_time=target_time,
+            forecast_horizon=forecast_horizon,
         )
     return compare_temporal_forecast_surfaces(
         exported,
