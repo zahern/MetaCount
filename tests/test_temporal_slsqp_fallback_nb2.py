@@ -9,9 +9,10 @@ import contextlib
 import io
 
 import numpy as np
+import pandas as pd
 import pytest
+from scipy.stats import nbinom
 
-from test_temporal_families import _synthetic_panel
 import metacountregressor.experiment_package as experiment_package
 import metacountregressor.main_hpc as main_hpc
 from metacountregressor.temporal_families import (
@@ -21,10 +22,59 @@ from metacountregressor.temporal_families import (
 )
 from metacountregressor.nb_parameterization import nb2_dispersion
 
+ALPHA_TRUE = 0.6
+NB2_SEED = 20261222
+
+
+def make_nb2_panel(
+    n_fixtures: int = 12,
+    n_segments: int = 5,
+    n_bins: int = 24,
+) -> pd.DataFrame:
+    """Generate reproducible NB2 counts with Var(Y) = mu + alpha * mu^2."""
+    rng = np.random.default_rng(NB2_SEED)
+    records = []
+    fixtures = [f"F{i}" for i in range(n_fixtures)]
+    segments = [f"S{i}" for i in range(1, n_segments + 1)]
+    for fixture_index, fixture in enumerate(fixtures):
+        for segment_index, segment in enumerate(segments):
+            for bin_index in range(n_bins):
+                hour = (17.0 + bin_index * 0.25) % 24.0
+                relative_hour = -1.0 + bin_index * 0.25
+                records.append(
+                    {
+                        "fixture_id": fixture,
+                        "segment_id": segment,
+                        "bin": int(bin_index),
+                        "hour_of_day": float(hour),
+                        "weekday": int((fixture_index + bin_index) % 7),
+                        "relative_hour": float(relative_hour),
+                        "stadium_distance": float(1 + (bin_index % 6) * 0.5),
+                        "lanes": float(2 + (segment_index % 3)),
+                        "road_class": float(1 + (segment_index % 3)),
+                        "speed_limit": float(50 + 10 * (segment_index % 3)),
+                        "spatial_x": float(rng.normal()),
+                        "exposure": float(rng.uniform(0.8, 2.0)),
+                    }
+                )
+    panel = pd.DataFrame(records)
+    eta = (
+        0.3
+        + 0.25 * panel["spatial_x"]
+        + 0.2 * np.sin(2 * np.pi * panel["hour_of_day"] / 24.0)
+        + 0.1 * (panel["relative_hour"] >= 2.0)
+    )
+    mu = panel["exposure"].to_numpy() * np.exp(eta.to_numpy())
+    size = 1.0 / ALPHA_TRUE
+    probability = size / (size + mu)
+    panel["speeding"] = nbinom.rvs(
+        size, probability, random_state=rng
+    )
+    return panel
+
 
 def test_nb2_temporal_slsqp_recovers_dispersion_and_predictions(monkeypatch):
-    panel = _synthetic_panel(with_event_effect=True)
-    frame = panel[panel["fixture_id"].isin(["F0", "F1", "F2"])].reset_index(drop=True)
+    frame = make_nb2_panel()
     spec = TemporalSpec("fourier", order=1, calendar="none", event="none")
     kwargs = dict(
         exposure_col="exposure",
@@ -86,6 +136,14 @@ def test_nb2_temporal_slsqp_recovers_dispersion_and_predictions(monkeypatch):
     assert all("max iterations" in error.lower() for error in failures)
     assert checks == [(True, "raised"), (True, "raised"), (False, "ok")]
     assert len(successful) == 1
+    final_fit = successful[0]
+    final_result = final_fit["result"]
+    state = getattr(final_result, "state", None)
+    assert state is not None
+    assert bool(getattr(state, "success", False)) is True
+    assert int(getattr(state, "status", -1)) == 0
+    assert np.isfinite(float(getattr(state, "fun_val", np.nan)))
+    assert final_fit["optimization_trace"] is None  # SLSQP has no L-BFGS trace
     record = history.records[-1]
     assert record["fit_status"] == "ok"
     assert record["error"] is None
