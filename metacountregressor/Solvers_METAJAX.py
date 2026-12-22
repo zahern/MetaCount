@@ -1,23 +1,39 @@
 import numpy as np
 try:
     from .search_errors import (
+        InvalidSpecificationError,
         SearchFailureTracker,
         evaluate_safely,
         get_failure_tracker,
         expected_failure,
+        record_failure,
     )
 except ImportError:  # flat import (script run from inside the package dir)
     from search_errors import (
+        InvalidSpecificationError,
         SearchFailureTracker,
         evaluate_safely,
         get_failure_tracker,
         expected_failure,
+        record_failure,
     )
 try:
     import jax
 except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
     expected_failure(_jax_exc, context="loading JAX", dependency="jax")
     raise
+try:
+    from .search_fingerprint import (
+        SearchContext,
+        merge_search_diagnostics,
+        score_is_failed,
+    )
+except ImportError:  # flat import fallback
+    from search_fingerprint import (
+        SearchContext,
+        merge_search_diagnostics,
+        score_is_failed,
+    )
 import gc
 
 plt = None
@@ -392,8 +408,13 @@ class AdvancedSimulatedAnnealing:
                  restart_threshold=500, patience=400, tol=1e-6,
                  init_solution=None,
                  on_iteration=None,
-                 cache_clear_every=10):
+                 cache_clear_every=10,
+                 max_spec_retries=None):
 
+        self.max_spec_retries = max_spec_retries
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
+        self._search_context = None
         self.init_solution = None
         if init_solution is not None:
             cand = np.asarray(init_solution, dtype=float).reshape(-1)
@@ -1325,16 +1346,42 @@ class AdvancedSimulatedAnnealing:
 
         return True
     
-    def auto_temperature(self, solution, samples=25, target_accept=0.8):
-        
-        f_current = evaluate_safely(self.evaluator, solution)
+    def auto_temperature(self, solution, samples=25, target_accept=0.8,
+                         search_context=None):
+        context = search_context or self._search_context
+        current_fp = context.fingerprint(solution) if context is not None else None
+        if context is not None:
+            f_current = context.evaluate(
+                solution,
+                lambda d: evaluate_safely(self.evaluator, d),
+                fingerprint=current_fp,
+                failed_fn=score_is_failed,
+            )
+        else:
+            f_current = evaluate_safely(self.evaluator, solution)
         deltas = []
 
         for _ in range(samples):
-
-            neighbor = self.generate_neighbor(solution)
-            neighbor = self.repair(neighbor)
-            f_neighbor = evaluate_safely(self.evaluator, neighbor)
+            if context is not None:
+                proposal = context.propose(
+                    solution,
+                    lambda _attempt: self.generate_neighbor(solution),
+                    current_fp=current_fp,
+                )
+                if proposal.status != "ok":
+                    continue
+                neighbor = proposal.decision
+                neighbor_fp = proposal.fingerprint
+                f_neighbor = context.evaluate(
+                    neighbor,
+                    lambda d: evaluate_safely(self.evaluator, d),
+                    fingerprint=neighbor_fp,
+                    failed_fn=score_is_failed,
+                )
+            else:
+                neighbor = self.generate_neighbor(solution)
+                neighbor = self.repair(neighbor)
+                f_neighbor = evaluate_safely(self.evaluator, neighbor)
             if not self.is_valid_fitness(f_neighbor, max_allowed=1e20):
                 continue
 
@@ -1386,7 +1433,8 @@ class AdvancedSimulatedAnnealing:
     # =========================================================
     # Safe Initialization
     # =========================================================
-    def initialize_valid_solution(self, max_attempts=200, min_active=2):
+    def initialize_valid_solution(self, max_attempts=200, min_active=2,
+                                  search_context=None):
         """
         Find an initial solution with at least min_active variables.
 
@@ -1486,7 +1534,35 @@ class AdvancedSimulatedAnnealing:
                 active_found = int(np.sum(solution[:D] != 0))
                 if active_found < min_active or not self.is_feasible(solution):
                     continue
-                score    = evaluate_safely(self.evaluator, solution)
+                if search_context is not None:
+                    prepared, sol_fp, _spec = search_context.prepare(solution)
+                    if sol_fp is None:
+                        # Decoding rejected the repaired candidate before any
+                        # expensive estimate; record the invalid spec once and
+                        # move on rather than letting a second decode consume a
+                        # different (stateful) rejection state.
+                        reason = getattr(
+                            self.evaluator, "last_rejection_reason", None
+                        ) or "build_spec returned None"
+                        record_failure(
+                            self.evaluator,
+                            InvalidSpecificationError(
+                                f"Invalid model specification: {reason}"
+                            ),
+                            decision=prepared,
+                            context="SA initialization",
+                        )
+                        search_context.diagnostics.failed_fits += 1
+                        continue
+                    score = search_context.evaluate(
+                        prepared,
+                        lambda d: evaluate_safely(self.evaluator, d),
+                        fingerprint=sol_fp,
+                        failed_fn=score_is_failed,
+                        repair=False,
+                    )
+                else:
+                    score = evaluate_safely(self.evaluator, solution)
 
                 if self.is_valid_fitness(score):
                     score_str = " ".join(f"{v:.1f}" for v in np.asarray(score).ravel())
@@ -1639,25 +1715,44 @@ class AdvancedSimulatedAnnealing:
     # =========================================================
     def optimize(self):
         start_time = time.time()   # [OK]
+        context = SearchContext(
+            self.evaluator,
+            repair_fn=self.repair,
+            max_retries=self.max_spec_retries,
+        )
+        self._search_context = context
+        self.no_distinct_neighbor = False
         last_best = None
         if self.init_solution is not None:
             # Warm start (e.g. best structure from a previous cached run):
             # repair it first so an orphan interaction cannot be kept.
             current = self.repair(np.asarray(self.init_solution, dtype=int).copy())
-            current_score = evaluate_safely(self.evaluator, current)
+            current_fp = context.fingerprint(current)
+            current_score = context.evaluate(
+                current,
+                lambda d: evaluate_safely(self.evaluator, d),
+                fingerprint=current_fp,
+                failed_fn=score_is_failed,
+            )
             if not np.isfinite(current_score).all() or float(
                 np.max(np.asarray(current_score, dtype=float))
             ) >= 1e12:
                 print("[SA init] warm-start solution invalid - using random init")
-                current, current_score = self.initialize_valid_solution()
+                current, current_score = self.initialize_valid_solution(
+                    search_context=context
+                )
+                current_fp = context.fingerprint(current)
             else:
                 print(f"[SA init] warm-started from cached solution "
                       f"(score={float(np.min(current_score)):.4f})")
         else:
-            current, current_score = self.initialize_valid_solution()
+            current, current_score = self.initialize_valid_solution(
+                search_context=context
+            )
+            current_fp = context.fingerprint(current)
 
         if self.T0 is None:
-            self.T0 = self.auto_temperature(current)
+            self.T0 = self.auto_temperature(current, search_context=context)
             print(f"Auto T0: {self.T0:.4f}")
         
         self.archive = []
@@ -1696,9 +1791,23 @@ class AdvancedSimulatedAnnealing:
                 print(f"[STOP] Stopping early: reached max_time={self.max_time:.1f}s")
                 break
 
-            neighbor = self.generate_neighbor(current, T)
-            neighbor = self.repair(neighbor)
-            neighbor_score = evaluate_safely(self.evaluator, neighbor)
+            proposal = context.propose(
+                current,
+                lambda _attempt: self.generate_neighbor(current, T),
+                current_fp=current_fp,
+            )
+            if proposal.status == "no_distinct_neighbor":
+                self.no_distinct_neighbor = True
+                print("[STOP] No distinct effective-spec neighbour available")
+                break
+            neighbor = proposal.decision
+            neighbor_fp = proposal.fingerprint
+            neighbor_score = context.evaluate(
+                neighbor,
+                lambda d: evaluate_safely(self.evaluator, d),
+                fingerprint=neighbor_fp,
+                failed_fn=score_is_failed,
+            )
             print(f'gen{gen}, nbr fitness:{neighbor_score}')
 
             accept = False
@@ -1746,6 +1855,7 @@ class AdvancedSimulatedAnnealing:
 
             if accept:
                 current = neighbor
+                current_fp = neighbor_fp
                 current_score = neighbor_score
                 self.update_archive(current, current_score)
                 archive_sizes.append(len(self.archive))
@@ -1798,7 +1908,14 @@ class AdvancedSimulatedAnnealing:
                 current = np.concatenate(parts)[: self.dim]
                 if current.size < self.dim:
                     current = np.pad(current, (0, self.dim - current.size))
-                current_score = evaluate_safely(self.evaluator, current)
+                current = self.repair(current)
+                current_fp = context.fingerprint(current)
+                current_score = context.evaluate(
+                    current,
+                    lambda d: evaluate_safely(self.evaluator, d),
+                    fingerprint=current_fp,
+                    failed_fn=score_is_failed,
+                )
                 no_improve = 0
 
             # [OK] Hypervolume tracking
@@ -1885,6 +2002,7 @@ class AdvancedSimulatedAnnealing:
 
         self.runtime = time.time() - start_time
         self.total_iterations = gen + 1
+        self.search_diagnostics = context.diagnostics.as_dict()
         return np.array(self.archive), np.array(self.archive_scores)
     
     
@@ -1971,6 +2089,8 @@ class MultiStartSA:
         "search_stats": sa.search_stats,
         "stats_csv": stats_csv,
         "runtime": sa.runtime,
+        "search_diagnostics": sa.search_diagnostics,
+        "no_distinct_neighbor": bool(getattr(sa, "no_distinct_neighbor", False)),
         }
 
     def optimize(self):
@@ -1999,6 +2119,12 @@ class MultiStartSA:
                 r["failure_counts"] = dict(diag["failure_counts"])
                 r["failures"] = [dict(f) for f in diag["failures"]]
 
+        self.search_diagnostics = merge_search_diagnostics(
+            r.get("search_diagnostics") for r in results
+        )
+        self.no_distinct_neighbor = any(
+            bool(r.get("no_distinct_neighbor")) for r in results
+        )
         return np.array(all_solutions), np.array(all_scores)
     
     def plot_convergence(self):
@@ -2058,9 +2184,13 @@ class NSGA2Engine:
                  pop_size=30,
                  max_iter=50,
                  n_jobs=1,
-                 save_history=False):
+                 save_history=False,
+                 max_spec_retries=None):
 
         self.evaluator = evaluator
+        self.max_spec_retries = max_spec_retries
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
         self.operator = operator
         self.dim = dimension
         self.dim_core = len(evaluator.vars)  # D = number of variables
@@ -2168,40 +2298,79 @@ class NSGA2Engine:
             return None, tracker.diagnostics()["failures"], (packed, worker_tb)
         return score, tracker.diagnostics()["failures"], None
 
-    def evaluate_population(self, pop):
+    def evaluate_population(self, pop, context=None, fingerprints=None):
+        pop_list = list(pop)
+        if context is None:
+            if self.n_jobs == 1:
+                return np.array([
+                    evaluate_safely(self.evaluator, ind)
+                    for ind in pop_list
+                ])
 
-        if self.n_jobs == 1:
-            return np.array([
-                evaluate_safely(self.evaluator, ind)
-                for ind in pop
-            ])
+            tracker = get_failure_tracker(self.evaluator)
+            results = Parallel(n_jobs=self.n_jobs)(
+                delayed(self._evaluate_worker)(self.evaluator, ind)
+                for ind in pop_list
+            )
+            scores = []
+            worker_error = None
+            for score, failures, error in results:
+                if tracker is not None and failures:
+                    tracker.merge_records(failures)
+                if error is not None:
+                    if worker_error is None:
+                        worker_error = error
+                    continue
+                scores.append(score)
+            if worker_error is not None:
+                exc, worker_tb = worker_error
+                note = f"Remote worker traceback:\n{worker_tb}"
+                if hasattr(exc, "add_note"):
+                    exc.add_note(note)
+                elif getattr(exc, "__cause__", None) is None:
+                    exc.__cause__ = RuntimeError(note)
+                raise exc
+            return np.array(scores)
 
         tracker = get_failure_tracker(self.evaluator)
-        results = Parallel(n_jobs=self.n_jobs)(
-            delayed(self._evaluate_worker)(self.evaluator, ind)
-            for ind in pop
+
+        def _eval_batch(decisions):
+            if self.n_jobs == 1 or len(decisions) <= 1:
+                return [
+                    evaluate_safely(self.evaluator, d) for d in decisions
+                ]
+            results = Parallel(n_jobs=self.n_jobs)(
+                delayed(self._evaluate_worker)(self.evaluator, ind)
+                for ind in decisions
+            )
+            scores = []
+            worker_error = None
+            for score, failures, error in results:
+                if tracker is not None and failures:
+                    tracker.merge_records(failures)
+                if error is not None:
+                    if worker_error is None:
+                        worker_error = error
+                    continue
+                scores.append(score)
+            if worker_error is not None:
+                exc, worker_tb = worker_error
+                note = f"Remote worker traceback:\n{worker_tb}"
+                if hasattr(exc, "add_note"):
+                    exc.add_note(note)
+                elif getattr(exc, "__cause__", None) is None:
+                    exc.__cause__ = RuntimeError(note)
+                raise exc
+            return scores
+
+        return np.array(
+            context.evaluate_many(
+                pop_list,
+                _eval_batch,
+                fingerprints=fingerprints,
+                failed_fn=lambda v: score_is_failed(v, 1e12),
+            )
         )
-        scores = []
-        worker_error = None
-        for score, failures, error in results:
-            if tracker is not None and failures:
-                tracker.merge_records(failures)
-            if error is not None:
-                if worker_error is None:
-                    worker_error = error
-                continue
-            scores.append(score)
-        if worker_error is not None:
-            exc, worker_tb = worker_error
-            note = f"Remote worker traceback:\n{worker_tb}"
-            if hasattr(exc, "add_note"):
-                exc.add_note(note)
-            elif getattr(exc, "__cause__", None) is None:
-                # Python 3.10 has no exception notes; an explicit cause makes
-                # the remote traceback visible in the normal traceback output.
-                exc.__cause__ = RuntimeError(note)
-            raise exc
-        return np.array(scores)
 
     # =========================================================
     def is_multiobjective(self, scores):
@@ -2326,29 +2495,29 @@ class NSGA2Engine:
 
         probs = probs / probs.sum()
         return np.random.choice(allowed, p=probs)
-    def _initialise_start_pop(self):
-        D = self.dim_core   # [OK] define it here
-        pop = []
-        while len(pop) < self.pop_size:
+    def _initialise_start_pop(self, context=None):
+        D = self.dim_core
 
+        def _sample_candidate():
             roles = np.zeros(D, dtype=int)
-
             for j in range(D):
                 roles[j] = self.sample_allowed_role(j)
-
             dists = np.random.randint(0, 6, size=D)
             disp = np.random.randint(0, 2, size=1)
-            # lc_code gene (0 when single-class, [0,max_lc) otherwise)
             max_lc = getattr(self.evaluator, 'max_latent_classes', 1)
-            lc_code = np.random.randint(0, max(max_lc, 1), size=1) if max_lc > 1 else np.zeros(1, dtype=int)
-            # class_mask genes (per-class variable assignments, 0..max_lc)
-            class_mask = np.random.randint(0, max_lc + 1, size=D) if max_lc > 1 else np.zeros(D, dtype=int)
+            lc_code = (
+                np.random.randint(0, max(max_lc, 1), size=1)
+                if max_lc > 1 else np.zeros(1, dtype=int)
+            )
+            class_mask = (
+                np.random.randint(0, max_lc + 1, size=D)
+                if max_lc > 1 else np.zeros(D, dtype=int)
+            )
             membership_mask = (
                 np.random.randint(0, max_lc + 1, size=D)
                 if max_lc > 1 and self.dim > 3 * D + 2
                 else np.zeros(0, dtype=int)
             )
-
             parts = [roles, dists, disp]
             if self.dim > 2 * D + 1:
                 parts.append(lc_code)
@@ -2359,9 +2528,37 @@ class NSGA2Engine:
             candidate = np.concatenate(parts)[: self.dim]
             if candidate.size < self.dim:
                 candidate = np.pad(candidate, (0, self.dim - candidate.size))
-            candidate = self.repair(candidate)
+            return self.repair(candidate)
 
-            pop.append(candidate)
+        pop = []
+        seen_fps = set()
+        retries = (
+            max(0, int(self.max_spec_retries))
+            if self.max_spec_retries is not None else 4
+        )
+        while len(pop) < self.pop_size:
+            chosen = None
+            for _attempt in range(retries + 1):
+                candidate = _sample_candidate()
+                if context is None:
+                    chosen = candidate
+                    break
+                context.diagnostics.raw_proposals += 1
+                fp = context.fingerprint(candidate)
+                if fp in seen_fps:
+                    context.diagnostics.no_op_proposals += 1
+                    continue
+                if fp is not None:
+                    seen_fps.add(fp)
+                context.diagnostics.effective_proposals += 1
+                chosen = candidate
+                break
+            if chosen is None:
+                chosen = _sample_candidate()
+                if context is not None:
+                    context.diagnostics.raw_proposals += 1
+                    context.diagnostics.no_op_proposals += 1
+            pop.append(chosen)
         pop = np.array(pop)
         return pop
 
@@ -2370,14 +2567,25 @@ class NSGA2Engine:
         start_time = time.time()  # [OK] start timer
 
         D = self.dim_core
-        pop  = self._initialise_start_pop()
+        context = SearchContext(
+            self.evaluator,
+            repair_fn=self.repair,
+            max_retries=self.max_spec_retries,
+        )
+        self.no_distinct_neighbor = False
+        try:
+            pop = self._initialise_start_pop(context=context)
+        except TypeError as exc:
+            if "context" not in str(exc):
+                raise
+            pop = self._initialise_start_pop()
         allowed_roles = [
             self.evaluator.allowed_roles.get(var, [0])
             for var in self.evaluator.vars
         ]
 
       
-        scores = self.evaluate_population(pop)
+        scores = self.evaluate_population(pop, context=context)
         scores = self.sanitize_scores(scores)
 
         single = not self.is_multiobjective(scores)
@@ -2399,17 +2607,36 @@ class NSGA2Engine:
             )
             #print_jax_compilation_cache()
             offspring = []
+            offspring_fps = []
+            proposed_ok = 0
 
             for i in range(self.pop_size):
-                child = self.operator.generate(
-                    pop, i, gen, self.max_iter,
-                    allowed_roles=allowed_roles)
-                child = self.repair(child)   # 
-                offspring.append(child)
+                parent_fp = context.fingerprint(pop[i])
+                proposal = context.propose(
+                    pop[i],
+                    lambda _attempt, _i=i: self.operator.generate(
+                        pop, _i, gen, self.max_iter,
+                        allowed_roles=allowed_roles),
+                    current_fp=parent_fp,
+                )
+                if proposal.status == "no_distinct_neighbor":
+                    offspring.append(np.asarray(pop[i]).copy())
+                    offspring_fps.append(parent_fp)
+                    continue
+                proposed_ok += 1
+                offspring.append(proposal.decision)
+                offspring_fps.append(proposal.fingerprint)
+
+            if proposed_ok == 0:
+                self.no_distinct_neighbor = True
+                print("[STOP] No distinct effective-spec offspring available")
+                break
 
             offspring = np.array(offspring)
 
-            offspring_scores = self.evaluate_population(offspring)
+            offspring_scores = self.evaluate_population(
+                offspring, context=context, fingerprints=offspring_fps
+            )
             offspring_scores = self.sanitize_scores(offspring_scores)
 
             if single:
@@ -2510,6 +2737,7 @@ class NSGA2Engine:
                 print_memory_usage(f"end gen {gen}")
                 print('cool')
 
+        self.search_diagnostics = context.diagnostics.as_dict()
         if single:
             best = np.argmin(scores)
             return pop[best], scores[best]
