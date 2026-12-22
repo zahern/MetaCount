@@ -127,6 +127,19 @@ def test_cmf_tier_equivalent_encodings_collapse_but_distributions_matter():
     assert spec_fingerprint(a) == spec_fingerprint(b)
     c = {**a, "dist_upper": ["lognormal", "lognormal"], "rand_upper": [True, True]}
     assert spec_fingerprint(a) != spec_fingerprint(c)
+    # Active random distribution, model family and correlation rho all
+    # enter cache identity.
+    active = {
+        **a,
+        "rand_upper": [True, False],
+        "dist_upper": ["normal", "lognormal"],
+    }
+    fp_active = spec_fingerprint(active)
+    assert fp_active != spec_fingerprint(
+        {**active, "dist_upper": ["lognormal", "lognormal"]}
+    )
+    assert fp_active != spec_fingerprint({**active, "model": "nb"})
+    assert fp_active != spec_fingerprint({**active, "rho": 0.5})
 
 
 def test_real_legacy_cmf_decoder_inactive_gene_change_has_same_fingerprint():
