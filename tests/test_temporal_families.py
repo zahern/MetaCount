@@ -833,6 +833,49 @@ def test_convergence_failure_retries_once_from_fresh_start(monkeypatch):
     assert np.isfinite(model.predict(small)).all()
 
 
+def test_persistent_convergence_failure_falls_back_to_slsqp(monkeypatch):
+    panel = _synthetic_panel(with_event_effect=True)
+    small = panel[
+        panel["fixture_id"].isin(["F0", "F1", "F2"])
+    ].reset_index(drop=True)
+    spec = TemporalSpec(
+        "fourier", order=1, calendar="none", event="none"
+    )
+    original = temporal_families_module.ExperimentBuilder.fit_manual_model
+    calls = []
+
+    def flaky_fit(self, *args, **kwargs):
+        calls.append((
+            bool(kwargs.get("use_prefit_start", True)),
+            bool(kwargs.get("_fallback_slsqp", False)),
+        ))
+        if len(calls) <= 2:
+            raise RuntimeError(
+                "optimizer reached max iterations (2000) without convergence"
+            )
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        temporal_families_module.ExperimentBuilder,
+        "fit_manual_model",
+        flaky_fit,
+    )
+    model = fit_temporal_model(
+        small,
+        "speeding",
+        spec,
+        exposure_col="exposure",
+        base_terms=["spatial_x"],
+        fixture_col="fixture_id",
+        segment_col="segment_id",
+        family="poisson",
+        R=3,
+    )
+    assert calls == [(True, False), (False, False), (True, True)]
+    assert model.state.fit_summary["loglik"] is not None
+    assert np.isfinite(model.predict(small)).all()
+
+
 def test_fitted_model_and_search_result_predict_honor_patched_hook(
     monkeypatch,
 ):

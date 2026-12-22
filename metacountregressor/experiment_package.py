@@ -2641,6 +2641,7 @@ class ExperimentBuilder:
         latent_random_start: bool = False,
         lower_level_param_bounds: Optional[tuple[float, float]] = None,
         _lc_fallback_applied: bool = False,
+        _fallback_slsqp: bool = False,
     ) -> Dict[str, Any]:
         de_report: dict[str, Any] = {
             "enabled": bool(continuous_de_warm_start),
@@ -3054,6 +3055,8 @@ class ExperimentBuilder:
                 result = _sol
                 fitted.params = np.asarray(_sol.params)
             else:
+                if _fallback_slsqp:
+                    fitted._use_slsqp = True
                 result = fitted.fit(
                     use_prefit=use_prefit_start,
                     use_continuous_de=continuous_de_warm_start,
