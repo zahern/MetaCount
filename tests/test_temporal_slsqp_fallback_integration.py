@@ -1,10 +1,10 @@
 """Numerical integration regression for the bounded temporal SLSQP fallback.
 
 Unlike the scripted-estimator acceptance tests, this exercises the real
-production temporal-fitting path: two real LBFGS fits are forced to report a
-convergence failure, then the third real fit uses SLSQP and must recover the
-same likelihood, BIC, estimates and prediction bounds as an unforced LBFGS
-baseline.
+production temporal-fitting path: two real LBFGS fits are given a tiny
+iteration budget so they genuinely fail the real convergence check, then the
+third real fit uses SLSQP and must recover the same likelihood, BIC, estimates
+and prediction bounds as an unforced LBFGS baseline.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from test_temporal_families import _synthetic_panel
 
 import metacountregressor.experiment_package as experiment_package
 import metacountregressor.main_hpc as main_hpc
-from metacountregressor.search_errors import NumericalEstimationError
 from metacountregressor.temporal_families import (
     TemporalModelHistory,
     TemporalSpec,
@@ -58,28 +57,46 @@ def test_real_temporal_fit_slsqp_fallback_recovers_lbfgs_baseline(monkeypatch):
     )
 
     original_fit_manual = experiment_package.ExperimentBuilder.fit_manual_model
+    original_count_fit = main_hpc.CountModel.fit
     original_check = main_hpc.check_optimizer_convergence
     attempt_flags: list[bool] = []
-    convergence_checks: list[tuple[bool, object]] = []
+    convergence_checks: list[tuple[bool, object, str]] = []
+    attempt_errors: list[str] = []
     successful_fits: list[dict[str, object]] = []
+
+    def bounded_lbfgs_fit(self, *args, **kwargs):
+        # Give the first two real LBFGS attempts an intentionally tiny
+        # iteration budget so they genuinely hit maxiter and fail the real
+        # convergence check.  The SLSQP branch ignores this L-BFGS budget.
+        kwargs.setdefault("lbfgs_maxiter", 1)
+        return original_count_fit(self, *args, **kwargs)
 
     def spy_fit_manual(self, *args, **kwargs):
         attempt_flags.append(bool(kwargs.get("_fallback_slsqp", False)))
-        fit = original_fit_manual(self, *args, **kwargs)
+        try:
+            fit = original_fit_manual(self, *args, **kwargs)
+        except Exception as exc:
+            attempt_errors.append(f"{type(exc).__name__}: {exc}")
+            raise
         successful_fits.append(fit)
         return fit
 
-    def force_lbfgs_convergence_failure(result, **kwargs):
+    def spy_check_optimizer_convergence(result, **kwargs):
         check_maxiter = bool(kwargs.get("check_maxiter", True))
         context = kwargs.get("context")
-        convergence_checks.append((check_maxiter, context))
-        if check_maxiter and context == "fit":
-            raise NumericalEstimationError(
-                "optimizer reached max iterations (2000) without convergence; "
-                "gradient norm=2.5"
-            )
-        return original_check(result, **kwargs)
+        try:
+            outcome = original_check(result, **kwargs)
+        except Exception:
+            convergence_checks.append((check_maxiter, context, "raised"))
+            raise
+        convergence_checks.append((check_maxiter, context, "ok"))
+        return outcome
 
+    monkeypatch.setattr(
+        main_hpc.CountModel,
+        "fit",
+        bounded_lbfgs_fit,
+    )
     monkeypatch.setattr(
         experiment_package.ExperimentBuilder,
         "fit_manual_model",
@@ -88,7 +105,7 @@ def test_real_temporal_fit_slsqp_fallback_recovers_lbfgs_baseline(monkeypatch):
     monkeypatch.setattr(
         main_hpc,
         "check_optimizer_convergence",
-        force_lbfgs_convergence_failure,
+        spy_check_optimizer_convergence,
     )
 
     history = TemporalModelHistory()
@@ -101,13 +118,18 @@ def test_real_temporal_fit_slsqp_fallback_recovers_lbfgs_baseline(monkeypatch):
             **fit_kwargs,
         )
 
-    # Two real LBFGS attempts fail convergence checks; only the third fit
-    # enables SLSQP, and its SLSQP convergence check is not rejected.
+    # Two real LBFGS attempts genuinely hit their iteration budget and fail;
+    # only the third fit enables SLSQP, and its convergence check passes.
     assert attempt_flags == [False, False, True]
+    assert len(attempt_errors) == 2
+    assert all(
+        "NumericalEstimationError" in error and "max iterations" in error
+        for error in attempt_errors
+    )
     assert convergence_checks == [
-        (True, "fit"),
-        (True, "fit"),
-        (False, "fit"),
+        (True, "fit", "raised"),
+        (True, "fit", "raised"),
+        (False, "fit", "ok"),
     ]
     assert len(successful_fits) == 1
     final_fit = successful_fits[0]
