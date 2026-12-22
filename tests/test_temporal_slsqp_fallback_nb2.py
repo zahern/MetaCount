@@ -30,9 +30,12 @@ def make_nb2_panel(
     n_fixtures: int = 12,
     n_segments: int = 5,
     n_bins: int = 24,
+    *,
+    seed: int = NB2_SEED,
+    alpha: float = ALPHA_TRUE,
 ) -> pd.DataFrame:
     """Generate reproducible NB2 counts with Var(Y) = mu + alpha * mu^2."""
-    rng = np.random.default_rng(NB2_SEED)
+    rng = np.random.default_rng(seed)
     records = []
     fixtures = [f"F{i}" for i in range(n_fixtures)]
     segments = [f"S{i}" for i in range(1, n_segments + 1)]
@@ -65,7 +68,7 @@ def make_nb2_panel(
         + 0.1 * (panel["relative_hour"] >= 2.0)
     )
     mu = panel["exposure"].to_numpy() * np.exp(eta.to_numpy())
-    size = 1.0 / ALPHA_TRUE
+    size = 1.0 / float(alpha)
     probability = size / (size + mu)
     panel["speeding"] = nbinom.rvs(
         size, probability, random_state=rng
