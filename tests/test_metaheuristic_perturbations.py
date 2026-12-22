@@ -23,6 +23,17 @@ from metacountregressor.search_fingerprint import (
 _DISTS = ["normal", "lognormal", "triangular", "uniform", "neglognormal"]
 
 
+@pytest.fixture(autouse=True)
+def _preserve_global_rng_state():
+    np_state = np.random.get_state()
+    py_state = random.getstate()
+    try:
+        yield
+    finally:
+        np.random.set_state(np_state)
+        random.setstate(py_state)
+
+
 class FakeEvaluator:
     """Lightweight count-structure evaluator with inactive dist genes.
 
@@ -491,6 +502,8 @@ def test_legacy_sa_de_hs_use_guard_and_reports_no_distinct(monkeypatch, tmp_path
     assert obj_hs.fits == 1
     assert obj_hs.no_distinct_neighbor is True
     assert obj_hs.search_diagnostics["status"] == "no_distinct_neighbor"
+    # kwargs are forwarded to HarmonySearch: the retry bound must be honored.
+    assert obj_hs.search_diagnostics["retries"] == 1
 
 
 def test_delphos_rl_reuses_fingerprint_cache_and_marks_no_distinct():
@@ -532,6 +545,8 @@ def test_delphos_rl_reuses_fingerprint_cache_and_marks_no_distinct():
     assert diag["status"] == "no_distinct_neighbor"
     assert diag["cache_hits"] >= 1
     assert diag["unique_evaluations"] == 2
+    assert diag["effective_proposals"] == 0
+    assert diag["retries"] == 0
 
 
 def test_fixed_seed_reproducibility_across_engines():
@@ -657,3 +672,201 @@ def test_legacy_multithreaded_wrappers_use_guard_and_deduplicate(monkeypatch, tm
         assert solver.no_distinct_neighbor is True, mode
         assert obj.search_diagnostics["status"] == "no_distinct_neighbor", mode
         assert obj.search_diagnostics["cache_hits"] >= 1, mode
+
+
+def test_context_repairs_before_hashing_and_evaluating():
+    ev = FakeEvaluator(allowed={"A": [1], "B": [0, 1]})
+    raw = np.array([0, 1, 0, 0, 0], dtype=int)
+
+    def repair(decision):
+        fixed = np.asarray(decision, dtype=int).copy()
+        fixed[0] = 1
+        fixed[1] = 0
+        return fixed
+
+    context = SearchContext(ev, repair_fn=repair, max_retries=0)
+    seen = []
+
+    def evaluate(decision):
+        seen.append(np.asarray(decision, dtype=int).copy())
+        return 12.0
+
+    assert context.evaluate(raw, evaluate) == 12.0
+    assert len(seen) == 1
+    assert seen[0].tolist() == [1, 0, 0, 0, 0]
+    # Second call hashes the repaired effective spec and reuses the value.
+    assert context.evaluate(raw, evaluate) == 12.0
+    assert len(seen) == 1
+    assert context.diagnostics.cache_hits == 1
+    assert context.diagnostics.unique_evaluations == 1
+
+    # A batch of raw candidates is also repaired before evaluation and keys.
+    seen.clear()
+    ctx2 = SearchContext(ev, repair_fn=repair)
+    batch = [raw, np.array([0, 0, 3, 4, 1], dtype=int)]
+    out = ctx2.evaluate_many(batch, lambda items: [evaluate(d) for d in items])
+    assert out == [12.0, 12.0]
+    assert all(d[0] == 1 and d[1] == 0 for d in seen)
+    assert ctx2.diagnostics.unique_evaluations == 1
+    assert ctx2.diagnostics.cache_hits == 1
+
+    ctx3 = SearchContext(FakeEvaluator())
+    with pytest.raises(ValueError, match="returned 1 result"):
+        ctx3.evaluate_many(
+            [
+                np.array([1, 0, 0, 0, 0], dtype=int),
+                np.array([0, 1, 0, 0, 0], dtype=int),
+            ],
+            lambda items: [1.0],
+        )
+
+
+def test_context_fallback_scan_is_bounded_by_examined_candidates():
+    ev = FakeEvaluator(constant_spec=True)
+    context = SearchContext(ev, max_retries=0)
+    current = np.array([0, 0, 0, 0, 0], dtype=int)
+    domains = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] * 500 for _ in range(5)]
+    result = context.propose(
+        current,
+        lambda _attempt: current.copy(),
+        domains=domains,
+        max_fallback_examined=10,
+    )
+    assert result.status == "no_distinct_neighbor"
+    assert context.diagnostics.fallback_enumerations == 1
+    assert context.diagnostics.no_distinct_neighbor == 1
+
+
+class _RepairingLegacyObjective(DummyLegacyObjective):
+    def repair(self, vector):
+        vector[0] = 1
+        return None
+
+    def effective_spec(self, vector):
+        v = [int(x) for x in vector]
+        return {
+            "fixed_terms": ["v0"] if v[0] == 1 else [],
+            "rdm_terms": [],
+            "dispersion": int(v[2]) if len(v) > 2 else 0,
+        }
+
+
+def test_legacy_sa_stores_repaired_layout_as_incumbent(monkeypatch, tmp_path):
+    from metacountregressor import metaheuristics as M
+
+    monkeypatch.chdir(tmp_path)
+    obj = _RepairingLegacyObjective(constant=False)
+    random.seed(0)
+    np.random.seed(0)
+    sa = M.SimulatedAnnealing(
+        obj, _num_intl_slns=1, _max_iter=1, _spec_max_retries=1
+    )
+    sa._search_context = M._legacy_context(sa)
+    initial = sa._initialize(initial_slns=[[0, 1, 0, 1]])
+    assert initial[0][0][0] == 1
+    assert sa._sa_memory and sa._sa_memory[0]["layout"][0] == 1
+
+
+def test_bandit_fallback_on_distribution_gene_does_not_crash():
+    from metacountregressor.adaptive_search import BanditGuidedSA
+
+    ev = FakeEvaluator(vars=("A",), allowed={"A": [2]})
+    sa = BanditGuidedSA(
+        FakeBuilder(),
+        ev,
+        t_start=1.0,
+        t_end=0.5,
+        alpha=0.99,
+        use_checker=False,
+        max_spec_retries=1,
+    )
+    out = sa.run(max_iter=4, seed=0, print_every=0)
+    assert np.isfinite(out["best_score"])
+    assert out["search_diagnostics"]["effective_proposals"] >= 1
+
+
+def test_multistart_sa_reuses_initialization_cache_without_refit():
+    from metacountregressor.Solvers_METAJAX import MultiStartSA
+
+    ev = FakeEvaluator(constant_spec=True)
+    np.random.seed(2)
+    sa = MultiStartSA(
+        ev,
+        dimension=5,
+        n_starts=2,
+        n_jobs=1,
+        max_iter=1,
+        T0=1.0,
+        max_spec_retries=1,
+    )
+    sa.optimize()
+    assert ev.fit_count == 1
+    assert sa.search_diagnostics["unique_evaluations"] == 1
+    assert sa.search_diagnostics["cache_hits"] >= 1
+
+
+def test_delphos_failed_fit_is_recorded_but_not_cached():
+    from metacountregressor.copilot.delphos.env import DelphosCountEnv
+    from metacountregressor.copilot.delphos.state import (
+        SearchSpace,
+        VariableSpec,
+    )
+
+    class ToggleEvaluator:
+        def __init__(self):
+            self.vars = ["X"]
+            self.allowed_roles = {"X": [0, 1]}
+            self.allowed_distributions = {"X": ["normal"]}
+            self.max_latent_classes = 1
+            self.cache = {}
+            self._last_fit_cache = None
+            self.calls = 0
+            self.fail_fixed = True
+
+        def fitness(self, decision):
+            d = np.asarray(decision, dtype=float)
+            self.calls += 1
+            if self.fail_fixed and int(d[0]) == 1:
+                raise ValueError("forced failure")
+            return 100.0
+
+    ev = ToggleEvaluator()
+    space = SearchSpace(
+        (
+            VariableSpec(
+                "X",
+                (("identity", "X"),),
+                ("excluded", "fixed"),
+                allowed_distributions=("normal",),
+            ),
+        ),
+        max_latent_classes=1,
+        allow_dispersion=False,
+        family="count",
+    )
+    env = DelphosCountEnv(ev, space, max_steps=4, seed=0, max_spec_retries=1)
+    state = space.default_state()  # default role is fixed
+    fp = env.fingerprint(state)
+
+    failed = env.evaluate_state(state)
+    assert not failed.success
+    assert ev.calls == 2  # baseline (excluded) + failed fixed candidate
+    assert fp not in env.fingerprint_cache
+    assert fp not in env._evaluated_fps
+    assert len(env._eval_cache) == 0
+    assert env.diagnostics.failed_fits == 1
+    assert env.diagnostics.unique_evaluations == 2
+
+    ev.fail_fixed = False
+    ok = env.evaluate_state(state)
+    assert ok.success and not ok.from_cache
+    assert ev.calls == 3
+    assert fp in env.fingerprint_cache
+    assert fp in env._evaluated_fps
+    assert env.diagnostics.failed_fits == 1
+    assert env.diagnostics.unique_evaluations == 3
+
+    cached = env.evaluate_state(state)
+    assert cached.success and cached.from_cache
+    assert ev.calls == 3
+    assert env.diagnostics.cache_hits >= 1

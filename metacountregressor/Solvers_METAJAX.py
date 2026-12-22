@@ -1,17 +1,21 @@
 import numpy as np
 try:
     from .search_errors import (
+        InvalidSpecificationError,
         SearchFailureTracker,
         evaluate_safely,
         get_failure_tracker,
         expected_failure,
+        record_failure,
     )
 except ImportError:  # flat import (script run from inside the package dir)
     from search_errors import (
+        InvalidSpecificationError,
         SearchFailureTracker,
         evaluate_safely,
         get_failure_tracker,
         expected_failure,
+        record_failure,
     )
 try:
     import jax
@@ -1531,12 +1535,32 @@ class AdvancedSimulatedAnnealing:
                 if active_found < min_active or not self.is_feasible(solution):
                     continue
                 if search_context is not None:
-                    score = evaluate_safely(self.evaluator, solution)
-                    if self.is_valid_fitness(score):
-                        sol_fp = search_context.fingerprint(solution)
-                        if sol_fp is not None:
-                            search_context.cache_store[sol_fp] = score
-                            search_context.diagnostics.unique_evaluations += 1
+                    prepared, sol_fp, _spec = search_context.prepare(solution)
+                    if sol_fp is None:
+                        # Decoding rejected the repaired candidate before any
+                        # expensive estimate; record the invalid spec once and
+                        # move on rather than letting a second decode consume a
+                        # different (stateful) rejection state.
+                        reason = getattr(
+                            self.evaluator, "last_rejection_reason", None
+                        ) or "build_spec returned None"
+                        record_failure(
+                            self.evaluator,
+                            InvalidSpecificationError(
+                                f"Invalid model specification: {reason}"
+                            ),
+                            decision=prepared,
+                            context="SA initialization",
+                        )
+                        search_context.diagnostics.failed_fits += 1
+                        continue
+                    score = search_context.evaluate(
+                        prepared,
+                        lambda d: evaluate_safely(self.evaluator, d),
+                        fingerprint=sol_fp,
+                        failed_fn=score_is_failed,
+                        repair=False,
+                    )
                 else:
                     score = evaluate_safely(self.evaluator, solution)
 
@@ -2472,31 +2496,28 @@ class NSGA2Engine:
         probs = probs / probs.sum()
         return np.random.choice(allowed, p=probs)
     def _initialise_start_pop(self, context=None):
-        D = self.dim_core   # [OK] define it here
-        pop = []
-        seen_fps = set()
-        attempts = 0
-        max_attempts = max(100, self.pop_size * 50)
-        while len(pop) < self.pop_size:
+        D = self.dim_core
 
+        def _sample_candidate():
             roles = np.zeros(D, dtype=int)
-
             for j in range(D):
                 roles[j] = self.sample_allowed_role(j)
-
             dists = np.random.randint(0, 6, size=D)
             disp = np.random.randint(0, 2, size=1)
-            # lc_code gene (0 when single-class, [0,max_lc) otherwise)
             max_lc = getattr(self.evaluator, 'max_latent_classes', 1)
-            lc_code = np.random.randint(0, max(max_lc, 1), size=1) if max_lc > 1 else np.zeros(1, dtype=int)
-            # class_mask genes (per-class variable assignments, 0..max_lc)
-            class_mask = np.random.randint(0, max_lc + 1, size=D) if max_lc > 1 else np.zeros(D, dtype=int)
+            lc_code = (
+                np.random.randint(0, max(max_lc, 1), size=1)
+                if max_lc > 1 else np.zeros(1, dtype=int)
+            )
+            class_mask = (
+                np.random.randint(0, max_lc + 1, size=D)
+                if max_lc > 1 else np.zeros(D, dtype=int)
+            )
             membership_mask = (
                 np.random.randint(0, max_lc + 1, size=D)
                 if max_lc > 1 and self.dim > 3 * D + 2
                 else np.zeros(0, dtype=int)
             )
-
             parts = [roles, dists, disp]
             if self.dim > 2 * D + 1:
                 parts.append(lc_code)
@@ -2507,25 +2528,37 @@ class NSGA2Engine:
             candidate = np.concatenate(parts)[: self.dim]
             if candidate.size < self.dim:
                 candidate = np.pad(candidate, (0, self.dim - candidate.size))
-            candidate = self.repair(candidate)
-            attempts += 1
+            return self.repair(candidate)
 
-            if context is not None:
-                fp = context.fingerprint(candidate)
+        pop = []
+        seen_fps = set()
+        retries = (
+            max(0, int(self.max_spec_retries))
+            if self.max_spec_retries is not None else 4
+        )
+        while len(pop) < self.pop_size:
+            chosen = None
+            for _attempt in range(retries + 1):
+                candidate = _sample_candidate()
+                if context is None:
+                    chosen = candidate
+                    break
                 context.diagnostics.raw_proposals += 1
-                if fp in seen_fps and attempts < max_attempts:
+                fp = context.fingerprint(candidate)
+                if fp in seen_fps:
                     context.diagnostics.no_op_proposals += 1
                     continue
                 if fp is not None:
                     seen_fps.add(fp)
                 context.diagnostics.effective_proposals += 1
-                if fp in seen_fps and attempts >= max_attempts:
+                chosen = candidate
+                break
+            if chosen is None:
+                chosen = _sample_candidate()
+                if context is not None:
+                    context.diagnostics.raw_proposals += 1
                     context.diagnostics.no_op_proposals += 1
-                    pop.append(candidate)
-                    continue
-
-            pop.append(candidate)
-
+            pop.append(chosen)
         pop = np.array(pop)
         return pop
 

@@ -1015,24 +1015,29 @@ class BanditGuidedSA:
         )
 
     def _evaluate_guarded(self, context: SearchContext, solution: np.ndarray):
-        fp = context.fingerprint(solution)
+        prepared, fp, _spec = context.prepare(solution)
         was_cached = bool(fp is not None and fp in context.cache_store)
         raw = context.evaluate(
-            np.asarray(solution, dtype=int),
+            prepared,
             lambda d: float(self.evaluator.fitness(np.asarray(d, dtype=int))),
             fingerprint=fp,
             failed_fn=score_is_failed,
+            repair=False,
         )
         raw = float(raw)
-        if was_cached and fp in self._diag_by_fp:
-            penalty, diag = self._diag_by_fp[fp]
-            return raw, penalty, diag
+        if was_cached:
+            if fp in self._diag_by_fp:
+                penalty, diag = self._diag_by_fp[fp]
+                return raw, penalty, diag
+            # The evaluator fit cache belongs to some other evaluation; do
+            # not read a stale _last_fit_cache for a pre-existing cache hit.
+            return raw, 0.0, {}
         penalty = 0.0
         diag = {}
         if np.isfinite(raw) and raw < 1e11:
             cache = getattr(self.evaluator, "_last_fit_cache", None)
             penalty, diag = self._identifiability_penalty_from_cache(
-                cache, solution
+                cache, prepared
             )
         if fp is not None:
             self._diag_by_fp[fp] = (penalty, diag)
@@ -1126,11 +1131,28 @@ class BanditGuidedSA:
                 print("[STOP] No distinct effective-spec neighbour available")
                 break
             neighbor = np.asarray(proposal.decision, dtype=int)
+            neighbor_fp = proposal.fingerprint
             if proposal.used_fallback:
+                last_arm["var_idx"] = None
+                last_arm["role"] = None
+                last_arm["ctx"] = None
                 diffs = np.where(neighbor != current_sol)[0]
-                if diffs.size:
-                    last_arm["var_idx"] = int(diffs[0])
-                    last_arm["role"] = int(neighbor[diffs[0]])
+                role_diffs = [
+                    int(idx) for idx in diffs if 0 <= int(idx) < n_vars
+                ]
+                if role_diffs:
+                    var_idx = role_diffs[0]
+                    role = int(neighbor[var_idx])
+                    last_arm["var_idx"] = var_idx
+                    last_arm["role"] = role
+                    last_arm["ctx"] = self.bandit._context(
+                        var_idx,
+                        role,
+                        current_score,
+                        -current_score / 2.0,
+                        n_active,
+                        n_obs,
+                    )
             neighbor_raw, penalty, diag = self._evaluate_guarded(
                 context, neighbor
             )
@@ -1138,7 +1160,6 @@ class BanditGuidedSA:
             var_idx = last_arm["var_idx"]
             new_role = last_arm["role"]
             ctx = last_arm["ctx"]
-            neighbor_fp = proposal.fingerprint
 
             delta    = neighbor_score - current_score
             n_insig  = diag.get("n_weak", 0) + diag.get("n_bad", 0)
@@ -1160,7 +1181,13 @@ class BanditGuidedSA:
                 reward        = min(delta, 0.0) / 100.0 - insig_penalty
 
             # ── Bandit update ──────────────────────────────────────
-            self.bandit.update(var_idx, new_role, reward, ctx)
+            if (
+                var_idx is not None
+                and new_role is not None
+                and ctx is not None
+                and 0 <= int(var_idx) < n_vars
+            ):
+                self.bandit.update(int(var_idx), int(new_role), reward, ctx)
             self.bandit.record_bic(current_score)
 
             if current_score < best_score:

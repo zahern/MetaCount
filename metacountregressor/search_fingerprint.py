@@ -241,6 +241,17 @@ def _canon_mapping(obj: Mapping[str, Any]) -> dict[str, Any]:
             "membership_terms",
         ):
             out.pop(key, None)
+    elif latent is not None:
+        try:
+            n_classes = int(latent)
+        except (TypeError, ValueError):
+            n_classes = 0
+        if n_classes > 1:
+            for key in ("class_fixed", "class_rdm_ind", "class_rdm_cor"):
+                if isinstance(out.get(key), list):
+                    out[key] = out[key][:n_classes]
+            if isinstance(out.get("class_membership"), list):
+                out["class_membership"] = out["class_membership"][: max(0, n_classes - 1)]
     return out
 
 
@@ -559,6 +570,14 @@ class SearchContext:
             for candidate in (decoder, evaluator):
                 if candidate is None:
                     continue
+                # Only share an evaluator-style cache whose value schema is
+                # the objective score.  Legacy objective adapters such as
+                # CMFMetaheuristicObjective store (score, std_info) tuples in
+                # their own fingerprint_cache and must pass an explicit store.
+                if not callable(getattr(candidate, "fitness", None)) or not callable(
+                    getattr(candidate, "build_spec", None)
+                ):
+                    continue
                 store = getattr(candidate, "fingerprint_cache", None)
                 if isinstance(store, dict):
                     cache_store = store
@@ -601,6 +620,11 @@ class SearchContext:
         fp, _ = self._decode(repaired)
         return fp
 
+    def raw_fingerprint(self, decision: Any) -> Optional[str]:
+        """Decode/fingerprint without repair (for raw initial diagnostics)."""
+        fp, _ = self._decode(np.asarray(decision))
+        return fp
+
     def _get_domains(self, decision: Any, domains: Any = None) -> list[list[Any]]:
         dom = domains if domains is not None else self.domains
         if callable(dom):
@@ -616,6 +640,7 @@ class SearchContext:
         current_fp: Optional[str] = None,
         exclude_fps: Optional[Iterable[str]] = None,
         max_candidates: Optional[int] = None,
+        max_examined: Optional[int] = None,
         domains: Any = None,
     ) -> Iterator[tuple[np.ndarray, str, Any]]:
         cur = self.repair(current)
@@ -633,10 +658,14 @@ class SearchContext:
                 [cur[i]] for i in range(len(domains_list), n)
             ]
         yield_count = 0
+        examined = 0
         seen: set[str] = set()
         for i in range(n):
             old = cur[i]
             for value in domains_list[i]:
+                if max_examined is not None and examined >= int(max_examined):
+                    return
+                examined += 1
                 try:
                     same = bool(value == old)
                 except Exception:
@@ -668,6 +697,7 @@ class SearchContext:
         max_retries: Optional[int] = None,
         domains: Any = None,
         max_fallback_candidates: Optional[int] = 256,
+        max_fallback_examined: Optional[int] = 512,
     ) -> ProposalResult:
         """Draw a proposal that differs in effective spec from ``current``.
 
@@ -710,6 +740,7 @@ class SearchContext:
             current_fp=current_fp,
             exclude_fps=exclude_fps,
             max_candidates=max_fallback_candidates,
+            max_examined=max_fallback_examined,
             domains=domains,
         ):
             self.diagnostics.raw_proposals += 1
@@ -738,16 +769,21 @@ class SearchContext:
         *,
         fingerprints: Optional[Sequence[Optional[str]]] = None,
         failed_fn: Optional[Callable[[Any], bool]] = None,
+        repair: bool = True,
     ) -> list[Any]:
         items = list(decisions)
         if not items:
             return []
+        if repair:
+            items = [self.repair(d) for d in items]
         if fingerprints is None:
-            fps = [self.fingerprint(d) for d in items]
+            fps = [self._decode(d)[0] for d in items]
         else:
             fps = list(fingerprints)
             if len(fps) < len(items):
                 fps += [None] * (len(items) - len(fps))
+            elif len(fps) > len(items):
+                fps = fps[: len(items)]
         results: list[Any] = [None] * len(items)
         pending: dict[str, tuple[int, Any]] = {}
         order: list[str] = []
@@ -776,6 +812,11 @@ class SearchContext:
             eval_decisions = [pending[k][1] for k in order]
             self.diagnostics.unique_evaluations += len(order)
             evaluated = list(eval_batch_fn(eval_decisions))
+            if len(evaluated) != len(order):
+                raise ValueError(
+                    "eval_batch_fn returned "
+                    f"{len(evaluated)} result(s) for {len(order)} request(s)"
+                )
             by_key: dict[str, Any] = {}
             for key, value in zip(order, evaluated):
                 failed = bool(failed_fn(value)) if failed_fn is not None else False
@@ -797,11 +838,18 @@ class SearchContext:
         *,
         fingerprint: Any = _UNSET,
         failed_fn: Optional[Callable[[Any], bool]] = None,
+        repair: bool = True,
     ) -> Any:
-        fp = self.fingerprint(decision) if fingerprint is _UNSET else fingerprint
+        prepared = self.repair(decision) if repair else np.asarray(decision).copy()
+        fp = (
+            self._decode(prepared)[0]
+            if fingerprint is _UNSET
+            else fingerprint
+        )
         return self.evaluate_many(
-            [decision],
+            [prepared],
             lambda batch: [eval_fn(batch[0])],
             fingerprints=[fp],
             failed_fn=failed_fn,
+            repair=False,
         )[0]

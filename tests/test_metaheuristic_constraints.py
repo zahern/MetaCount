@@ -239,3 +239,38 @@ def test_fake_saturated_constraints_never_returns_disallowed_proposal():
     ):
         repaired = np.asarray(sa.repair(raw.copy()), dtype=int)
         assert int(repaired[0]) == 1
+
+
+def test_evaluate_many_repairs_unrepaired_population_before_fitting():
+    from metacountregressor.Solvers_METAJAX import AdaptiveDE, NSGA2Engine
+
+    ev = _simple_evaluator(
+        {"A": [0, 1], "B": [0, 1]}, heredity=[("B", "A")]
+    )
+    recorded = []
+
+    def synthetic_fit(decision):
+        recorded.append(np.asarray(decision, dtype=int).copy())
+        return 10.0
+
+    ev.fitness = synthetic_fit
+    engine = NSGA2Engine(
+        ev, AdaptiveDE(), dimension=5, pop_size=2, max_iter=1, n_jobs=1,
+        max_spec_retries=1,
+    )
+    context = SearchContext(
+        ev, repair_fn=engine.repair, max_retries=1
+    )
+    # Both candidates orphan B; repair drops B and they collapse to one
+    # effective spec before the synthetic expensive fit runs.
+    bad = [
+        np.array([0, 1, 0, 0, 0], dtype=int),
+        np.array([0, 1, 3, 4, 0], dtype=int),
+    ]
+    scores = engine.evaluate_population(bad, context=context)
+    assert np.isfinite(scores).all()
+    assert len(recorded) == 1
+    assert recorded[0][:2].tolist() == [0, 0]
+    assert context.diagnostics.unique_evaluations == 1
+    assert context.diagnostics.cache_hits == 1
+    assert np.all(scores == 10.0)

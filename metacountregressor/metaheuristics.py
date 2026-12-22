@@ -213,8 +213,7 @@ def _legacy_eval_fitness(
     multi_when_single=True,
     verbose=False,
 ):
-    repaired = context.repair(layout)
-    fp = context.fingerprint(repaired)
+    repaired, fp, _spec = context.prepare(layout)
     is_multi = solver.pf.get_objective_is_multi()
 
     def _run(decision):
@@ -239,6 +238,7 @@ def _legacy_eval_fitness(
         _run,
         fingerprint=fp,
         failed_fn=lambda value: score_is_failed(value, 1e9),
+        repair=False,
     )
     if isinstance(result, dict):
         result = dict(result)
@@ -276,9 +276,8 @@ def _legacy_mp_evaluate_batch(solver, pool, layouts, context=None):
     pending = {}
     order = []
     for idx, layout in enumerate(layouts):
-        repaired = context.repair(layout)
+        repaired, fp, _spec = context.prepare(layout)
         repaired_list.append(repaired)
-        fp = context.fingerprint(repaired)
         if fp is not None and fp in context.cache_store:
             context.diagnostics.cache_hits += 1
             cached = context.cache_store[fp]
@@ -590,11 +589,11 @@ def harmony_search(objective_function, initial_harmonies=None, hyperparameters=N
             man = kwargs['Manual_Fit']
     start = datetime.now()
     if 'MP' in kwargs and kwargs['MP']:
-        hs = Mutlithreaded_Meta(objective_function)
+        hs = Mutlithreaded_Meta(objective_function, **kwargs)
         results = hs.run_hs_mp(initial_harmonies, mod_init=man)
     else:
 
-        hs = HarmonySearch(objective_function)
+        hs = HarmonySearch(objective_function, **kwargs)
         results = hs.run(initial_harmonies, mod_init=man)
     end = datetime.now()
     elapsed_time = end - start
@@ -758,14 +757,20 @@ class Metaheuristic(object):
             if self.pf.get_objective_is_multi():
                 self.pf.add_Structs(fitness)
             print('the final fitness is', fitness)
+            stored_layout = (
+                list(fitness.get("layout"))
+                if isinstance(fitness, dict)
+                and fitness.get("layout") is not None
+                else list(initial_slns[i])
+            )
             if self.pf.get_objective_is_multi():
-                initial_list.append((initial_slns[i], fitness))
+                initial_list.append((stored_layout, fitness))
             else:
-                if isinstance(fitness, dict):
-                    initial_list.append((initial_slns[i], fitness))
-                else:
-                    initial_list.append((initial_slns[i], fitness))
-                self._sa_memory.append(self._obj_fun.Last_Sol)
+                initial_list.append((stored_layout, fitness))
+                self._sa_memory.append(
+                    fitness if isinstance(fitness, dict)
+                    else self._obj_fun.Last_Sol
+                )
 
         # print(initial_list)
         if self.pf.get_objective_is_multi():
@@ -1599,14 +1604,18 @@ class SimulatedAnnealing(object):
             if self.pf.get_objective_is_multi():
                 self.pf.add_Structs(fitness)
             print('the final fitness is', fitness)
-            if self.pf.get_objective_is_multi():
-                initial_list.append((initial_slns[i], fitness))
-            else:
-                if isinstance(fitness, dict):
-                    initial_list.append((initial_slns[i], fitness))
-                else:
-                    initial_list.append((initial_slns[i], fitness))
-                self._sa_memory.append(self._obj_fun.Last_Sol)
+            stored_layout = (
+                list(fitness.get("layout"))
+                if isinstance(fitness, dict)
+                and fitness.get("layout") is not None
+                else list(initial_slns[i])
+            )
+            initial_list.append((stored_layout, fitness))
+            if not self.pf.get_objective_is_multi():
+                self._sa_memory.append(
+                    fitness if isinstance(fitness, dict)
+                    else self._obj_fun.Last_Sol
+                )
 
         # print(initial_list)
         if self.pf.get_objective_is_multi():
@@ -2494,20 +2503,25 @@ class SparseEA_AGDS(object):
             )
         return self._search_context
 
-    def _evaluate(self, layout):
+    def _evaluate(self, layout, *, repair=True):
         context = getattr(self, "_search_context", None)
         if context is None:
             return self._evaluate_raw(layout)
-        fp = context.fingerprint(layout)
+        if repair:
+            evaluated_layout = context.repair(layout)
+        else:
+            evaluated_layout = np.asarray(layout).copy()
+        fp = context.raw_fingerprint(evaluated_layout)
         result = context.evaluate(
-            layout,
+            evaluated_layout,
             self._evaluate_raw,
             fingerprint=fp,
             failed_fn=lambda s: score_is_failed(s, 1e9),
+            repair=False,
         )
         if isinstance(result, dict):
             result = dict(result)
-            result["layout"] = list(layout)
+            result["layout"] = list(evaluated_layout)
         return result
 
     def _evaluate_raw(self, layout):
@@ -2784,7 +2798,7 @@ class SparseEA_AGDS(object):
             if self._search_context is not None:
                 self._search_context.diagnostics.raw_proposals += 1
                 self._search_context.diagnostics.effective_proposals += 1
-            struct = self._evaluate(layout)
+            struct = self._evaluate(layout, repair=False)
             population.append(struct)
             if self._obj_fun.is_multi:
                 self.pf.add_Structs(struct)

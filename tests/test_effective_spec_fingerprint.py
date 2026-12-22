@@ -247,7 +247,7 @@ def test_fingerprint_covers_transforms_hierarchy_exposure_and_interactions():
         ("interaction_terms", ["A:C"]),
         ("hierarchy_terms", ["B:A"]),
         ("class_fixed", [["A"], ["A", "B"]]),
-        ("class_membership", [["M"], ["M"]]),
+        ("class_membership", [["OTHER"], ["N"]]),
         ("latent_classes", 1),
         ("model", "poisson"),
     ):
@@ -353,3 +353,133 @@ def test_single_class_ignores_inactive_latent_class_and_membership_terms():
     }
     assert spec_fingerprint(base) == spec_fingerprint(variant)
     assert spec_fingerprint({**base, "latent_classes": 2}) != spec_fingerprint(variant)
+
+
+def test_legacy_objective_effective_spec_covers_transforms_distributions_roles():
+    from metacountregressor.solution import ObjectiveFunction
+
+    obj = object.__new__(ObjectiveFunction)
+    obj._characteristics = 3
+    obj._characteristics_names = ["A", "B", "C"]
+
+    def vec(roles, dists, transforms, dispersion=0):
+        return list(roles) + list(dists) + list(transforms) + [dispersion]
+
+    def fp(roles, dists, transforms, dispersion=0):
+        assert len(roles) == len(dists) == len(transforms) == 3
+        return spec_fingerprint(
+            obj.effective_spec(vec(roles, dists, transforms, dispersion))
+        )
+
+    # Transforms of random/correlated/grouped roles enter cache identity.
+    for role in (2, 3, 4):
+        base = fp([role, 0, 0], ["normal"] * 3, ["no"] * 3)
+        transformed = fp([role, 0, 0], ["normal"] * 3, ["log", "no", "no"])
+        assert base != transformed, role
+    # Identity aliases collapse.
+    aliases = [
+        fp([2, 0, 0], ["normal"] * 3, [tr, "no", "no"])
+        for tr in ("no", "nil", "identity", 0, 1)
+    ]
+    assert len(set(aliases)) == 1
+    # Random distribution enters cache identity; aliases collapse.
+    normal_fp = fp([2, 0, 0], ["normal", "normal", "normal"], ["no"] * 3)
+    assert normal_fp == fp([2, 0, 0], ["n", "normal", "normal"], ["no"] * 3)
+    assert normal_fp != fp(
+        [2, 0, 0], ["triangular", "normal", "normal"], ["no"] * 3
+    )
+    assert fp(
+        [2, 0, 0], ["ln_normal", "normal", "normal"], ["no"] * 3
+    ) == fp([2, 0, 0], ["lognormal", "normal", "normal"], ["no"] * 3)
+
+    # A single heterogeneity term is discarded by
+    # define_selfs_fixed_rdm_cor; two heterogeneity terms matter with their
+    # distributions/transforms when a random partner exists.
+    with_random = fp([2, 0, 0], ["normal"] * 3, ["no"] * 3)
+    one_hetro = fp([2, 5, 0], ["normal"] * 3, ["no"] * 3)
+    assert one_hetro == with_random
+    pair_a = fp([2, 5, 5], ["normal", "normal", "triangular"], ["no"] * 3)
+    pair_b = fp([2, 5, 5], ["normal", "triangular", "normal"], ["no"] * 3)
+    assert pair_a != pair_b
+    pair_tr = fp([2, 5, 5], ["normal"] * 3, ["no", "log", "no"])
+    pair_no = fp([2, 5, 5], ["normal"] * 3, ["no"] * 3)
+    assert pair_no != pair_tr
+
+    # Roles 6 and 9 are not read by the legacy likelihood and collapse.
+    assert fp([1, 6, 0], ["normal"] * 3, ["no"] * 3) == fp(
+        [1, 0, 0], ["normal"] * 3, ["no"] * 3
+    )
+    assert fp([1, 9, 0], ["normal"] * 3, ["no"] * 3) == fp(
+        [1, 0, 0], ["normal"] * 3, ["no"] * 3
+    )
+
+
+def test_cmf_objective_does_not_cache_failed_ranking_penalties(monkeypatch):
+    import metacountregressor.family_search as family_search
+    import metacountregressor.GA_CMF_AADT_JAX as G
+
+    calls = {"n": 0}
+
+    def fake_eval(*args, **kwargs):
+        calls["n"] += 1
+        return 105.0, {
+            "bic": 100.0,
+            "n_insig": 1,
+            "coefficients": {"alpha0": 0.1},
+            "standard_errors": {"alpha0": 0.1},
+            "p_values": {"alpha0": 0.3},
+            "p_values_available": {"alpha0": True},
+        }
+
+    class PenaltyDecision:
+        score = 1e12
+
+        def as_dict(self):
+            return {"score": self.score, "eligible": False}
+
+    monkeypatch.setattr(G, "evaluate_model", fake_eval)
+    monkeypatch.setattr(
+        family_search,
+        "evaluate_ranking",
+        lambda *args, **kwargs: PenaltyDecision(),
+    )
+    obj = _legacy_cmf_objective()
+    v1 = np.array([1, 0, 1, 0, 1, 0], dtype=int)
+    v2 = np.array([1, 0, 1, 0, 1, 1], dtype=int)
+    r1 = obj.get_fitness(v1)
+    r2 = obj.get_fitness(v2)
+    assert r1["bic"] == 1e12 and r2["bic"] == 1e12
+    assert calls["n"] == 2  # finite penalty not reused from fingerprint cache
+    assert obj.fingerprint_cache == {}
+    assert obj._cache == {}
+
+
+def test_search_context_does_not_adopt_tuple_valued_objective_cache():
+    from metacountregressor.search_fingerprint import SearchContext
+
+    obj = _legacy_cmf_objective()
+    obj.fingerprint_cache["sentinel"] = (123.0, {"bic": 100.0})
+    context = SearchContext(obj)
+    assert context.cache_store is not obj.fingerprint_cache
+    assert context.cache_store == {}
+
+
+def test_latent_class_masks_beyond_active_classes_are_ignored():
+    base = {
+        "fixed_terms": ["a", "b"],
+        "latent_classes": 2,
+        "class_fixed": [["a", "b"], ["a"], ["unused"]],
+        "class_membership": [["m"], ["unused_member"]],
+        "dispersion": 0,
+    }
+    altered_unused = {
+        **base,
+        "class_fixed": [["a", "b"], ["a"], ["different"]],
+        "class_membership": [["m"], ["other"]],
+    }
+    assert spec_fingerprint(base) == spec_fingerprint(altered_unused)
+    altered_active = {
+        **base,
+        "class_fixed": [["a"], ["a", "b"], ["unused"]],
+    }
+    assert spec_fingerprint(base) != spec_fingerprint(altered_active)

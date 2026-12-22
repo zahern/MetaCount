@@ -10,6 +10,19 @@ from metacountregressor.search_fingerprint import SearchContext, spec_fingerprin
 from test_metaheuristic_perturbations import FakeEvaluator
 
 
+@pytest.fixture(autouse=True)
+def _preserve_global_rng_state():
+    import random
+
+    np_state = np.random.get_state()
+    py_state = random.getstate()
+    try:
+        yield
+    finally:
+        np.random.set_state(np_state)
+        random.setstate(py_state)
+
+
 def _cmf_df(n=30):
     rng = np.random.default_rng(11)
     return pd.DataFrame(

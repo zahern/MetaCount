@@ -727,10 +727,9 @@ class CMFMetaheuristicObjective:
                     raise NumericalEstimationError(
                         f"non-finite BIC from CMF family fit (value={score!r})"
                     )
-                if spec_fp is not None:
-                    self.fingerprint_cache[spec_fp] = (
-                        float(score), copy.deepcopy(dict(std_info or {}))
-                    )
+                # Cache only after ranking validation below; finite-score
+                # failures (e.g. significance-constrained penalties) must not
+                # be reused as successful fits.
             except Exception as exc:
                 expected = expected_failure(exc, context="CMF family search")
                 if expected is None:
@@ -790,6 +789,10 @@ class CMFMetaheuristicObjective:
         }
         if ranking_score < 1e12:
             self._cache[key] = result
+            if spec_fp is not None:
+                self.fingerprint_cache[spec_fp] = (
+                    float(score), copy.deepcopy(info)
+                )
         self.Last_Sol = result
         return result
 
@@ -1936,6 +1939,12 @@ class MultivariateSearchProblem:
             "best_decoded":        decoded,
             "best_bic":            best_bic,
             "pvalues":             best_pvalues,
+            "search_diagnostics":  getattr(
+                objective, "search_diagnostics", None
+            ),
+            "no_distinct_neighbor": bool(
+                getattr(objective, "no_distinct_neighbor", False)
+            ),
             "multivariate_metadata": self.metadata or {
                 "activity_cols":  self.activity_cols,
                 "covariate_cols": self.covariate_cols,

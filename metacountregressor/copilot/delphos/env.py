@@ -559,6 +559,8 @@ class DelphosCountEnv:
             return (fp is not None and fp not in seen_fps), fp
 
         for attempt in range(retries + 1):
+            if attempt > 0:
+                self.diagnostics.retries += 1
             if not mask.any():
                 break
             try:
@@ -576,9 +578,8 @@ class DelphosCountEnv:
                     if self.actions.action(int(idx)).kind != "terminate"
                 ]
                 has_distinct = any(_is_distinct(idx)[0] for idx in nonterm)
-                self.diagnostics.raw_proposals += 1
-                self.diagnostics.effective_proposals += 1
                 if not has_distinct:
+                    self.diagnostics.raw_proposals += 1
                     self.diagnostics.no_op_proposals += 1
                     self.diagnostics.fallback_enumerations += 1
                     self.diagnostics.no_distinct_neighbor += 1
@@ -593,8 +594,6 @@ class DelphosCountEnv:
                 self._sync_diagnostics()
                 return action, False
             self.diagnostics.no_op_proposals += 1
-            if attempt > 0 or retries > 0:
-                self.diagnostics.retries += 1
             mask[chosen] = False
             # terminate is not a heavy resample; keep it available only as
             # an explicit action (never auto-selected during resampling).
@@ -614,7 +613,6 @@ class DelphosCountEnv:
                 self._sync_diagnostics()
                 return action, True
         self.diagnostics.raw_proposals += 1
-        self.diagnostics.effective_proposals += 1
         self.diagnostics.no_op_proposals += 1
         self.diagnostics.no_distinct_neighbor += 1
         self.diagnostics.status = "no_distinct_neighbor"
@@ -650,10 +648,9 @@ class DelphosCountEnv:
             self.diagnostics.unique_evaluations += 1
             if not result.success:
                 self.diagnostics.failed_fits += 1
-            if fp is not None:
+            if fp is not None and result.success:
                 self._evaluated_fps.add(fp)
-                if result.success:
-                    self.fingerprint_cache[fp] = result
+                self.fingerprint_cache[fp] = result
             self._sync_diagnostics()
         return self._baseline_eval
 
@@ -683,14 +680,14 @@ class DelphosCountEnv:
 
         result = self._evaluate_raw(state, key=key)
         self.diagnostics.unique_evaluations += 1
-        if fp is not None:
-            self._evaluated_fps.add(fp)
-            if result.success:
+        if result.success:
+            if fp is not None:
+                self._evaluated_fps.add(fp)
                 self.fingerprint_cache[fp] = result
-        if not result.success:
+            self._eval_cache[key] = result
+        else:
             self.diagnostics.failed_fits += 1
         self._sync_diagnostics()
-        self._eval_cache[key] = result
         self.history.append(result)
         if result.success and (
             self.best_eval is None or result.bic < self.best_eval.bic

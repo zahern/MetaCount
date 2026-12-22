@@ -2491,10 +2491,18 @@ class ObjectiveFunction(object):
     def effective_spec(self, vector):
         """Canonical decoded specification for a legacy decision vector.
 
-        Mirrors the structural fields read by :meth:`get_distinct_model_parts`
-        but ignores genes that cannot affect the likelihood (for example the
-        mixing distribution / transform of an excluded or fixed variable).
-        The result is consumed by ``search_fingerprint.spec_fingerprint``.
+        Mirrors the structural fields consumed by :meth:`makeRegression`
+        (see :meth:`get_distinct_model_parts` and
+        :meth:`define_selfs_fixed_rdm_cor`) while ignoring genes that cannot
+        affect the likelihood.  In particular:
+
+        * transforms are attached to every active role that uses them
+          (fixed, grouped, random, correlated-random and heterogeneity);
+        * the mixing distribution is attached to random/correlated/grouped
+          terms and heterogeneity terms;
+        * role 6/9 genes and a single heterogeneity term are inactive in the
+          legacy estimator and collapse to the same specification;
+        * identity transform aliases (``no``/``nil``/0/1) are equivalent.
         """
         if isinstance(vector, np.ndarray):
             vec = vector.tolist()
@@ -2509,62 +2517,92 @@ class ObjectiveFunction(object):
         dists = vec[D:2 * D] if len(vec) >= 2 * D else []
         transforms = vec[2 * D:3 * D] if len(vec) >= 3 * D else []
         dispersion = vec[3 * D] if len(vec) > 3 * D else 0
-        dist_names = {
-            0: "normal", 1: "lognormal", 2: "triangular", 3: "uniform",
-            4: "neglognormal",
-        }
 
-        def _transform(name):
-            if name in (None, "", "no", "none", 0, "0"):
+        dist_names = {
+            0: "normal", 1: "ln_normal", 2: "triangular",
+            3: "uniform", 4: "neglognormal",
+        }
+        dist_aliases = {
+            "n": "normal", "normal": "normal",
+            "t": "triangular", "triangular": "triangular",
+            "u": "uniform", "uniform": "uniform",
+            "ln": "ln_normal", "ln_n": "ln_normal",
+            "ln_normal": "ln_normal", "lognormal": "ln_normal",
+            "log_normal": "ln_normal", "neglognormal": "neglognormal",
+            "tn": "tn_normal", "tn_n": "tn_normal",
+            "tn_normal": "tn_normal", "trunc_normal": "tn_normal",
+            "truncated_normal": "tn_normal",
+        }
+        identity_transforms = {
+            "", "no", "none", "nil", "identity", "0", "1", 0, 1,
+        }
+        known_transforms = {"log", "sqrt", "arcsin", "exp", "fact", "boxcox"}
+
+        def _transform(value):
+            if value in (None, 0, 1, "0", "1"):
                 return ""
-            return str(name)
+            text = str(value).strip().lower()
+            if text in identity_transforms or text not in known_transforms:
+                return ""
+            return text
+
+        def _dist(value):
+            if isinstance(value, (int, np.integer)):
+                return dist_names.get(int(value), str(value))
+            text = str(value).strip().lower()
+            return dist_aliases.get(text, text)
+
+        parsed = []
+        for i, name in enumerate(names):
+            raw_role = roles[i]
+            try:
+                role = int(raw_role)
+            except (TypeError, ValueError):
+                role = 0
+            if role not in (1, 2, 3, 4, 5):
+                # Role 0 excluded, and roles 6/9 are not read by the legacy
+                # get_distinct_model_parts()/define_selfs_fixed_rdm_cor().
+                continue
+            dist = _dist(dists[i]) if i < len(dists) else "normal"
+            tr = _transform(transforms[i]) if i < len(transforms) else ""
+            parsed.append((i, str(name), role, dist, tr))
+
+        # define_selfs_fixed_rdm_cor discards a single heterogeneity term.
+        het_count = sum(1 for _i, _n, role, _d, _t in parsed if role == 5)
+        keep_single_hetro = het_count > 1
 
         fixed = []
         rdm = []
         rdm_cor = []
         grouped = []
         hetro = []
-        hetro_var = []
-        zi = []
-        for i, name in enumerate(names):
-            role = roles[i]
-            try:
-                r = int(role)
-            except (TypeError, ValueError):
-                r = role
-            if r in (0, None):
-                continue
-            dist = dists[i] if i < len(dists) else "normal"
-            if isinstance(dist, (int, np.integer)):
-                dist = dist_names.get(int(dist), str(dist))
-            tr = _transform(transforms[i]) if i < len(transforms) else ""
-            if r == 1:
+        for _i, name, role, dist, tr in parsed:
+            if role == 1:
                 fixed.append(f"{name}:{tr}" if tr else name)
-            elif r == 2:
-                rdm.append(f"{name}:{dist}")
-            elif r == 3:
-                rdm_cor.append(f"{name}:{dist}")
-            elif r == 4:
-                grouped.append(f"{name}:{dist}")
-            elif r == 5:
-                hetro.append(f"{name}:{tr}" if tr else name)
-            elif r == 6:
-                zi.append(f"{name}:{tr}" if tr else name)
-            elif r == 9:
-                hetro_var.append(f"{name}:{tr}" if tr else name)
+            elif role == 2:
+                parts = [name, dist] + ([tr] if tr else [])
+                rdm.append(":".join(parts))
+            elif role == 3:
+                parts = [name, dist] + ([tr] if tr else [])
+                rdm_cor.append(":".join(parts))
+            elif role == 4:
+                parts = [name, dist] + ([tr] if tr else [])
+                grouped.append(":".join(parts))
+            elif role == 5 and keep_single_hetro:
+                parts = [name, dist] + ([tr] if tr else [])
+                hetro.append(":".join(parts))
 
-        spec = {
+        return {
             "family": "count",
             "fixed_terms": fixed,
             "rdm_terms": rdm,
             "rdm_cor_terms": rdm_cor,
             "grouped_terms": grouped,
             "hetro_in_means": hetro,
-            "hetro_in_variances": hetro_var,
-            "zi_terms": zi,
+            "hetro_in_variances": [],
+            "zi_terms": [],
             "dispersion": dispersion,
         }
-        return spec
 
     # TODO implement the interactions
 
