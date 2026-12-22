@@ -226,7 +226,11 @@ def test_identification_report_reports_stationarity():
                                   [True], draws, "poisson", off)
     assert rep["converged"] is True
     assert np.isfinite(rep["gradient_inf_norm"])
-    assert rep["gradient_inf_norm"] < 1e-3
+    # Stationarity is judged on the scale-invariant Newton decrement, not on
+    # the raw parameter-unit gradient (which can legitimately exceed 1e-3 for
+    # large-scale covariates at the optimum).
+    assert np.isfinite(rep["stationarity_gain"])
+    assert abs(rep["stationarity_gain"]) <= 1e-6
     assert rep["hessian_positive_definite"] is True
-    assert set(rep) >= {"gradient_inf_norm", "converged",
+    assert set(rep) >= {"gradient_inf_norm", "stationarity_gain", "converged",
                         "hessian_positive_definite", "identified"}
