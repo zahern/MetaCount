@@ -17,7 +17,13 @@ The source of truth is `metacountregressor/main_hpc_lc_patch.py`. It exports `fi
 
 ## Test maturity
 
-EMA04, EMA05 and EMA09 now have executable deterministic numerical fixtures and production helper assertions. They do not yet assert a live `compute_lc_posteriors` integration case; add that to EMA11 after constructing a package LC2/LC3 model. EMA01-03, EMA06-08 and EMA10 remain explicit RED skeletons. No test execution has been claimed.
+EMA01-EMA12 are now implemented against the production latent-class builder,
+EM runner, posterior API and diagnostics helpers.  EMA04, EMA05 and EMA09 use
+deterministic responsibility fixtures; EMA06 uses both exact classification
+fixtures and a live max-iteration EM run; EMA11 exercises real LC2 and LC3 NB2
+models through `build_model_from_manual_spec`, `fit_em`, `compute_lc_posteriors`
+and `fit_em_multistart`.  The local acceptance run completed with **13 passed**
+for the five PR A test modules.
 
 ## Implementation cautions
 

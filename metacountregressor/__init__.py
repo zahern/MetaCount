@@ -60,6 +60,11 @@ __all__ = [
     "boundary_lrt",
     "ExperimentBuilder",
     "StructureEvaluatorLC",
+    # Latent-class multi-start EM diagnostics (PR A)
+    "fit_em_multistart",
+    "EMAllStartsFailedError",
+    "class_responsibility_diagnostics",
+    "classify_em_termination",
     # Search failure classification and diagnostics
     "InvalidSpecificationError",
     "NumericalEstimationError",
@@ -386,6 +391,16 @@ _EXPORTS = {
     "joint_wald_test": ("significance", "joint_wald_test"),
     "terms_from_mapping": ("significance", "terms_from_mapping"),
     "StructureEvaluatorLC": ("experiment_package", "StructureEvaluatorLC"),
+    "fit_em_multistart": ("main_hpc_lc_patch", "fit_em_multistart"),
+    "EMAllStartsFailedError": ("em_class_diagnostics", "EMAllStartsFailedError"),
+    "class_responsibility_diagnostics": (
+        "em_class_diagnostics",
+        "class_responsibility_diagnostics",
+    ),
+    "classify_em_termination": (
+        "em_class_diagnostics",
+        "classify_em_termination",
+    ),
     "load_example16_3_model_data": ("sample_data", "load_example16_3_model_data"),
     "load_example16_3_raw_data": ("sample_data", "load_example16_3_raw_data"),
     "load_example_crash_data": ("sample_data", "load_example_crash_data"),

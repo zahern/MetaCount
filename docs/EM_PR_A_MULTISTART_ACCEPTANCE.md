@@ -26,18 +26,18 @@ Class effective count: `N_c=sum_i posterior[i,c]`. Class effective share: `N_c/N
 
 ## Package acceptance tests
 
-- [ ] **EMA01** Existing `fit_em` signature, return type and default deterministic outputs remain unchanged with multi-start disabled.
-- [ ] **EMA02** Explicit starts and seeds are reproducible, and independent start vectors/hashes are retained.
-- [ ] **EMA03** Each start uses the same data, model specification, training likelihood, tolerance and iteration budget.
-- [ ] **EMA04** Posterior responsibilities are finite, nonnegative and row-normalised; effective counts sum to N within 1e-8 relative tolerance.
-- [ ] **EMA05** An intentionally near-empty class is flagged using configurable effective-share threshold; no responsibility modification occurs.
-- [ ] **EMA06** An EM run reaching max_iter reports `MAX_ITER`, not `CONVERGED`; absent gradient evidence reports `NOT_MEASURED`.
-- [ ] **EMA07** Non-finite or failed starts are retained with reason and excluded from candidate selection; all-failed raises a typed failure with diagnostics.
-- [ ] **EMA08** The selected start maximises the specified **training** objective among admissible candidates; held-out data cannot affect selection.
-- [ ] **EMA09** Class permutation leaves effective-share and collapse verdicts unchanged; parameter comparisons are label-aligned.
-- [ ] **EMA10** Serialised receipts include seeds, init hashes, objective values, class diagnostics, package version and selected start; repeated runs reproduce results.
-- [ ] **EMA11** Two- and three-class Poisson/NB2 fixtures exercise actual `build_model_from_manual_spec`, `fit_em` and posterior APIs. A fixed K=3 oracle fit is not a search-recovery claim.
-- [ ] **EMA12** A matched baseline versus multi-start benchmark records objective, convergence rate, class collapse rate and runtime; no unverified improvement claim.
+- [x] **EMA01** Existing `fit_em` signature, return type and default deterministic outputs remain unchanged with multi-start disabled.
+- [x] **EMA02** Explicit starts and seeds are reproducible, and independent start vectors/hashes are retained.
+- [x] **EMA03** Each start uses the same data, model specification, training likelihood, tolerance and iteration budget.
+- [x] **EMA04** Posterior responsibilities are finite, nonnegative and row-normalised; effective counts sum to N within 1e-8 relative tolerance.
+- [x] **EMA05** An intentionally near-empty class is flagged using configurable effective-share threshold; no responsibility modification occurs.
+- [x] **EMA06** An EM run reaching max_iter reports `MAX_ITER`, not `CONVERGED`; absent gradient evidence reports `NOT_MEASURED`.
+- [x] **EMA07** Non-finite or failed starts are retained with reason and excluded from candidate selection; all-failed raises a typed failure with diagnostics.
+- [x] **EMA08** The selected start maximises the specified **training** objective among admissible candidates; held-out data cannot affect selection.
+- [x] **EMA09** Class permutation leaves effective-share and collapse verdicts unchanged; parameter comparisons are label-aligned.
+- [x] **EMA10** Serialised receipts include seeds, init hashes, objective values, class diagnostics, package version and selected start; repeated runs reproduce results.
+- [x] **EMA11** Two- and three-class Poisson/NB2 fixtures exercise actual `build_model_from_manual_spec`, `fit_em` and posterior APIs. A fixed K=3 oracle fit is not a search-recovery claim.
+- [x] **EMA12** A matched baseline versus multi-start benchmark records objective, convergence rate, class collapse rate and runtime; no unverified improvement claim.
 
 ## Test files to implement
 
@@ -49,3 +49,31 @@ Class effective count: `N_c=sum_i posterior[i,c]`. Class effective share: `N_c/N
 ## Merge gate
 
 All EMA01-EMA12 must be implemented and pass; existing LC and package tests must remain green. Run `python -m pytest -q tests/test_em_multistart_contract.py tests/test_em_class_diagnostics.py tests/test_em_multistart_integration.py` after implementation, plus the existing full suite. Do not report test execution before actual runs. Preserve historical experiment artifacts. The follow-on PR B will implement split-and-merge and objective-preserving repairs; PR C will integrate search and synthetic three-class structure recovery.
+
+## Local implementation status (2026-12-23)
+
+EMA01-EMA12 are implemented on the PR branch.  `fit_em_multistart` lives in
+`metacountregressor.main_hpc_lc_patch` and is re-exported by the package root;
+read-only responsibility/termination helpers live in
+`metacountregressor.em_class_diagnostics`.  The existing `fit_em` API,
+default return type and deterministic outputs were left unchanged.
+
+The three-class integration test uncovered and fixed an existing M-step bug:
+`_make_gamma_objective` sliced the concatenated gamma vector using absolute
+full-parameter offsets, which produced empty slices for non-optimised classes
+when `C >= 3`.  Gamma slices are now relative to the concatenated gamma vector;
+both LC2 and LC3 NB2 integration tests pass.
+
+Executed locally:
+
+```bash
+python -m pytest tests/test_em_class_diagnostics.py \
+  tests/test_em_multistart_contract.py tests/test_em_multistart_receipts.py \
+  tests/test_em_multistart_integration.py tests/test_em_multistart_benchmark.py -q
+```
+
+Result: **13 passed**.  Existing LC/model-spec regression tests
+(`test_lc_patch_modelspec_parity.py`, `test_nb_parameterization.py`,
+`test_prediction_levels.py`, `test_delphos_membership.py`, selected
+`test_experiment_builder.py` cases) also passed.  PR B (split-and-merge) and
+PR C (search and three-class recovery) remain out of scope for this branch.
