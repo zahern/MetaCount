@@ -1,5 +1,14 @@
 """Shared deterministic spatial-temporal specification and feature compiler."""
 
+from .estimation import (
+    FAMILIES,
+    FAMILY_CAPABILITIES,
+    EstimationError,
+    FittedSpatialTemporalModel,
+    check_family_capabilities,
+    fit_spatial_temporal,
+)
+from .search import CandidateSpace, Gene, SearchResult, search_spatial_temporal
 from .compiler import (
     COMPILER_CAPABILITIES,
     SOURCE_TYPES,
@@ -45,6 +54,16 @@ from .specification import (
 )
 
 __all__ = [
+    "FAMILIES",
+    "FAMILY_CAPABILITIES",
+    "EstimationError",
+    "FittedSpatialTemporalModel",
+    "check_family_capabilities",
+    "fit_spatial_temporal",
+    "CandidateSpace",
+    "Gene",
+    "SearchResult",
+    "search_spatial_temporal",
     "COMPILER_CAPABILITIES",
     "SOURCE_TYPES",
     "TemporalLeakageError",

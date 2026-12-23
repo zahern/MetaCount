@@ -1,10 +1,10 @@
 # Spatial-temporal specification and feature compiler
 
 `metacountregressor.spatial_temporal` is a family-independent layer that turns
-a declarative specification into a deterministic design matrix. The same
-compiled design is meant to feed Poisson, NB1/NB2 and Gaussian estimators.
-Estimator adapters are the next stage (PR B) and are **not** part of this
-layer yet, so nothing here claims estimator support.
+a declarative specification into a deterministic design matrix, and then fits,
+searches and validates models on it. One compiled design feeds Poisson, NB2,
+NB1 and Gaussian estimator adapters (see
+[Estimation and candidate search](#estimation-and-candidate-search)).
 
 The layer has no CMF dependency: it imports and runs with every CMF module
 blocked (tested as ST-A07).
@@ -147,4 +147,71 @@ spec = SpatialTemporalSpec(
 design = compile_design(spec, frame, rank_policy="drop")
 log_offset = design.linear_offset("log")                   # log(vmt), never a design column
 assert design.exposure.kind == "log_exposure" and "vmt" not in design.columns
+```
+
+## Estimation and candidate search
+
+`fit_spatial_temporal(spec, frame, y_col, family)` compiles the frame and fits
+one family by maximum likelihood with statsmodels:
+
+| Family | Variance |
+|---|---|
+| `poisson` | `mu` |
+| `nb2` | `mu + alpha * mu**2` |
+| `nb1` | `mu * (1 + alpha)` |
+| `gaussian` | `sigma**2` |
+
+- Each family declares its capabilities, so an incompatible specification is
+  rejected before anything is estimated. Gaussian cannot take log exposure, and
+  no family implements stochastic AR1/CAR dependence.
+- On equidispersed counts the NB dispersion tends to 0. Those fits are flagged
+  `dispersion_at_boundary` rather than reported as failures.
+- The fitted model provides `summary()`, `term_tests()` (a joint Wald test per
+  parameter group), segment-time `predict()` (also at a forecast issue time,
+  through the leakage guard), held-out `score()`, and `to_json()` / `from_json()`.
+
+`search_spatial_temporal(base, frame, y_col, ...)` derives one gene per term
+block from the base specification and generates the candidates.
+
+- **Genes:** each fixed effect, trend level, each cyclic term, harmonic order,
+  the event layer with its relative time and covariates, and each interaction,
+  under the main-effect hierarchy.
+- **Fitting:** it pairs candidates with families, rejects incompatible pairs
+  first, and fits the rest (cached by the effective-spec fingerprint).
+- **Ranking:** it uses `metacountregressor.significance`: `bic`,
+  `significance_constrained` or `significance_penalized`, with one joint-Wald
+  term per parameter group.
+- **Strategy:** small spaces are searched exhaustively, and larger ones by
+  greedy backward elimination.
+- **Validation:** the winner is refitted for verification and can be scored
+  on held-out rows against the intercept-only model.
+- Search p-values are exploratory; refit the winner before reporting inference.
+
+```python
+import numpy as np
+import pandas as pd
+from metacountregressor.spatial_temporal import (
+    SpatialSpec, SpatialTemporalSpec, TemporalSpec, search_spatial_temporal)
+
+rng = np.random.default_rng(1)
+rows = []
+for seg, lanes in (("a", 2.0), ("b", 3.0), ("c", 4.0)):
+    for ts in pd.date_range("2024-01-01", periods=21 * 24, freq="h"):
+        mu = np.exp(0.1 + 0.2 * lanes + 0.7 * (17 <= ts.hour <= 19))
+        rows.append({"segment": seg, "timestamp": ts, "lanes": lanes,
+                     "vehicles_km": 1.0, "crashes": rng.poisson(mu)})
+df = pd.DataFrame(rows)
+base = SpatialTemporalSpec(
+    spatial=SpatialSpec(unit_col="segment", fixed_effects=("lanes",)),
+    temporal=TemporalSpec(time_unit="hours", frequency="hourly", reference_origin="2024-01-01",
+                          trend="linear", cyclic=("hour_of_day", "weekend"),
+                          reference_levels={"hour_of_day": 0, "weekend": 0}),
+    exposure_col="vehicles_km")
+train, test = df[df.timestamp < "2024-01-18"], df[df.timestamp >= "2024-01-18"]
+result = search_spatial_temporal(base, train, "crashes", families=("poisson", "nb2"),
+                                 ranking_policy="significance_constrained",
+                                 validation_frame=test)
+assert result.winner is not None
+predictions = result.predict(test)          # segment, timestamp, mu, variance
+assert result.validation["winner"]["rmse"] < result.validation["intercept_only"]["rmse"]
 ```
