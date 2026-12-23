@@ -298,6 +298,11 @@ def _validate_outcome_and_exposure(
     if exposure_col is None:
         exposure = np.ones(len(frame), dtype=float)
     else:
+        if exposure_col == outcome_col:
+            raise ValueError(
+                f"exposure column {exposure_col!r} is the outcome column; "
+                "the response cannot also be the exposure (self-prediction)"
+            )
         if exposure_col not in frame.columns:
             raise ValueError(
                 f"frame is missing exposure column {exposure_col!r}"
@@ -313,6 +318,37 @@ def _validate_outcome_and_exposure(
             raise ValueError(
                 f"exposure column {exposure_col!r} has negative values"
             )
+        # A zero-exposure row may legitimately have outcome zero.  Treat
+        # identity as self-prediction only when the outcome has positive values.
+        if (
+            len(y)
+            and np.any(y > 0)
+            and np.allclose(exposure, y, rtol=1e-9, atol=1e-12)
+        ):
+            raise ValueError(
+                f"outcome {outcome_col!r} and exposure {exposure_col!r} are "
+                "numerically identical; the response cannot be its own "
+                "exposure (self-prediction)"
+            )
+        # An exposure that is an exact affine function of the observed outcome
+        # is derived from that outcome.  Two distinct points always define a
+        # line, so require at least three rows before flagging affine leakage.
+        if (
+            len(y) >= 3
+            and float(np.std(y)) > 1e-12
+            and float(np.std(exposure)) > 1e-12
+        ):
+            slope, intercept = np.polyfit(y, exposure, 1)
+            if abs(float(slope)) > 1e-12:
+                fitted_exposure = slope * y + intercept
+                if np.allclose(
+                    exposure, fitted_exposure, rtol=1e-9, atol=1e-12
+                ):
+                    raise ValueError(
+                        f"exposure column {exposure_col!r} is an exact "
+                        f"function of outcome {outcome_col!r}; an "
+                        "outcome-derived exposure is not allowed"
+                    )
         zero = exposure == 0.0
         if (y[zero] > 0).any():
             raise ValueError(
@@ -855,6 +891,16 @@ def _fit_outcome_on_train(
     spec.validate()
     if family not in _COUNT_FAMILIES:
         raise ValueError("family must be 'poisson', 'nb' or 'nb1'")
+    if outcome_col in base_terms:
+        raise ValueError(
+            f"outcome column {outcome_col!r} cannot also be a base term; "
+            "this would self-predict the response"
+        )
+    if exposure_col is not None and exposure_col in base_terms:
+        raise ValueError(
+            f"exposure column {exposure_col!r} cannot also be a base term; "
+            "exposure enters as the offset, not as a free predictor"
+        )
     y, exposure = _validate_outcome_and_exposure(
         train_frame, outcome_col, exposure_col, fork="fit"
     )

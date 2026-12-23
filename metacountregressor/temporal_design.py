@@ -1148,18 +1148,27 @@ def temporal_neighbours(spec: TemporalSpec) -> list[TemporalSpec]:
         ("fourier", 2),
         ("fourier", 3),
     )
-    proposals = [
-        replace(spec, general=general, order=order)
-        for general, order in general_options
-    ]
-    proposals.extend(replace(spec, calendar=value) for value in CALENDAR_FAMILIES)
-    proposals.extend(replace(spec, event=value) for value in EVENT_FAMILIES)
-    proposals.extend(
-        replace(spec, interaction=value) for value in INTERACTION_FAMILIES
-    )
-    proposals.extend(
-        replace(spec, heterogeneity=value) for value in HETEROGENEITY_FAMILIES
-    )
+    proposals: list[TemporalSpec] = []
+
+    def _add(**changes: Any) -> None:
+        # Replacing a parent family can make a retained interaction invalid
+        # (for example road_class_phase requires event='phases').  Skip that
+        # proposal instead of aborting the whole neighbour list.
+        try:
+            proposals.append(replace(spec, **changes))
+        except ValueError:
+            pass
+
+    for general, order in general_options:
+        _add(general=general, order=order)
+    for value in CALENDAR_FAMILIES:
+        _add(calendar=value)
+    for value in EVENT_FAMILIES:
+        _add(event=value)
+    for value in INTERACTION_FAMILIES:
+        _add(interaction=value)
+    for value in HETEROGENEITY_FAMILIES:
+        _add(heterogeneity=value)
     unique: list[TemporalSpec] = []
     seen: set[str] = {base_hash}
     for proposal in proposals:

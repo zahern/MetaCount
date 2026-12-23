@@ -2242,6 +2242,12 @@ class ExperimentBuilder:
         self._ensure_columns_exist([id_col, y_col], "ExperimentBuilder")
         if offset_col is not None:
             self._ensure_columns_exist([offset_col], "ExperimentBuilder")
+            if offset_col == y_col:
+                raise ValueError(
+                    f"offset column {offset_col!r} is the response column; "
+                    "the response cannot also be the exposure offset "
+                    "(self-prediction)"
+                )
         if group_id_col is not None:
             self._ensure_columns_exist([group_id_col], "ExperimentBuilder")
 
