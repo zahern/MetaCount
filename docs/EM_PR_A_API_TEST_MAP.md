@@ -1,0 +1,27 @@
+# EMA01-EMA10: source API and fixture map
+
+The source of truth is `metacountregressor/main_hpc_lc_patch.py`. It exports `fit_em`, `fit_em_squarem`, `build_model_from_manual_spec`, `build_param_index`, `mixed_model_loglik`, `_seed_classes_from_clusters`, and `compute_lc_posteriors`. `compute_lc_posteriors(params, data, spec)` returns `(posterior, log_pi, logL)`; posterior is N x C. Existing `fit_em(..., return_trace=True)` returns `(best_params, trace)` with tuple rows `(iteration, T, m_iters, LL, delta_LL, class_shares)`, not a typed convergence status. The package also monkey-patches `main_hpc.fit_em` to SQUAREM, so direct `lc.fit_em` and `main_hpc.fit_em` are not interchangeable baseline paths.
+
+| Test | Existing source entry point | New or required interface | Fixture and assertion |
+|---|---|---|---|
+| EMA01 | `lc.fit_em`, `lc.fit_em_squarem` | Disabled multi-start compatibility | Deterministic NB2 LC2 builder, fixed initial vector, compare params/objective with corresponding baseline, not across standard vs SQUAREM |
+| EMA02 | `lc._seed_classes_from_clusters` | `fit_em_multistart` | Three seeded explicit starts, distinct init hashes, identical rerun |
+| EMA03 | `lc.fit_em` | `fit_em_multistart` instrumentation | Monkeypatch per-start runner; assert same data/spec/max_iter/tol and objective |
+| EMA04 | `lc.compute_lc_posteriors` | `em_class_diagnostics.class_responsibility_diagnostics` | Exact 4x2 responsibility matrix, counts 2/2, invalid rows rejected |
+| EMA05 | Existing in-loop `mean_w` and `min_class_proportion` | Read-only class diagnostics | 200x2 matrix with 0.5% effective second class; thresholds 5% vs 0.1%; no mutation |
+| EMA06 | `lc.fit_em(..., return_trace=True)` | Typed termination record | Distinguish max_iter, convergence, numerical failure, missing gradient; currently RED |
+| EMA07 | `lc.fit_em` | Multi-start failure receipt and typed all-failed exception | Inject valid/NaN/exception/capped start; retain every result |
+| EMA08 | `lc.mixed_model_loglik` (returns **negative** LL objective) | Multi-start training selection | Compare actual log likelihood `-float(mixed_model_loglik(...))`, not minimise raw LL |
+| EMA09 | `lc.compute_lc_posteriors` | Read-only class diagnostics | Permute 5x3 posterior columns and align counts/shares/hard labels |
+| EMA10 | `lc.build_param_index`, `lc.ModelSpec` | Versioned serialisable multi-start receipts | Hash init vectors; record spec, seed, objective, class diagnostics and selected ID |
+
+## Test maturity
+
+EMA04, EMA05 and EMA09 now have executable deterministic numerical fixtures and production helper assertions. They do not yet assert a live `compute_lc_posteriors` integration case; add that to EMA11 after constructing a package LC2/LC3 model. EMA01-03, EMA06-08 and EMA10 remain explicit RED skeletons. No test execution has been claimed.
+
+## Implementation cautions
+
+- The current `fit_em` uses temperature-annealed E-step weights and an in-loop class-balance prior. The final untempered posterior returned by `compute_lc_posteriors` is not necessarily identical to the last tempered E-step weights. Label diagnostics accordingly.
+- The existing EM trace does not identify termination cause. A short trace is not proof of convergence, and reaching the cap must be `MAX_ITER`.
+- Diagnostics are observational; do not modify `tau`, apply floors or silently alter the optimisation objective.
+- Do not confuse a model's posterior occupancy with statistically distinguishable class-specific distributions.
