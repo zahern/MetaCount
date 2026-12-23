@@ -363,14 +363,14 @@ def test_dependence_is_metadata_only():
     assert d.schema_fingerprint != plain.schema_fingerprint  # metadata is in the schema
 
 
-def test_events_and_interactions_are_left_to_the_event_layer():
-    with pytest.raises(UnsupportedCapabilityError, match="#63"):
-        SpatialTemporalCompiler(SpatialTemporalSpec(
-            spatial=SpatialSpec(), temporal=temporal(), event=EventSpec()))
-    with pytest.raises(UnsupportedCapabilityError, match="interactions"):
-        SpatialTemporalCompiler(SpatialTemporalSpec(
-            spatial=SpatialSpec(fixed_effects=("lanes",)), temporal=temporal(trend="linear"),
-            interactions=(InteractionTerm("lanes", "trend"),)))
+def test_unsupported_capabilities_are_refused_not_dropped(monkeypatch):
+    import metacountregressor.spatial_temporal.compiler as C
+    restricted = C.EstimatorCapabilities(
+        name="no_harmonics",
+        supported=C.COMPILER_CAPABILITIES.supported - {C.TEMPORAL_HARMONICS})
+    monkeypatch.setattr(C, "COMPILER_CAPABILITIES", restricted)
+    with pytest.raises(UnsupportedCapabilityError, match="temporal_harmonics"):
+        SpatialTemporalCompiler(_rich_spec())
 
 
 def test_compiled_design_is_read_only_and_family_neutral():

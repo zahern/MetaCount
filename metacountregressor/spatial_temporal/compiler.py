@@ -20,11 +20,32 @@ family, link or optimizer.
 
 Scope
 -----
-This module compiles spatial fixed effects and general temporal terms
-(trend, cyclic categoricals, harmonics). Event-relative terms and
-spatial-temporal interactions are compiled by the event/interaction layer
-(issue #63); a specification that requires them is rejected with
-:class:`UnsupportedCapabilityError` instead of being silently truncated.
+Spatial fixed effects, general temporal terms (trend, cyclic categoricals,
+harmonics), event-relative terms (window indicators, piecewise relative time,
+event covariates) and spatial x temporal/event interactions. Every column
+carries a provenance tag -- ``spatial``, ``general_temporal``, ``event`` or
+``interaction`` (``intercept`` for the constant) -- for search and inference.
+
+Event schedule contract (generic; not specific to any venue or study)
+--------------------------------------------------------------------
+The frame carries the schedule in ``EventSpec.event_id_col``, ``start_col``
+and ``end_col`` (plus ``priority_col`` and covariates when configured). The
+schedule is the set of distinct events found there; rows whose event id is
+missing just carry no schedule information. Each row's relative time is then
+measured against *every* scheduled event (``t = row time - event start`` in
+``window_unit``, default the temporal ``time_unit``), so a row can fall in the
+post window of one event and the pre window of the next. Events apply to all
+units; segment- or covariate-specific event effects are expressed with
+interactions. ``end_col`` must not precede ``start_col``; it is validated and
+recorded but windows are defined relative to the start.
+
+Overlap attribution (``EventSpec.overlap_policy``), when a row falls in the
+windows of several events: ``error`` raises; ``sum``/``allow`` add the
+contributions of all events; ``nearest`` keeps the event with the smallest
+``|t|``; ``first``/``last`` the earliest/latest start; ``priority`` the
+lowest ``priority_col`` value (rank 1 first); ``highest_priority`` the
+highest. Ties break on start time, then event id. Outside every window all
+event terms are exactly zero.
 
 Conventions
 -----------
@@ -60,6 +81,10 @@ import numpy as np
 import pandas as pd
 
 from .specification import (
+    EVENT_COVARIATES,
+    EVENT_RELATIVE_TIME,
+    EVENT_WINDOWS,
+    INTERACTIONS,
     DEPENDENCE_AR1,
     DEPENDENCE_CAR,
     IDENTITY_EXPOSURE,
@@ -87,7 +112,7 @@ __all__ = [
 
 COMPILER_SCHEMA_VERSION = "spatial_temporal_design_v1"
 
-#: Capabilities this compiler implements (events/interactions: issue #63).
+#: Deterministic capabilities this compiler implements.
 COMPILER_CAPABILITIES = EstimatorCapabilities(
     name="spatial_temporal_compiler_v1",
     supported=frozenset({
@@ -95,6 +120,10 @@ COMPILER_CAPABILITIES = EstimatorCapabilities(
         TEMPORAL_TREND,
         TEMPORAL_CYCLIC,
         TEMPORAL_HARMONICS,
+        EVENT_WINDOWS,
+        EVENT_RELATIVE_TIME,
+        EVENT_COVARIATES,
+        INTERACTIONS,
         LOG_EXPOSURE,
         IDENTITY_EXPOSURE,
         IDENTITY_OFFSET,
@@ -118,6 +147,7 @@ _TIME_UNIT_SECONDS = {
 }
 
 _RANK_POLICIES = ("error", "warn", "drop")
+_MISSING_EVENT_POLICIES = ("error", "zero")
 _UNSEEN_POLICIES = ("error", "reference")
 
 
@@ -307,10 +337,15 @@ class SpatialTemporalCompiler:
         ``"reference"`` (all of that term's indicators are zero, i.e. the row
         is coded at the reference level; requires a reference level).
     rank_tol : relative singular-value tolerance for the rank test.
+    missing_event_metadata : an event covariate missing for a scheduled event:
+        ``"error"`` (default) or ``"zero"`` (that event contributes 0 to the
+        covariate's event term; recorded in diagnostics). A missing event start
+        is always an error.
     """
 
     def __init__(self, spec: SpatialTemporalSpec, *, rank_policy: str = "error",
-                 unseen_policy: str = "error", rank_tol: float = 1e-10):
+                 unseen_policy: str = "error", rank_tol: float = 1e-10,
+                 missing_event_metadata: str = "error"):
         if not isinstance(spec, SpatialTemporalSpec):
             raise SpecificationError(
                 f"spec must be a SpatialTemporalSpec; got {type(spec).__name__}")
@@ -318,24 +353,25 @@ class SpatialTemporalCompiler:
             raise SpecificationError(f"rank_policy must be one of {_RANK_POLICIES}")
         if unseen_policy not in _UNSEEN_POLICIES:
             raise SpecificationError(f"unseen_policy must be one of {_UNSEEN_POLICIES}")
-        # Events / interactions are compiled by the #63 layer: refuse rather
-        # than silently produce a truncated design. AR1/CAR declarations are
-        # not deterministic features: they pass through as metadata (the
-        # estimator adapter, not the compiler, must support them).
+        if missing_event_metadata not in _MISSING_EVENT_POLICIES:
+            raise SpecificationError(
+                f"missing_event_metadata must be one of {_MISSING_EVENT_POLICIES}")
+        # AR1/CAR declarations are not deterministic features: they pass
+        # through as metadata (the estimator adapter, not the compiler, must
+        # support them). Anything else unsupported is refused, never dropped.
         missing = sorted(set(spec.required_capabilities())
                          - set(COMPILER_CAPABILITIES.supported)
                          - {DEPENDENCE_AR1, DEPENDENCE_CAR})
         if missing:
             raise UnsupportedCapabilityError(
-                "the spatial-temporal compiler does not compile: "
-                + ", ".join(missing)
-                + " (event-relative terms and interactions are compiled by the "
-                "event/interaction layer, issue #63)")
+                "the spatial-temporal compiler does not compile: " + ", ".join(missing))
+        self.missing_event_metadata = missing_event_metadata
         self.spec = spec
         self.rank_policy = rank_policy
         self.unseen_policy = unseen_policy
         self.rank_tol = float(rank_tol)
         self._validate_reference_constraints()
+        self._validate_events_and_interactions()
         self.vocabulary_: Optional[dict[str, tuple]] = None
         self.dropped_columns_: tuple = ()
 
@@ -362,6 +398,36 @@ class SpatialTemporalCompiler:
             if term in refs and refs[term] not in _CYCLIC_DOMAINS[term]:
                 raise SpecificationError(
                     f"reference level {refs[term]!r} is outside the domain of {term!r}")
+
+    def _validate_events_and_interactions(self) -> None:
+        sp, tp, ev = self.spec.spatial, self.spec.temporal, self.spec.event
+        if ev is not None and sp.include_intercept:
+            ws = ev.windows                                     # sorted by start
+            covers = (ws[0].start is None and ws[-1].end is None and all(
+                a.end is not None and b.start is not None and a.end == b.start
+                for a, b in zip(ws, ws[1:])))
+            if covers:
+                raise SpecificationError(
+                    "event windows cover the whole relative-time axis, so once any "
+                    "event is scheduled the window indicators sum to the intercept; "
+                    "bound the windows (outside-window rows are the reference) or "
+                    "set include_intercept=False")
+        refs = dict(sp.reference_levels)
+        for it in self.spec.interactions:
+            left, right = it.left, it.right
+            spatial_terms = set(sp.fixed_effects) | set(sp.coordinates) | {sp.unit_col}
+            s_term = left if left in spatial_terms else right
+            # main-effect hierarchy: the spatial term must be compiled as a
+            # main effect (coordinates / unit id only via fixed_effects)
+            if s_term not in sp.fixed_effects:
+                raise SpecificationError(
+                    f"interaction {it.name!r} violates the main-effect hierarchy: "
+                    f"{s_term!r} must also be a spatial fixed effect")
+            if s_term in sp.categorical_terms and s_term not in refs:
+                raise SpecificationError(
+                    f"interaction {it.name!r} needs a reference level for "
+                    f"categorical term {s_term!r} (its main effect and the other "
+                    "term's main effect would otherwise be aliased)")
 
     # -- frame preparation -------------------------------------------------
     def _prepare(self, frame: pd.DataFrame) -> pd.DataFrame:
@@ -416,8 +482,19 @@ class SpatialTemporalCompiler:
                 raise SpecificationError(f"duplicate feature name {name!r}")
             blocks.append(np.asarray(values, dtype=float).reshape(-1, 1))
             cols.append(name)
-            info[name] = {"group": group, **meta}
+            if group == "intercept":
+                prov = "intercept"
+            elif group.startswith("spatial"):
+                prov = "spatial"
+            elif group.startswith("temporal"):
+                prov = "general_temporal"
+            elif group.startswith("event"):
+                prov = "event"
+            else:
+                prov = "interaction"
+            info[name] = {"group": group, "provenance": prov, **meta}
             groups.setdefault(group, []).append(name)
+            return name
 
         n = len(work)
         sp, tp = self.spec.spatial, self.spec.temporal
@@ -492,8 +569,46 @@ class SpatialTemporalCompiler:
                         kind="harmonic", period=float(h.period), order=k, part=part,
                         time_unit=tp.time_unit)
 
+        # term name -> compiled columns, for interaction expansion
+        term_cols: dict[str, list] = {}
+        for c in cols:
+            meta = info[c]
+            src = meta.get("source")
+            if meta["provenance"] == "spatial":
+                term_cols.setdefault(src, []).append(c)
+            elif meta["kind"] == "trend":
+                term_cols.setdefault("trend", []).append(c)
+            elif meta["kind"] == "cyclic":
+                term_cols.setdefault(meta["group"].split(":", 1)[1], []).append(c)
+            elif meta["kind"] == "harmonic":
+                term_cols.setdefault("harmonic", []).append(c)
+
+        event_diag = {}
+        if self.spec.event is not None:
+            event_diag = self._add_event_terms(work, wall, add, term_cols)
+
+        values = {c: blocks[i][:, 0] for i, c in enumerate(cols)}
+        for it in self.spec.interactions:
+            sp_terms = set(sp.fixed_effects)
+            s_term, o_term = ((it.left, it.right) if it.left in sp_terms
+                              else (it.right, it.left))
+            s_cols = term_cols.get(s_term, [])
+            o_cols = term_cols.get(o_term, [])
+            if not s_cols or not o_cols:
+                raise SpecificationError(
+                    f"interaction {it.name!r} has no compiled columns for "
+                    f"{s_term if not s_cols else o_term!r}")
+            for a in s_cols:
+                for b in o_cols:
+                    nm = add(f"{a}__x__{b}", values[a] * values[b],
+                             f"interaction:{it.name}", source=(a, b),
+                             kind="interaction", terms=(s_term, o_term))
+                    values[nm] = blocks[-1][:, 0]
+
         X = np.hstack(blocks) if blocks else np.zeros((n, 0))
         diagnostics = self._rank_diagnostics(X, cols)
+        if event_diag:
+            diagnostics = dict(diagnostics, events=event_diag)
         if diagnostics["aliased_columns"]:
             msg = ("design is rank deficient (rank %d < %d columns); aliased: %s"
                    % (diagnostics["rank"], len(cols),
@@ -567,6 +682,132 @@ class SpatialTemporalCompiler:
             schema=MappingProxyType(schema),
             schema_fingerprint=_canonical_hash(schema),
         )
+
+    # -- events -------------------------------------------------------------
+    def _event_schedule(self, work: pd.DataFrame) -> pd.DataFrame:
+        ev, tp = self.spec.event, self.spec.temporal
+        cols = [ev.event_id_col, ev.start_col, ev.end_col]
+        if ev.priority_col:
+            cols.append(ev.priority_col)
+        cols += list(ev.covariates)
+        rows = work.loc[work[ev.event_id_col].notna(), cols]
+        if rows[[ev.start_col]].isna().any().any():
+            raise SpecificationError("scheduled event(s) with a missing start time")
+        sched = []
+        for eid, grp in rows.groupby(ev.event_id_col, sort=False):
+            first = grp.iloc[0]
+            for c in cols[1:]:
+                vals = grp[c]
+                distinct = set(vals.dropna().tolist())
+                if len(distinct) > 1:
+                    raise SpecificationError(
+                        f"event {eid!r} has inconsistent {c!r} values across rows: "
+                        + ", ".join(sorted(map(repr, distinct))))
+            rec = {"event_id": eid}
+            for c in cols[1:]:
+                nn = grp[c].dropna()
+                rec[c] = nn.iloc[0] if len(nn) else np.nan
+            sched.append(rec)
+        if not sched:
+            return pd.DataFrame(columns=["event_id", "start", "end"])
+        sched = pd.DataFrame(sched)
+        sched["start"] = _local_wall_clock(sched[ev.start_col], tp.time_zone, f"{ev.start_col!r}").values
+        if sched[ev.end_col].isna().any():
+            raise SpecificationError("scheduled event(s) with a missing end time")
+        sched["end"] = _local_wall_clock(sched[ev.end_col], tp.time_zone, f"{ev.end_col!r}").values
+        if (sched["end"] < sched["start"]).any():
+            bad = sched.loc[sched["end"] < sched["start"], "event_id"].tolist()
+            raise SpecificationError(f"event end precedes start for: {bad!r}")
+        sched["_key"] = [_level_sort_key(e) for e in sched["event_id"]]
+        sched = sched.sort_values(["start", "_key"], kind="mergesort").reset_index(drop=True)
+        return sched.drop(columns="_key")
+
+    def _add_event_terms(self, work, wall, add, term_cols) -> dict:
+        ev, tp = self.spec.event, self.spec.temporal
+        n = len(work)
+        sched = self._event_schedule(work)
+        E = len(sched)
+        unit = ev.window_unit or tp.time_unit
+        windows = ev.windows
+        if E:
+            # normalise both to nanoseconds: pandas may store different
+            # resolutions (us vs ns), and asi8 returns the native unit
+            starts = pd.DatetimeIndex(sched["start"]).as_unit("ns").asi8
+            rows_ns = pd.DatetimeIndex(wall).as_unit("ns").asi8
+            T = (rows_ns[:, None] - starts[None, :]) / 1e9 / _TIME_UNIT_SECONDS[unit]
+            widx = np.full((n, E), -1, dtype=int)
+            for k, w in enumerate(windows):
+                lo = -np.inf if w.start is None else w.start
+                hi = np.inf if w.end is None else w.end
+                widx[(T >= lo) & (T < hi)] = k
+            inside = widx >= 0
+        else:
+            T = np.zeros((n, 0)); widx = np.zeros((n, 0), int); inside = widx >= 0
+        n_in = inside.sum(axis=1)
+        policy = ev.overlap_policy
+        W = inside.astype(float)
+        overlapping = int((n_in > 1).sum())
+        if overlapping:
+            if policy == "error":
+                raise SpecificationError(
+                    f"{overlapping} row(s) fall in the windows of more than one event; "
+                    "choose an EventSpec.overlap_policy (sum, nearest, first, last, "
+                    "priority, highest_priority) or narrow the windows")
+            if policy not in ("sum", "allow"):
+                order = np.arange(E)                    # sched sorted by start, id
+                if policy == "nearest":
+                    score = np.where(inside, np.abs(T), np.inf)
+                    key = score * (E + 1) + order[None, :]  # tie: earlier start/id
+                elif policy == "first":
+                    key = np.where(inside, order[None, :].astype(float), np.inf)
+                elif policy == "last":
+                    key = np.where(inside, -order[None, :].astype(float), np.inf)
+                else:
+                    pr = pd.to_numeric(sched[ev.priority_col], errors="coerce").to_numpy(float)
+                    if np.isnan(pr).any():
+                        raise SpecificationError("priority_col missing for scheduled event(s)")
+                    sign = 1.0 if policy == "priority" else -1.0
+                    key = np.where(inside, sign * pr[None, :] * (E + 1) + order[None, :], np.inf)
+                best = np.argmin(key, axis=1)
+                W = np.zeros((n, E))
+                rows = np.where(n_in > 0)[0]
+                W[rows, best[rows]] = 1.0
+        for k, w in enumerate(windows):
+            ind = (W * (widx == k)).sum(axis=1) if E else np.zeros(n)
+            c = add(f"event:window[{w.name}]", ind, "event:window", source="event",
+                    kind="event_window", window=w.name, start=w.start, end=w.end,
+                    window_unit=unit)
+            term_cols.setdefault(w.name, []).append(c)
+            term_cols.setdefault("event", []).append(c)
+        if ev.relative_time != "none":
+            powers = (1,) if ev.relative_time == "linear" else (1, 2)
+            for k, w in enumerate(windows):
+                for pw in powers:
+                    vals = (W * (widx == k) * (T ** pw)).sum(axis=1) if E else np.zeros(n)
+                    suffix = "" if pw == 1 else f"^{pw}"
+                    c = add(f"event:relative_time{suffix}[{w.name}]", vals,
+                            "event:relative_time", source="event", kind="event_relative_time",
+                            window=w.name, power=pw, window_unit=unit)
+                    term_cols.setdefault("relative_time", []).append(c)
+        missing_meta = {}
+        for cov in ev.covariates:
+            v = pd.to_numeric(sched[cov], errors="coerce").to_numpy(float) if E else np.zeros(0)
+            bad = ~np.isfinite(v)
+            if bad.any():
+                ids = sched.loc[bad, "event_id"].tolist()
+                if self.missing_event_metadata == "error":
+                    raise SpecificationError(
+                        f"event covariate {cov!r} is missing for event(s) {ids!r}; "
+                        "supply it or use missing_event_metadata='zero'")
+                missing_meta[cov] = ids
+                v = np.where(bad, 0.0, v)
+            vals = (W * inside * v[None, :]).sum(axis=1) if E else np.zeros(n)
+            c = add(f"event:{cov}", vals, "event:covariate", source=cov, kind="event_covariate")
+            term_cols.setdefault(cov, []).append(c)
+        return {"n_events": int(E), "overlap_policy": policy,
+                "rows_in_multiple_windows": overlapping,
+                "rows_in_any_window": int((n_in > 0).sum()),
+                "missing_event_metadata": missing_meta}
 
     def compile(self, frame: pd.DataFrame) -> CompiledDesign:
         """``fit(frame).transform(frame)``."""
