@@ -89,6 +89,16 @@ def test_a16_incumbent_and_cache_survive_failed_candidate(
     # Restore the real optimizer.  A new valid candidate must fit and cache
     # normally, while the earlier result stays intact.
     monkeypatch.setattr(main_hpc, "run_lbfgs_with_trace", original_optimizer)
+    # The evaluator blacklists structures that failed estimation (search
+    # failure handling, #49/#50); real failures are deterministic, so that is
+    # correct. The failure injected above is transient by construction, so
+    # forget it before checking that a candidate the SA may already have
+    # tried now fits and caches normally.
+    evaluator._failed_structures.clear()
+    # Also drop the "same structure as the previous request" guard, which
+    # would otherwise return the historic 1e12 penalty if the SA's last
+    # (failed) request was this structure.
+    evaluator.structure_cache.clear()
     new_decision = np.array([1, 1, 1, 0, 0, 0, 0], dtype=int)
     new_score = float(evaluator.fitness(new_decision))
     assert np.isfinite(new_score)
