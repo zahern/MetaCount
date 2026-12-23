@@ -1,4 +1,14 @@
-"""Shared deterministic spatial-temporal specification package."""
+"""Shared deterministic spatial-temporal specification and feature compiler."""
+
+from .compiler import (
+    COMPILER_CAPABILITIES,
+    CompiledDesign,
+    CompiledOffset,
+    RankDeficiencyError,
+    SpatialTemporalCompiler,
+    UnseenCategoryError,
+    compile_design,
+)
 
 from .specification import (
     CAPABILITY_CONTRACT,
@@ -32,6 +42,13 @@ from .specification import (
 )
 
 __all__ = [
+    "COMPILER_CAPABILITIES",
+    "CompiledDesign",
+    "CompiledOffset",
+    "RankDeficiencyError",
+    "SpatialTemporalCompiler",
+    "UnseenCategoryError",
+    "compile_design",
     "CAPABILITY_CONTRACT",
     "CAPABILITY_DESCRIPTIONS",
     "DEPENDENCE_AR1",
