@@ -11,6 +11,7 @@ random terms (rho gene).  The winner is refitted and turned into a CMF
 catalogue with the AADT attribution of the lower-tier terms.
 """
 
+import copy
 import random
 import zlib
 from types import SimpleNamespace
@@ -21,6 +22,10 @@ from scipy.stats import chi2
 
 from . import GA_CMF_AADT_JAX as G
 from .metaheuristics import SparseEA_AGDS
+try:
+    from .search_fingerprint import spec_fingerprint
+except ImportError:
+    from search_fingerprint import spec_fingerprint
 try:
     from .significance import (
         Candidate,
@@ -806,6 +811,7 @@ class CMFAGDSObjective:
         if self.max_insig is not None and self.max_insig < 0:
             raise ValueError("max_insig must be non-negative or None")
         self.cache = {}
+        self.fingerprint_cache = {}
         self.failure_tracker = SearchFailureTracker()
         K = self.K
         # One slot domain per tier: 0 absent from that tier, 1 fixed, 2.. random
@@ -1453,9 +1459,15 @@ class CMFAGDSObjective:
                tuple(d for d, r in zip(sp["dist_upper"], sp["rand_upper"]) if r),
                tuple(d for d, r in zip(sp["dist_lower"], sp["rand_lower"]) if r),
                sp["model"], sp["rho"])
+        spec_fp = spec_fingerprint(sp)
         if key in self.cache:
             out = dict(self.cache[key])
             out["layout"] = list(layout)
+            return out
+        if spec_fp is not None and spec_fp in self.fingerprint_cache:
+            out = copy.deepcopy(self.fingerprint_cache[spec_fp])
+            out["layout"] = list(layout)
+            self.Last_Sol = dict(out)
             return out
         violations = self.constraint_violations(sp)
         if violations:
@@ -1566,6 +1578,8 @@ class CMFAGDSObjective:
             # Keep successful fits cached, but never cache failed estimates or
             # rule-rejected penalty values as successful fitness.
             self.cache[key] = dict(result)
+            if spec_fp is not None:
+                self.fingerprint_cache[spec_fp] = copy.deepcopy(result)
         self.Last_Sol = dict(result)
         return result
 
@@ -1728,7 +1742,8 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "pareto_size": len(front),
                         "failure_counts": dict(diag["failure_counts"]),
                         "failures": [dict(f) for f in diag["failures"]],
-                        "failure_diagnostics": diag})
+                        "failure_diagnostics": diag,
+                        "search_diagnostics": getattr(agds, "search_diagnostics", None)})
             print(f"[search] seed {s}: Pareto={len(front)} "
                   f"selected BIC={fit:.3f} n_insig={selected_n_insig} "
                   f"({len(convergence.get('generation', []))} generations)")
@@ -1808,7 +1823,8 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "significance_ranking": ranking_payload,
                         "failure_counts": dict(diag["failure_counts"]),
                         "failures": [dict(f) for f in diag["failures"]],
-                        "failure_diagnostics": diag})
+                        "failure_diagnostics": diag,
+                        "search_diagnostics": getattr(agds, "search_diagnostics", None)})
             if convergence:
                 print(f"[search] seed {s}: best={float(fit):.3f} "
                       f"({len(convergence['generation'])} generations)")

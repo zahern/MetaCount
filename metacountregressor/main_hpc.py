@@ -62,6 +62,10 @@ except ImportError:
         nb2_logpmf_from_mean,
     )
 try:
+    from .search_fingerprint import spec_fingerprint
+except ImportError:
+    from search_fingerprint import spec_fingerprint
+try:
     from .Solvers_METAJAX import *  # type: ignore[attr-defined]
 except ImportError:
     from Solvers_METAJAX import *
@@ -5905,6 +5909,7 @@ class StructureEvaluator:
             )
 
         self.cache = {}
+        self.fingerprint_cache = {}
         # Bounded result cache.  cache memoises every distinct decision vector
         # ever scored; over a multi-hour chunked search the key space is
         # unbounded, so this plain dict was the dominant long-run RSS growth.
@@ -6212,6 +6217,12 @@ class StructureEvaluator:
             raise
 
         sig = self.structural_signature(spec_dict)
+        spec_fp = spec_fingerprint(spec_dict)
+        if spec_fp is not None and spec_fp in self.fingerprint_cache:
+            cached_value = self.fingerprint_cache[spec_fp]
+            value = cached_value.copy() if isinstance(cached_value, np.ndarray) else cached_value
+            self._cache_put(key, value)
+            return value
 
         if sig in self._failed_structures:
             _note("known_failed_structure")
@@ -6262,6 +6273,8 @@ class StructureEvaluator:
             if self.mode == "single":
                 value = bic_val
                 self._cache_put(key, value)
+                if spec_fp is not None:
+                    self.fingerprint_cache[spec_fp] = float(value)
                 self._last_successful_decision = decision.copy()
                 return value
 
@@ -6286,6 +6299,8 @@ class StructureEvaluator:
             value = np.array([bic_val, float(rmse)])
 
             self._cache_put(key, value)
+            if spec_fp is not None:
+                self.fingerprint_cache[spec_fp] = np.array(value, copy=True)
             self._last_successful_decision = decision.copy()
             return value
 
@@ -6792,7 +6807,8 @@ def structure_dimension(evaluator) -> int:
     return (4 * D + 2) if has_membership else (3 * D + 2)
 
 
-def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
+def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1,
+             max_spec_retries=None):
 
     np.random.seed(seed)
 
@@ -6803,7 +6819,8 @@ def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
     pop_size=pop_size,
     max_iter=max_iter,
     n_jobs=n_jobs,
-    save_history=True
+    save_history=True,
+    max_spec_retries=max_spec_retries
     )
     
 
@@ -6832,6 +6849,8 @@ def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
         "pareto_history": engine.pareto_history,
         "search_stats": engine.search_stats,
         "stats_csv": [stats_csv],   # list, for consistency with the sa/hc branch's one-per-restart shape
+        "search_diagnostics": engine.search_diagnostics,
+        "no_distinct_neighbor": bool(getattr(engine, "no_distinct_neighbor", False)),
     }
     attach_failure_diagnostics(result, evaluator, summarize=True)
     return result

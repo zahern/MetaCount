@@ -282,5 +282,10 @@ def run_generic_delphos(
         ),
         "episodes": len(history),
         "evaluations": int(len(env._eval_cache)),
+        "unique_evaluations": int(env.diagnostics.unique_evaluations),
+        "search_diagnostics": env.search_diagnostics,
+        "no_distinct_neighbor": bool(
+            getattr(env, "no_distinct_neighbor", False)
+        ),
         "search_result": {"history": [h.__dict__ for h in history]},
     }

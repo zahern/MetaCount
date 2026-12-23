@@ -457,7 +457,14 @@ class _ParallelFlakyEvaluator:
         self.cache = {}
 
     def build_spec(self, decision):
-        return {"fixed_terms": ["AADT"], "model": "poisson"}
+        # Distinct genotypes decode to distinct effective specs in this fake
+        # evaluator so parallel failure aggregation exercises several unique
+        # evaluations instead of one cached fingerprint.
+        return {
+            "fixed_terms": ["AADT"],
+            "model": "poisson",
+            "signature": [int(v) for v in decision],
+        }
 
     def structural_signature(self, spec):
         return ("parallel-flaky", tuple(spec.get("fixed_terms", [])))
@@ -525,6 +532,10 @@ def test_de_hs_parallel_search_keeps_failures_when_worker_raises(
     def fixed_population(self):
         pop = np.zeros((self.pop_size, self.dim), dtype=int)
         pop[:, 0] = 1
+        # Give each individual its own effective spec so the parallel batch
+        # exercises separate evaluations (and failure records).
+        for row in range(self.pop_size):
+            pop[row, 2] = row
         pop[2, 0] = 99
         return pop
 

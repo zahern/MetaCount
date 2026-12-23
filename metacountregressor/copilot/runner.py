@@ -675,8 +675,13 @@ def run_delphos_evaluator(
         "family": summary["family"],
         "n_obs": int(df_len if df_len is not None else getattr(evaluator, "N_train", 0)),
         "evaluations": int(len(env._eval_cache)),
+        "unique_evaluations": int(env.diagnostics.unique_evaluations),
         "episodes": len(history),
         "elapsed": time.time() - t0,
+        "search_diagnostics": env.search_diagnostics,
+        "no_distinct_neighbor": bool(
+            getattr(env, "no_distinct_neighbor", False)
+        ),
         "search_result": {"history": [h.__dict__ for h in history]},
         "log_tail": [],
     }

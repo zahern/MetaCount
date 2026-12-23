@@ -64,6 +64,11 @@ from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
 
+try:
+    from .search_fingerprint import SearchContext, score_is_failed
+except ImportError:  # flat import fallback
+    from search_fingerprint import SearchContext, score_is_failed
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 0. Fast diagonal Hessian t-statistics  (O(p) JAX forward-over-reverse)
@@ -816,6 +821,7 @@ class BanditGuidedSA:
         use_checker:    bool  = True,      # run IdentifiabilityChecker post-fit
         model:          str   = "nb",
         R:              int   = 200,
+        max_spec_retries: Optional[int] = None,
     ):
         self.builder    = builder
         self.evaluator  = evaluator
@@ -826,6 +832,12 @@ class BanditGuidedSA:
         self.T0         = t_start
         self.T_end      = t_end
         self.cooling    = alpha
+        self.max_spec_retries = max_spec_retries
+        self._search_context = None
+        self._repair_solver = None
+        self._diag_by_fp: Dict[str, Tuple[float, dict]] = {}
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
 
         n_vars = len(evaluator.vars)
         self.role_memory = AdaptiveRoleMemory(n_vars=n_vars, blend=blend)
@@ -985,6 +997,52 @@ class BanditGuidedSA:
         except Exception:
             return 0.0, {}
 
+    def _repair_layout(self, solution: np.ndarray) -> np.ndarray:
+        solver = self._repair_solver
+        if solver is None:
+            try:
+                from .Solvers_METAJAX import AdvancedSimulatedAnnealing
+            except ImportError:  # flat import fallback
+                from Solvers_METAJAX import AdvancedSimulatedAnnealing
+            solver = AdvancedSimulatedAnnealing(
+                self.evaluator,
+                dimension=2 * len(self.evaluator.vars) + 1,
+                max_iter=1,
+            )
+            self._repair_solver = solver
+        return np.asarray(
+            solver.repair(np.asarray(solution, dtype=int).copy()), dtype=int
+        )
+
+    def _evaluate_guarded(self, context: SearchContext, solution: np.ndarray):
+        prepared, fp, _spec = context.prepare(solution)
+        was_cached = bool(fp is not None and fp in context.cache_store)
+        raw = context.evaluate(
+            prepared,
+            lambda d: float(self.evaluator.fitness(np.asarray(d, dtype=int))),
+            fingerprint=fp,
+            failed_fn=score_is_failed,
+            repair=False,
+        )
+        raw = float(raw)
+        if was_cached:
+            if fp in self._diag_by_fp:
+                penalty, diag = self._diag_by_fp[fp]
+                return raw, penalty, diag
+            # The evaluator fit cache belongs to some other evaluation; do
+            # not read a stale _last_fit_cache for a pre-existing cache hit.
+            return raw, 0.0, {}
+        penalty = 0.0
+        diag = {}
+        if np.isfinite(raw) and raw < 1e11:
+            cache = getattr(self.evaluator, "_last_fit_cache", None)
+            penalty, diag = self._identifiability_penalty_from_cache(
+                cache, prepared
+            )
+        if fp is not None:
+            self._diag_by_fp[fp] = (penalty, diag)
+        return raw, penalty, diag
+
     def run(
         self,
         max_iter:    int  = 3000,
@@ -1002,8 +1060,21 @@ class BanditGuidedSA:
         """
         np.random.seed(seed)
 
-        current_sol   = self._initial_solution()
-        current_score = float(self.evaluator.fitness(current_sol))
+        context = SearchContext(
+            self.evaluator,
+            repair_fn=self._repair_layout,
+            max_retries=self.max_spec_retries,
+        )
+        self._search_context = context
+        self._diag_by_fp = {}
+        self.no_distinct_neighbor = False
+
+        current_sol   = self._repair_layout(self._initial_solution())
+        current_fp    = context.fingerprint(current_sol)
+        current_raw, current_pen, _current_diag = self._evaluate_guarded(
+            context, current_sol
+        )
+        current_score = current_raw
         best_sol      = current_sol.copy()
         best_score    = current_score
         T             = self.T0
@@ -1035,32 +1106,60 @@ class BanditGuidedSA:
             epsilon  = max(0.05, 0.3 - it / max_iter * 0.25)  # anneal exploration
 
             # ── Bandit proposal ───────────────────────────────────
-            var_idx, new_role, ctx = self.bandit.select_arm(
-                current_solution = current_sol,
-                current_bic      = current_score,
-                current_ll       = -current_score / 2.0,   # rough estimate
-                n_obs            = n_obs,
-                allowed_roles    = allowed_roles_map,
-                n_active         = n_active,
-                epsilon          = epsilon,
-            )
-            neighbor = self._apply_change(current_sol, var_idx, new_role)
+            last_arm = {"var_idx": None, "role": None, "ctx": None}
 
-            # ── Evaluate fitness (populates evaluator._last_fit_cache) ────
-            neighbor_score = float(self.evaluator.fitness(neighbor))
-
-            # ── Identifiability penalty from cached fit ───────────
-            # Reads _last_fit_cache that fitness() just populated.
-            # Uses O(p) diagonal Hessian t-stats — no second fit call.
-            penalty = 0.0
-            diag    = {}
-            if np.isfinite(neighbor_score) and neighbor_score < 1e11:
-                cache   = getattr(self.evaluator, "_last_fit_cache", None)
-                penalty, diag = self._identifiability_penalty_from_cache(
-                    cache, neighbor
+            def _propose(_attempt):
+                v_idx, r_new, c_ctx = self.bandit.select_arm(
+                    current_solution = current_sol,
+                    current_bic      = current_score,
+                    current_ll       = -current_score / 2.0,
+                    n_obs            = n_obs,
+                    allowed_roles    = allowed_roles_map,
+                    n_active         = n_active,
+                    epsilon          = epsilon,
                 )
-                # Add BIC-scale penalty so SA acceptance reflects significance
-                neighbor_score = neighbor_score + penalty
+                last_arm["var_idx"] = v_idx
+                last_arm["role"] = r_new
+                last_arm["ctx"] = c_ctx
+                return self._apply_change(current_sol, v_idx, r_new)
+
+            proposal = context.propose(
+                current_sol, _propose, current_fp=current_fp
+            )
+            if proposal.status == "no_distinct_neighbor":
+                self.no_distinct_neighbor = True
+                print("[STOP] No distinct effective-spec neighbour available")
+                break
+            neighbor = np.asarray(proposal.decision, dtype=int)
+            neighbor_fp = proposal.fingerprint
+            if proposal.used_fallback:
+                last_arm["var_idx"] = None
+                last_arm["role"] = None
+                last_arm["ctx"] = None
+                diffs = np.where(neighbor != current_sol)[0]
+                role_diffs = [
+                    int(idx) for idx in diffs if 0 <= int(idx) < n_vars
+                ]
+                if role_diffs:
+                    var_idx = role_diffs[0]
+                    role = int(neighbor[var_idx])
+                    last_arm["var_idx"] = var_idx
+                    last_arm["role"] = role
+                    last_arm["ctx"] = self.bandit._context(
+                        var_idx,
+                        role,
+                        current_score,
+                        -current_score / 2.0,
+                        n_active,
+                        n_obs,
+                    )
+            neighbor_raw, penalty, diag = self._evaluate_guarded(
+                context, neighbor
+            )
+            neighbor_score = neighbor_raw + penalty
+            var_idx = last_arm["var_idx"]
+            new_role = last_arm["role"]
+            ctx = last_arm["ctx"]
 
             delta    = neighbor_score - current_score
             n_insig  = diag.get("n_weak", 0) + diag.get("n_bad", 0)
@@ -1068,6 +1167,7 @@ class BanditGuidedSA:
             # ── Metropolis accept/reject ───────────────────────────
             if delta < 0 or np.random.rand() < np.exp(-delta / max(T, 1e-10)):
                 current_sol   = neighbor
+                current_fp    = neighbor_fp
                 current_score = neighbor_score
                 # Reward = BIC improvement MINUS significance penalty.
                 # This teaches the bandit that proposing specs with
@@ -1081,7 +1181,13 @@ class BanditGuidedSA:
                 reward        = min(delta, 0.0) / 100.0 - insig_penalty
 
             # ── Bandit update ──────────────────────────────────────
-            self.bandit.update(var_idx, new_role, reward, ctx)
+            if (
+                var_idx is not None
+                and new_role is not None
+                and ctx is not None
+                and 0 <= int(var_idx) < n_vars
+            ):
+                self.bandit.update(int(var_idx), int(new_role), reward, ctx)
             self.bandit.record_bic(current_score)
 
             if current_score < best_score:
@@ -1111,12 +1217,15 @@ class BanditGuidedSA:
         top = self.bandit.report_top_arms(list(self.evaluator.vars))
         print(top.to_string(index=False))
 
+        self.search_diagnostics = context.diagnostics.as_dict()
         return {
             "best_solution":       best_sol,
             "best_score":          best_score,
             "history":             history,
             "role_memory_report":  rpt,
             "bandit_top_arms":     top,
+            "search_diagnostics":  self.search_diagnostics,
+            "no_distinct_neighbor": bool(self.no_distinct_neighbor),
         }
 
 

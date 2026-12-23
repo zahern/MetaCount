@@ -376,6 +376,66 @@ pytest tests/test_significance_ranking.py -q
 
 ---
 
+## Effective-specification perturbation guard
+
+Metaheuristic genotypes can contain inactive genes (for example, the mixing
+distribution of a fixed-effect variable) or encode the same likelihood in more
+than one way. Every supported search path now passes each candidate through
+**constraint repair -> decode -> canonical effective-spec fingerprint** before
+evaluation:
+
+- Active terms, transforms, distributions, fixed/random/correlated/grouped
+  parameters, heterogeneity, zero inflation, latent-class/membership masks,
+  interactions, hierarchy, exposure/offset roles, and model family are covered.
+  Inactive genes and equivalent encodings map to the same 128-bit
+  deterministic fingerprint; non-likelihood metadata is ignored.
+- Proposals that decode to the current specification or an already evaluated
+  fingerprint are resampled up to a bounded budget. Configure it per run with
+  `max_spec_retries=` (or `spec_max_retries=` alias) or globally with
+  `METACOUNT_SPEC_RETRIES` (default `4`). After the budget, the search
+  deterministically enumerates legal single-gene neighbours; if none exists it
+  stops with `no_distinct_neighbor=True` and diagnostics status
+  `no_distinct_neighbor` instead of looping, refitting, or returning a
+  duplicate candidate.
+- Successful objective values are reused by fingerprint within a run and
+  across restarts that share an evaluator cache. Failed fits remain failures
+  (`failed_fits`), are recorded by the failure tracker, and are never reused as
+  valid objective values.
+- Proposal-distribution change: SA, parallel/multi-start SA, GA, NSGA-II
+  DE/HS, AGDS/SparseEA, CMF AGDS/legacy CMF search, `BanditGuidedSA`, legacy
+  SA/DE/HS (including their `MP` multiprocessing wrappers), and DELPHOS/RL
+  repeat draws only inside the retry budget, then fall
+  back to deterministic legal-neighbour enumeration. SA's Metropolis
+  acceptance rule, likelihoods, BIC/AIC definitions, and default
+  hyperparameters are unchanged. DELPHOS/RL additionally rejects action
+  transitions to an already evaluated/current effective spec and terminates an
+  episode with explicit `no_distinct_neighbor` status when no unseen distinct
+  action remains.
+
+Diagnostics are attached to result dictionaries (`result["search_diagnostics"]`,
+`result["no_distinct_neighbor"]`, and `result["unique_evaluations"]` for
+DELPHOS) and to engine instances:
+
+| Field | Meaning |
+| --- | --- |
+| `raw_proposals` | All proposal draws attempted |
+| `effective_proposals` | Draws that produced a distinct effective spec |
+| `no_op_proposals` / `no_op_rate` | Draws collapsing to the current/saturated spec |
+| `retries` | Bounded resampling attempts |
+| `unique_evaluations` | Actual unique objective evaluations |
+| `cache_hits` | Objective values reused by fingerprint |
+| `failed_fits` | Evaluations that returned a failure penalty |
+| `fallback_enumerations` | Saturated draws followed by legal-neighbour fallback |
+| `no_distinct_neighbor` / `status` | Explicit saturation signal |
+
+Run the regression and efficiency suites:
+
+```bash
+pytest tests/test_effective_spec_fingerprint.py tests/test_metaheuristic_perturbations.py        tests/test_metaheuristic_constraints.py tests/test_metaheuristic_search_efficiency.py -q
+```
+
+---
+
 ## Advanced estimators
 
 The search API is the main entry point, but the package also ships standalone
@@ -564,16 +624,29 @@ result = nested_select_fit_predict(
 result.selection_counts      # winning candidates across outer folds
 result.predictions           # held-out mean per row, row labels kept
 result.logpmf                # held-out log PMF per row
-result.fits[0].dispersion_parameterisation
+result.diagnostics           # per-row PMF, zero and residual diagnostics
+fit = result.fits[0]
+fit.metadata                 # full fit metadata set
+fit.model_mask               # selected terms across the candidate pool
+fit.likelihood_constants     # data-only constants in the log likelihood
+fit.inner_logpmf             # per-row inner-test log PMF per candidate
 ```
 
 `make_folds` accepts explicit fold IDs, train/test row IDs, groups, or
 seeded random folds. The nested workflow fits transforms on outer-train
 rows only, cross-fits generated features on inner folds, and reads the
 test response only after the test predictions are made. It supports
-Poisson and NB2 here. `result.fits` records fit diagnostics and metadata
-such as family, dispersion, offset, convergence, seed and package
-version.
+Poisson and NB2 here. `result.diagnostics` holds per-observation held-out
+`observed`, `predicted_mean`, `predicted_variance`, `log_pmf`,
+`zero_probability`, `deviance_residual` and `pearson_residual` columns.
+`fit.metadata` returns the full fit metadata set: family, dispersion
+parameterisation, offset, likelihood constants, convergence, model mask,
+seed and package version. `fit.inner_logpmf` has one row per outer-train
+row and one column per candidate.
+`fit.likelihood_constants.without_constants(loglik)` removes the
+data-only log-factorial constant. `fit.model_mask` covers `const` plus
+the candidate feature pool in first-seen order. On a single-fold run,
+`result.diagnostics` covers only the held-out test rows.
 
 The grouped-fold example runs a full search with no test outcome access:
 [grouped_fold_model_search.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/grouped_fold_model_search.py).
@@ -1087,6 +1160,24 @@ describe_book_latent_class_spec()
 spec = load_book_latent_class_spec()
 fit = builder.fit_manual_model(manual_spec=spec, model='nb', R=200)
 ```
+
+### Sparse risk surfaces
+
+`metacountregressor.sparse` fits one sparse ARD regressor per (post, bucket)
+panel from attendance, kickoff-time, calendar and fixture-type covariates, and
+keeps the exact `(fixtures, posts, buckets)` shape through fitting, prediction,
+leave-one-out validation and posterior sampling.
+
+```python
+from metacountregressor import RiskPredictor
+
+predictor = RiskPredictor(posts_df=posts, n_buckets=28)
+predictor.fit(fixtures_df, risk_panel)
+risk, std = predictor.predict_panel(fixture_specs, return_std=True)
+```
+
+`example_sparse_risk_prediction.py` runs a complete synthetic example end to
+end.
 
 ### Bayesian compilation
 
