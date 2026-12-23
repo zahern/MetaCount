@@ -62,13 +62,13 @@ get_templates("metacount-tutorials")
 
 | Your outcome/problem | Start with | GitHub link |
 | --- | --- | --- |
-| First end-to-end crash-count fit | `00_quickstart.ipynb` | [00_quickstart.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/00_quickstart.ipynb) |
-| Crash counts with variable/role constraints | `01_crash_frequency_search.ipynb` | [01_crash_frequency_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) |
-| Hidden risk groups and class validation | `02_latent_class_fc_validation.ipynb` | [02_latent_class_fc_validation.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) |
-| CMF with traffic-volume interaction | `03_cmf_aadt_search.ipynb` | [03_cmf_aadt_search.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) |
-| Continuous outcome such as speed | `04_linear_speed_prediction.ipynb` | [04_linear_speed_prediction.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb) |
-| Batch jobs, PBS/SLURM, and wall-time limits | `05_batch_script_tutorial.ipynb` | [05_batch_script_tutorial.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb) |
-| One runnable local CMF script, no search | `examples/manual_hierarchical_cmf_tutorial.py` | [manual_hierarchical_cmf_tutorial.py](https://github.com/zahern/MetaCount/blob/master/metacountregressor/examples/manual_hierarchical_cmf_tutorial.py) |
+| First end-to-end crash-count fit | `00_quickstart.ipynb` | [00_quickstart.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/00_quickstart.ipynb) |
+| Crash counts with variable/role constraints | `01_crash_frequency_search.ipynb` | [01_crash_frequency_search.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/01_crash_frequency_search.ipynb) |
+| Hidden risk groups and class validation | `02_latent_class_fc_validation.ipynb` | [02_latent_class_fc_validation.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/02_latent_class_fc_validation.ipynb) |
+| CMF with traffic-volume interaction | `03_cmf_aadt_search.ipynb` | [03_cmf_aadt_search.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/03_cmf_aadt_search.ipynb) |
+| Continuous outcome such as speed | `04_linear_speed_prediction.ipynb` | [04_linear_speed_prediction.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/04_linear_speed_prediction.ipynb) |
+| Batch jobs, PBS/SLURM, and wall-time limits | `05_batch_script_tutorial.ipynb` | [05_batch_script_tutorial.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/metacountregressor/templates/05_batch_script_tutorial.ipynb) |
+| One runnable local CMF script, no search | `examples/manual_hierarchical_cmf_tutorial.py` | [manual_hierarchical_cmf_tutorial.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/manual_hierarchical_cmf_tutorial.py) |
 
 ### Adapt a tutorial to your own CSV in five edits
 
@@ -117,9 +117,9 @@ get_help()
 For presentations and stakeholder communication, use the simplified comparison assets:
 
 - Canonical notebook (no latent class, no zero-inflation):
-    [cmf_vs_count_general_audience.ipynb](https://github.com/zahern/MetaCount/blob/master/metacountregressor/cmf_vs_count_general_audience.ipynb)
+    [cmf_vs_count_general_audience.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_general_audience.ipynb)
 - Canonical markdown slides:
-    [cmf_vs_count_comparison_slides.md](https://github.com/zahern/MetaCount/blob/master/metacountregressor/cmf_vs_count_comparison_slides.md)
+    [cmf_vs_count_comparison_slides.md](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_comparison_slides.md)
 
 One-command PDF export from markdown slides:
 
