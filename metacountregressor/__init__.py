@@ -293,9 +293,27 @@ __all__ = [
     "make_folds",
     # Nested selection, fit and predict
     "CountModelCandidate",
+    "FitConvergence",
+    "LikelihoodConstants",
     "NestedFoldFit",
     "NestedValidationResult",
     "nested_select_fit_predict",
+    # Sparse risk surfaces (metacountregressor.sparse)
+    "RiskPredictor",
+    "RiskPanel",
+    "PanelGeometry",
+    "FeatureContract",
+    "SparseBayesianRegressor",
+    "SparseSolver",
+    "quick_sparsity_path",
+    "VariantRunner",
+    "Variant",
+    "VariantOutput",
+    "BootstrapEnsemble",
+    "SparseVariantFactory",
+    "PanelVariantFactory",
+    "run_variants",
+    "build_fixture_dataframe",
 ]
 
 _EXPORTS = {
@@ -412,6 +430,8 @@ _EXPORTS = {
     "make_folds": ("validation", "make_folds"),
     # Nested selection, fit and predict
     "CountModelCandidate": ("nested_validation", "CountModelCandidate"),
+    "FitConvergence": ("nested_validation", "FitConvergence"),
+    "LikelihoodConstants": ("nested_validation", "LikelihoodConstants"),
     "NestedFoldFit": ("nested_validation", "NestedFoldFit"),
     "NestedValidationResult": ("nested_validation", "NestedValidationResult"),
     "nested_select_fit_predict": ("nested_validation", "nested_select_fit_predict"),
@@ -575,6 +595,22 @@ _EXPORTS = {
     "compare_pavement_coefficients": ("pavement_bayes", "compare_coefficients"),
     "compare_pavement_outcomes": ("pavement_bayes", "compare_outcomes"),
     "make_pavement_bayes_report": ("pavement_bayes", "make_bayes_report"),
+    # Sparse risk surfaces
+    "RiskPredictor": ("sparse", "RiskPredictor"),
+    "RiskPanel": ("sparse", "RiskPanel"),
+    "PanelGeometry": ("sparse", "PanelGeometry"),
+    "FeatureContract": ("sparse", "FeatureContract"),
+    "SparseBayesianRegressor": ("sparse", "SparseBayesianRegressor"),
+    "SparseSolver": ("sparse", "SparseSolver"),
+    "quick_sparsity_path": ("sparse", "quick_sparsity_path"),
+    "VariantRunner": ("sparse", "VariantRunner"),
+    "Variant": ("sparse", "Variant"),
+    "VariantOutput": ("sparse", "VariantOutput"),
+    "BootstrapEnsemble": ("sparse", "BootstrapEnsemble"),
+    "SparseVariantFactory": ("sparse", "SparseVariantFactory"),
+    "PanelVariantFactory": ("sparse", "PanelVariantFactory"),
+    "run_variants": ("sparse", "run_variants"),
+    "build_fixture_dataframe": ("sparse", "build_fixture_dataframe"),
 }
 
 _LEGACY_EXPORTS = {
