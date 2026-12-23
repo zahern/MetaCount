@@ -1092,7 +1092,14 @@ Exposure and offsets are kept as typed vectors rather than design columns. The
 fitted mapping is frozen and JSON-serialisable for deployment. Forecasts can be
 compiled at an issue time with declared provenance, and any input that was not
 available then raises `TemporalLeakageError`. The layer runs without CMF
-modules. Estimator adapters come later, so this is a feature layer only.
+modules.
+
+On top of the compiled features, `fit_spatial_temporal` fits Poisson, NB2,
+NB1 or Gaussian models, with incompatible specifications rejected before
+fitting. `search_spatial_temporal` generates candidate specifications from a
+base spec and ranks them with significance-aware selection (`bic`,
+`significance_constrained` or `significance_penalized`). It returns a winner
+with reproducible segment-time predictions and a held-out validation report.
 
 ```python
 from metacountregressor.spatial_temporal import (
