@@ -823,8 +823,14 @@ def _fit_manual_with_retry(
     R: int,
     init_params: Optional[np.ndarray],
 ) -> tuple[dict[str, Any], int]:
-    attempts = ((init_params, True), (None, False))
-    for attempt, (attempt_init, attempt_prefit) in enumerate(attempts, start=1):
+    attempts = (
+        (init_params, True, False),
+        (None, False, False),
+        (None, True, True),
+    )
+    for attempt, (attempt_init, attempt_prefit, fallback_slsqp) in enumerate(
+        attempts, start=1
+    ):
         try:
             fit = builder.fit_manual_model(
                 manual_spec=dict(manual_spec),
@@ -836,12 +842,13 @@ def _fit_manual_with_retry(
                 continuous_de_warm_start=False,
                 use_prefit_start=attempt_prefit,
                 use_slsqp=True,
+                _fallback_slsqp=fallback_slsqp,
             )
             return fit, attempt
         except Exception as fit_error:
-            if attempt == 1 and _is_convergence_failure(fit_error):
-                # Retry once from a fresh non-prefit start before marking the
-                # candidate failed.
+            if attempt < len(attempts) and _is_convergence_failure(fit_error):
+                # Retry once from a fresh non-prefit start, then use SLSQP as
+                # a bounded fallback if LBFGS still stalls at max iterations.
                 continue
             raise
     raise RuntimeError("temporal fit did not run")  # pragma: no cover
