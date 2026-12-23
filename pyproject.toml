@@ -219,4 +219,5 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py", "test.py"]
 python_functions = ["test_*"]
+markers = ["slow: slower acceptance benchmark (EMA12)"]
 addopts = "-v --tb=short"

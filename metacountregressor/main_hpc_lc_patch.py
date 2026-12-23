@@ -96,6 +96,25 @@ try:
 except ImportError:
     from regularization import compute_regularized_estimates_jax
 
+try:
+    from .em_class_diagnostics import (
+        EMAllStartsFailedError,
+        class_responsibility_diagnostics,
+        classify_em_termination,
+        initial_parameters_sha256,
+        model_spec_sha256,
+        serialise_model_spec,
+    )
+except ImportError:  # flat import fallback
+    from em_class_diagnostics import (
+        EMAllStartsFailedError,
+        class_responsibility_diagnostics,
+        classify_em_termination,
+        initial_parameters_sha256,
+        model_spec_sha256,
+        serialise_model_spec,
+    )
+
 # ── Import the rest of main_hpc unchanged ──────────────────────────────
 try:
     from . import main_hpc as _hpc  # type: ignore[attr-defined]
@@ -1003,7 +1022,11 @@ def _build_mstep_runners(C, class_data, class_base_specs, Z_mats_jnp,
     theta_runners = [_make_jitted_runner(obj) for obj in theta_objectives]
 
     gamma_slices = []
-    g_off = total_theta
+    # ``_make_gamma_objective`` receives ``gamma_all`` (the concatenated
+    # gamma vector only, not the full theta+gamma parameter vector), so its
+    # per-class slices must be relative to gamma_all starting at zero.  Using
+    # total_theta here made every non-optimised class slice empty for C >= 3.
+    g_off = 0
     for _c in range(C - 1):
         Kc = per_class_K_mem[_c]
         gamma_slices.append((g_off, g_off + Kc + 1))
@@ -1031,6 +1054,69 @@ def _call_loglik_lc(params, data, spec, indivi: bool = False):
             gc.collect()
             _spec_seen_lc.clear()
     return mixed_model_loglik(params, data, spec, indivi=indivi)
+
+
+# Bounded cache of compiled M-step runners for repeated EM starts on the
+# same training data/specification (multistart experiments and model search).
+# Runners are stateless LBFGS closures; the cache only avoids rebuilding and
+# recompiling them for every start.  Keys include a CRC fingerprint of the
+# training arrays so changed data never reuses stale runners.
+_LC_MSTEP_RUNNER_CACHE = {}
+_LC_MSTEP_RUNNER_CACHE_LIMIT = 8
+
+
+def _get_mstep_runners_cached(
+    C, class_data, class_base_specs, Z_mats_jnp, per_class_K_mem,
+    total_theta, l2_penalty,
+):
+    try:
+        import zlib
+
+        def _data_fingerprint(d):
+            parts = []
+            for name in sorted(d):
+                value = d[name]
+                if not hasattr(value, "shape") or not hasattr(value, "dtype"):
+                    continue
+                try:
+                    arr = np.ascontiguousarray(np.asarray(value))
+                except Exception:
+                    continue
+                if arr.dtype.kind not in "biufc":
+                    continue
+                parts.append(
+                    (
+                        name,
+                        tuple(arr.shape),
+                        str(arr.dtype),
+                        int(zlib.crc32(arr.view(np.uint8))),
+                    )
+                )
+            return tuple(parts)
+
+        key = (
+            tuple(_data_fingerprint(d) for d in class_data),
+            tuple(class_base_specs),
+            tuple(per_class_K_mem),
+            int(C),
+            int(total_theta),
+            float(l2_penalty),
+        )
+        hash(key)
+    except Exception:
+        key = None
+    if key is not None and key in _LC_MSTEP_RUNNER_CACHE:
+        return _LC_MSTEP_RUNNER_CACHE[key]
+    runners = _build_mstep_runners(
+        C, class_data, class_base_specs, Z_mats_jnp,
+        per_class_K_mem, total_theta, l2_penalty,
+    )
+    if key is not None:
+        if len(_LC_MSTEP_RUNNER_CACHE) >= _LC_MSTEP_RUNNER_CACHE_LIMIT:
+            oldest = next(iter(_LC_MSTEP_RUNNER_CACHE))
+            _LC_MSTEP_RUNNER_CACHE.pop(oldest, None)
+        _LC_MSTEP_RUNNER_CACHE[key] = runners
+    return runners
 
 
 @partial(jax.jit, static_argnames=("spec", "indivi"))
@@ -1338,7 +1424,7 @@ def fit_em(init_params, data, spec: ModelSpec,
     Z_mats_jnp = tuple(jnp.array(Z_c) for Z_c in Z_mats)
 
     # Stable, once-compiled M-step runners (see _build_mstep_runners)
-    theta_objectives, theta_runners, gamma_runners = _build_mstep_runners(
+    theta_objectives, theta_runners, gamma_runners = _get_mstep_runners_cached(
         C, class_data, class_base_specs, Z_mats_jnp,
         per_class_K_mem, total_theta, spec.l2_penalty,
     )
@@ -1643,7 +1729,7 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
 
     # ── Quick marginal loglik (no M-step) for step-halving checks ──────
     # Stable, once-compiled M-step runners (see _build_mstep_runners)
-    theta_objectives, theta_runners, gamma_runners = _build_mstep_runners(
+    theta_objectives, theta_runners, gamma_runners = _get_mstep_runners_cached(
         C, class_data, class_base_specs, Z_mats_jnp,
         per_class_K_mem, total_theta, spec.l2_penalty,
     )
@@ -1823,6 +1909,696 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
 # Make SQUAREM the default EM for all callers (experiment_package, etc.)
 # The original standard EM remains available as fit_em for direct use.
 _hpc.fit_em = fit_em_squarem
+
+
+# ---------------------------------------------------------------------------
+# 7a-ms. Opt-in multi-start EM orchestration and diagnostics (PR A)
+# ---------------------------------------------------------------------------
+
+class _EMStartHandled(Exception):
+    """Internal sentinel: a start failure receipt has already been populated."""
+
+
+def _em_package_version() -> str:
+    try:
+        from ._version import __version__ as _version
+    except ImportError:
+        try:
+            from _version import __version__ as _version
+        except Exception:
+            _version = "unknown"
+    return str(_version)
+
+
+def _em_jsonable(value):
+    """Convert receipts to strict-JSON-compatible values (no NaN/Inf)."""
+    if value is None or isinstance(value, (str, bool)):
+        return value
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value) if np.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _em_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_em_jsonable(v) for v in value]
+    if hasattr(value, "tolist"):
+        return _em_jsonable(value.tolist())
+    return str(value)
+
+
+def _normalise_em_starts(starts):
+    if starts is None:
+        raise ValueError("starts must be a non-empty sequence of (seed, init_params, strategy) records")
+    try:
+        items = list(starts)
+    except TypeError as exc:
+        raise TypeError("starts must be an iterable of start records") from exc
+    if not items:
+        raise ValueError("starts must contain at least one start record")
+    records = []
+    for index, item in enumerate(items):
+        if isinstance(item, dict):
+            if "init_params" in item:
+                init_params = item["init_params"]
+            elif "initial_params" in item:
+                init_params = item["initial_params"]
+            elif "params" in item:
+                init_params = item["params"]
+            else:
+                raise ValueError(f"start record {index} is missing init_params")
+            seed = item.get("seed", index)
+            strategy = str(item.get("strategy", "explicit"))
+            start_id = str(item.get("start_id", f"start_{index:02d}"))
+        else:
+            try:
+                seed, init_params, strategy = item
+            except Exception as exc:
+                raise ValueError(
+                    f"start record {index} must be (seed, init_params, strategy)"
+                ) from exc
+            strategy = str(strategy)
+            start_id = f"start_{index:02d}"
+        records.append(
+            {
+                "start_id": start_id,
+                "seed": _em_jsonable(seed),
+                "strategy": strategy,
+                "init_params": init_params,
+            }
+        )
+    return records
+
+
+def generate_em_starts(
+    init_params,
+    seeds,
+    *,
+    strategy="perturbed_initialisation",
+    scale=0.05,
+):
+    """Generate reproducible explicit starts for :func:`fit_em_multistart`.
+
+    Each seed owns an independent ``numpy.random.Generator``; only the
+    initialisation differs between starts.  The return value is a list of
+    ``(seed, init_params, strategy)`` tuples accepted by
+    :func:`fit_em_multistart`.
+    """
+    base = np.asarray(init_params, dtype=float).reshape(-1)
+    scale_f = float(scale)
+    if not np.isfinite(scale_f) or scale_f < 0:
+        raise ValueError("scale must be a finite nonnegative number")
+    records = []
+    for seed in seeds:
+        seed_i = int(seed)
+        rng = np.random.default_rng(seed_i)
+        proposal = base + rng.normal(0.0, scale_f, size=base.shape)
+        records.append((seed, proposal, str(strategy)))
+    return records
+
+
+def fit_em_multistart(
+    data,
+    spec: ModelSpec,
+    starts,
+    *,
+    max_iter=100,
+    tol=1e-6,
+    min_effective_share=None,
+    selection="training_loglik",
+    return_diagnostics=True,
+    selection_policy="best_valid",
+    gradient_fn=None,
+    gradient_tol=1e-3,
+):
+    """Run independent latent-class EM starts and select on training likelihood.
+
+    Parameters
+    ----------
+    data, spec
+        The same training ``data`` and latent-class ``spec`` passed to every
+        start.  The existing :func:`fit_em` remains the per-start EM engine and
+        is not modified.
+    starts
+        Sequence of explicit ``(seed, init_params, strategy)`` records (or
+        mappings with the same fields).  Use :func:`generate_em_starts` to
+        build reproducible starts.
+    max_iter, tol
+        Identical EM iteration budget and convergence tolerance for every
+        start.
+    min_effective_share
+        Diagnostic threshold for near-empty classes.  It is observational
+        only and never clips responsibilities or parameters.
+    selection
+        Only ``"training_loglik"`` is supported.  Candidate selection evaluates
+        the unpenalised training log-likelihood; held-out outcomes are never
+        accepted or accessed.
+    return_diagnostics
+        When True (default), return a dictionary containing the selected
+        parameters, diagnostics and per-start receipts.  When False, return
+        only the selected parameter vector.
+    selection_policy
+        ``"best_valid"`` (default) selects the highest finite unchanged
+        training likelihood among admissible starts; ``"converged_only"``
+        restricts selection to starts with ``termination_reason ==
+        "CONVERGED"``.  Both the best numerically valid and best converged
+        winners are always recorded, so a higher-likelihood MAX_ITER result is
+        never silently treated as equivalent to a converged result.
+    gradient_fn, gradient_tol
+        Optional callable ``gradient_fn(params, data, spec) -> array``.  When
+        omitted the receipt records ``gradient_status="NOT_MEASURED"`` rather
+        than pretending stationarity was checked.
+    """
+    if selection != "training_loglik":
+        raise ValueError(
+            "selection must be 'training_loglik'; held-out/predictive "
+            "selection is outside PR A"
+        )
+    if selection_policy not in {"best_valid", "converged_only"}:
+        raise ValueError(
+            "selection_policy must be 'best_valid' or 'converged_only'"
+        )
+    threshold = 0.05 if min_effective_share is None else float(min_effective_share)
+    threshold_diag = class_responsibility_diagnostics(
+        np.full((2, 2), 0.5, dtype=float), min_effective_share=threshold
+    )
+    del threshold_diag  # validates threshold without mutating responsibilities
+    max_iter_i = int(max_iter)
+    tol_f = float(tol)
+    if max_iter_i < 1:
+        raise ValueError("max_iter must be a positive integer")
+    if not np.isfinite(tol_f) or tol_f < 0:
+        raise ValueError("tol must be a finite nonnegative number")
+
+    records = _normalise_em_starts(starts)
+    try:
+        expected_params = int(build_param_index(spec)["total_params"])
+    except Exception:
+        expected_params = None
+
+    spec_dict = serialise_model_spec(spec)
+    spec_hash = model_spec_sha256(spec)
+    package_version = _em_package_version()
+    attempts = []
+    selected_params_by_id = {}
+    seen_init_hashes = {}
+
+    def _evaluate_loglik(params_array):
+        try:
+            value = -float(mixed_model_loglik(jnp.array(params_array), data, spec))
+        except Exception:
+            return None
+        return float(value) if np.isfinite(value) else None
+
+    for record in records:
+        start_id = record["start_id"]
+        seed = record["seed"]
+        strategy = record["strategy"]
+        started = __import__("time").perf_counter()
+        receipt = {
+            "start_id": start_id,
+            "seed": seed,
+            "strategy": strategy,
+            "initial_parameters_sha256": None,
+            "final_parameters_sha256": None,
+            "initial_loglik": None,
+            "training_loglik": None,
+            "objective_start": None,
+            "objective_end": None,
+            "objective_monotonic": None,
+            "iterations": 0,
+            "termination_reason": "EXCEPTION",
+            "max_iter": max_iter_i,
+            "tol": tol_f,
+            "max_iter_hit": False,
+            "final_delta_ll": None,
+            "convergence_criterion_met": False,
+            "converged": False,
+            "gradient_status": "NOT_MEASURED",
+            "stationarity_status": "NOT_MEASURED",
+            "gradient_max_abs": None,
+            "gradient_tol": float(gradient_tol),
+            "stationary": None,
+            "parameter_finite": False,
+            "initial_parameters_finite": False,
+            "posterior_valid": False,
+            "effective_class_sizes": [],
+            "effective_class_shares": [],
+            "effective_class_count": None,
+            "minimum_class_share": None,
+            "collapse_warning": False,
+            "numerical_failure": False,
+            "effective_counts": [],
+            "effective_shares": [],
+            "hard_counts": [],
+            "prior_probability_min": None,
+            "prior_probability_max": None,
+            "min_effective_share": threshold,
+            "collapsed_classes": [],
+            "near_empty_classes": [],
+            "has_collapse": False,
+            "has_class_collapse": False,
+            "admissible": False,
+            "selected": False,
+            "selected_best_valid": False,
+            "selected_best_converged": False,
+            "rejection_reason": None,
+            "error": None,
+            "elapsed_seconds": None,
+            "package_version": package_version,
+            "model_spec": spec_dict,
+            "spec_fingerprint": spec_hash,
+            "selection_data": "training_only",
+        }
+
+        try:
+            raw_init = record["init_params"]
+            try:
+                init_array = np.asarray(raw_init, dtype=float).reshape(-1)
+            except Exception as exc:
+                raise TypeError(f"init_params could not be converted to float: {exc}") from exc
+            init_hash = initial_parameters_sha256(init_array)
+            receipt["initial_parameters_sha256"] = init_hash
+            if init_hash in seen_init_hashes:
+                receipt["duplicate_initial_parameters"] = True
+                receipt["duplicate_of_start_id"] = seen_init_hashes[init_hash]
+            else:
+                receipt["duplicate_initial_parameters"] = False
+                receipt["duplicate_of_start_id"] = None
+                seen_init_hashes[init_hash] = start_id
+            init_finite = bool(init_array.size > 0 and np.isfinite(init_array).all())
+            receipt["initial_parameters_finite"] = init_finite
+            if not init_finite:
+                receipt["termination_reason"] = "NUMERICAL_FAILURE"
+                receipt["error"] = "non-finite initial parameters"
+                receipt["rejection_reason"] = "numerical failure: non-finite initial parameters"
+                raise _EMStartHandled()
+            if expected_params is not None and init_array.size != expected_params:
+                receipt["termination_reason"] = "EXCEPTION"
+                receipt["error"] = (
+                    f"initial parameter length {init_array.size} does not match "
+                    f"model parameter count {expected_params}"
+                )
+                receipt["rejection_reason"] = receipt["error"]
+                raise _EMStartHandled()
+
+            init_ll = _evaluate_loglik(init_array)
+            receipt["initial_loglik"] = init_ll
+            receipt["objective_start"] = init_ll
+
+            try:
+                em_output = fit_em(
+                    init_array.copy(),
+                    data,
+                    spec,
+                    max_iter=max_iter_i,
+                    tol=tol_f,
+                    verbose=False,
+                    return_trace=True,
+                )
+            except Exception as exc:
+                receipt["termination_reason"] = "EXCEPTION"
+                receipt["error"] = f"{type(exc).__name__}: {exc}"
+                receipt["rejection_reason"] = f"exception: {receipt['error']}"
+                raise _EMStartHandled()
+
+            if isinstance(em_output, tuple) and len(em_output) == 2:
+                final_params_raw, trace = em_output
+            else:
+                final_params_raw, trace = em_output, []
+            if hasattr(final_params_raw, "params"):
+                final_params_raw = final_params_raw.params
+            try:
+                final_params = np.asarray(final_params_raw, dtype=float).reshape(-1)
+            except Exception as exc:
+                receipt["termination_reason"] = "NUMERICAL_FAILURE"
+                receipt["error"] = f"fit_em returned non-numeric parameters: {exc}"
+                receipt["rejection_reason"] = receipt["error"]
+                raise _EMStartHandled()
+
+            receipt["iterations"] = int(len(trace)) if trace is not None else 0
+            receipt["final_parameters_sha256"] = initial_parameters_sha256(final_params)
+            params_finite = bool(
+                final_params.size > 0 and np.isfinite(final_params).all()
+            )
+            receipt["parameter_finite"] = params_finite
+            if params_finite:
+                selected_params_by_id[start_id] = final_params.copy()
+
+            training_ll = None
+            if params_finite and (
+                expected_params is None or final_params.size == expected_params
+            ):
+                training_ll = _evaluate_loglik(final_params)
+            receipt["training_loglik"] = training_ll
+            receipt["objective_end"] = training_ll
+
+            if not params_finite:
+                receipt["termination_reason"] = "NUMERICAL_FAILURE"
+                receipt["error"] = "non-finite parameters returned by fit_em"
+                receipt["rejection_reason"] = (
+                    "numerical failure: non-finite parameters returned by fit_em"
+                )
+                raise _EMStartHandled()
+            if training_ll is None:
+                receipt["termination_reason"] = "NUMERICAL_FAILURE"
+                receipt["error"] = "training log-likelihood is non-finite or unavailable"
+                receipt["rejection_reason"] = receipt["error"]
+                raise _EMStartHandled()
+
+            gradient = None
+            if gradient_fn is not None:
+                try:
+                    gradient = gradient_fn(final_params, data, spec)
+                except Exception as exc:
+                    receipt["gradient_error"] = f"{type(exc).__name__}: {exc}"
+                    gradient = None
+            classification = classify_em_termination(
+                trace,
+                max_iter=max_iter_i,
+                tol=tol_f,
+                params=final_params,
+                training_loglik=training_ll,
+                gradient=gradient,
+                gradient_tol=gradient_tol,
+            )
+            receipt.update(classification)
+            receipt["parameter_finite"] = bool(classification.get("params_finite", True))
+            receipt["objective_monotonic"] = classification.get("objective_monotonic")
+            if receipt["objective_start"] is None:
+                receipt["objective_start"] = classification.get("trace_loglik_start")
+            receipt["trace_loglik_start"] = classification.get("trace_loglik_start")
+            receipt["trace_loglik_end"] = classification.get("trace_loglik_end")
+
+            # Observational class diagnostics.  Failure to compute posterior
+            # diagnostics is recorded but does not silently alter the
+            # optimisation objective or parameters.
+            try:
+                posterior, log_pi, _logL = compute_lc_posteriors(
+                    final_params, data, spec
+                )
+                responsibility = class_responsibility_diagnostics(
+                    posterior, min_effective_share=threshold
+                )
+                prior_prob = np.exp(np.asarray(log_pi, dtype=float))
+                if not np.isfinite(prior_prob).all():
+                    raise ValueError("prior class probabilities are non-finite")
+                receipt.update(
+                    {
+                        "posterior_valid": True,
+                        "effective_class_sizes": responsibility["effective_class_sizes"],
+                        "effective_class_shares": responsibility["effective_class_shares"],
+                        "effective_counts": responsibility["effective_counts"],
+                        "effective_shares": responsibility["effective_shares"],
+                        "hard_counts": responsibility["hard_counts"],
+                        "prior_probability_min": float(np.min(prior_prob)),
+                        "prior_probability_max": float(np.max(prior_prob)),
+                        "min_effective_share": threshold,
+                        "collapsed_classes": responsibility["collapsed_classes"],
+                        "near_empty_classes": responsibility["near_empty_classes"],
+                        "has_collapse": responsibility["has_collapse"],
+                        "has_class_collapse": responsibility["has_class_collapse"],
+                        "collapse_warning": responsibility["has_collapse"],
+                        "effective_class_count": int(
+                            sum(
+                                float(share) >= threshold
+                                for share in responsibility["effective_class_shares"]
+                            )
+                        ),
+                        "minimum_class_share": float(
+                            min(responsibility["effective_class_shares"])
+                        ),
+                    }
+                )
+            except Exception as exc:
+                receipt["posterior_valid"] = False
+                receipt["class_diagnostics_error"] = f"{type(exc).__name__}: {exc}"
+
+            if classification["termination_reason"] in {"NUMERICAL_FAILURE", "EXCEPTION"}:
+                receipt["admissible"] = False
+                receipt["rejection_reason"] = (
+                    receipt.get("error")
+                    or f"termination reason {classification['termination_reason']}"
+                )
+            else:
+                receipt["admissible"] = True
+                receipt["rejection_reason"] = None
+
+        except _EMStartHandled:
+            pass
+        except Exception as exc:
+            receipt["termination_reason"] = "EXCEPTION"
+            receipt["error"] = f"{type(exc).__name__}: {exc}"
+            receipt["rejection_reason"] = f"exception: {receipt['error']}"
+            receipt["admissible"] = False
+        finally:
+            receipt["elapsed_seconds"] = float(
+                __import__("time").perf_counter() - started
+            )
+            receipt["numerical_failure"] = bool(
+                receipt.get("termination_reason") in {"NUMERICAL_FAILURE", "EXCEPTION"}
+                or receipt.get("parameter_finite") is False
+            )
+            receipt = _em_jsonable(receipt)
+            attempts.append(receipt)
+
+    def _winner_sort_key(receipt):
+        return (
+            -float(receipt["training_loglik"]),
+            str(receipt.get("initial_parameters_sha256") or ""),
+            str(receipt.get("strategy") or ""),
+            str(receipt.get("seed")),
+            str(receipt.get("start_id")),
+        )
+
+    admissible = [
+        a
+        for a in attempts
+        if a.get("admissible") is True
+        and a.get("training_loglik") is not None
+        and np.isfinite(float(a["training_loglik"]))
+    ]
+    best_valid_receipt = (
+        sorted(admissible, key=_winner_sort_key)[0] if admissible else None
+    )
+    converged_candidates = [
+        a
+        for a in admissible
+        if a.get("termination_reason") == "CONVERGED"
+    ]
+    best_converged_receipt = (
+        sorted(converged_candidates, key=_winner_sort_key)[0]
+        if converged_candidates
+        else None
+    )
+    if selection_policy == "best_valid":
+        selected_receipt = best_valid_receipt
+    else:
+        selected_receipt = best_converged_receipt
+
+    if selected_receipt is not None:
+        for attempt in attempts:
+            attempt["selected"] = attempt is selected_receipt
+            attempt["selected_best_valid"] = attempt is best_valid_receipt
+            attempt["selected_best_converged"] = (
+                attempt is best_converged_receipt
+            )
+            if attempt is selected_receipt:
+                attempt["rejection_reason"] = None
+            elif attempt.get("admissible") is True:
+                if attempt is best_valid_receipt or attempt is best_converged_receipt:
+                    attempt["rejection_reason"] = (
+                        "not_selected: selection_policy="
+                        f"{selection_policy} selected {selected_receipt['start_id']}"
+                    )
+                elif float(attempt["training_loglik"]) < float(
+                    selected_receipt["training_loglik"]
+                ):
+                    attempt["rejection_reason"] = (
+                        "not_selected: lower training_loglik than selected start"
+                    )
+                else:
+                    attempt["rejection_reason"] = (
+                        "not_selected: deterministic tie-break"
+                    )
+    else:
+        for attempt in attempts:
+            if not attempt.get("rejection_reason"):
+                if attempt.get("termination_reason") == "MAX_ITER" and selection_policy == "converged_only":
+                    attempt["rejection_reason"] = (
+                        "not_selected: no admissible converged start "
+                        "(MAX_ITER excluded by selection_policy)"
+                    )
+                else:
+                    attempt["rejection_reason"] = "inadmissible final state"
+
+    selected_index = (
+        attempts.index(selected_receipt) if selected_receipt is not None else None
+    )
+    selected_params = None
+    if selected_receipt is not None:
+        selected_params = selected_params_by_id.get(selected_receipt["start_id"])
+
+    n_attempts = max(1, len(attempts))
+    convergence_rate = sum(
+        1 for a in attempts if a.get("termination_reason") == "CONVERGED"
+    ) / n_attempts
+    max_iter_rate = sum(
+        1 for a in attempts if a.get("termination_reason") == "MAX_ITER"
+    ) / n_attempts
+    failure_rate = sum(
+        1
+        for a in attempts
+        if a.get("termination_reason") in {"NUMERICAL_FAILURE", "EXCEPTION"}
+    ) / n_attempts
+    class_collapse_rate = sum(
+        1 for a in attempts if a.get("has_class_collapse") is True
+    ) / n_attempts
+    finite_lls = [
+        float(a["training_loglik"])
+        for a in attempts
+        if a.get("training_loglik") is not None
+    ]
+    total_runtime = sum(
+        float(a.get("elapsed_seconds") or 0.0) for a in attempts
+    )
+
+    diagnostics = {
+        "schema": "em_multistart_diagnostics_v1",
+        "package_version": package_version,
+        "model_spec": spec_dict,
+        "spec_fingerprint": spec_hash,
+        "selection": selection,
+        "selection_policy": selection_policy,
+        "selection_objective": "unpenalized_training_loglik",
+        "selection_data": "training_only",
+        "max_iter": max_iter_i,
+        "tol": tol_f,
+        "min_effective_share": threshold,
+        "starts_requested": int(len(records)),
+        "starts_attempted": int(len(attempts)),
+        "starts_admissible": int(len(admissible)),
+        "selected_start_id": (
+            selected_receipt["start_id"] if selected_receipt is not None else None
+        ),
+        "selected_start_index": selected_index,
+        "selected_termination_reason": (
+            selected_receipt.get("termination_reason")
+            if selected_receipt is not None
+            else None
+        ),
+        "best_valid_start_id": (
+            best_valid_receipt["start_id"]
+            if best_valid_receipt is not None
+            else None
+        ),
+        "best_valid_training_loglik": (
+            best_valid_receipt.get("training_loglik")
+            if best_valid_receipt is not None
+            else None
+        ),
+        "best_valid_termination_reason": (
+            best_valid_receipt.get("termination_reason")
+            if best_valid_receipt is not None
+            else None
+        ),
+        "best_converged_start_id": (
+            best_converged_receipt["start_id"]
+            if best_converged_receipt is not None
+            else None
+        ),
+        "best_converged_training_loglik": (
+            best_converged_receipt.get("training_loglik")
+            if best_converged_receipt is not None
+            else None
+        ),
+        "best_converged_termination_reason": (
+            best_converged_receipt.get("termination_reason")
+            if best_converged_receipt is not None
+            else None
+        ),
+        "selected_is_best_valid": bool(
+            selected_receipt is not None
+            and selected_receipt is best_valid_receipt
+        ),
+        "selected_is_best_converged": bool(
+            selected_receipt is not None
+            and selected_receipt is best_converged_receipt
+        ),
+        "max_iter_outranks_converged": bool(
+            best_valid_receipt is not None
+            and best_converged_receipt is not None
+            and best_valid_receipt is not best_converged_receipt
+            and float(best_valid_receipt["training_loglik"])
+            > float(best_converged_receipt["training_loglik"])
+        ),
+        "selected_seed": (
+            selected_receipt.get("seed") if selected_receipt is not None else None
+        ),
+        "selected_strategy": (
+            selected_receipt.get("strategy") if selected_receipt is not None else None
+        ),
+        "selected_training_loglik": (
+            selected_receipt.get("training_loglik")
+            if selected_receipt is not None
+            else None
+        ),
+        "best_training_loglik": (
+            selected_receipt.get("training_loglik")
+            if selected_receipt is not None
+            else None
+        ),
+        "mean_finite_training_loglik": (
+            float(np.mean(finite_lls)) if finite_lls else None
+        ),
+        "convergence_rate": float(convergence_rate),
+        "max_iter_rate": float(max_iter_rate),
+        "failure_rate": float(failure_rate),
+        "class_collapse_rate": float(class_collapse_rate),
+        "runtime_seconds": float(total_runtime),
+        "all_starts_failed": bool(selected_receipt is None),
+        "attempts": attempts,
+        "receipts": attempts,
+    }
+    diagnostics = _em_jsonable(diagnostics)
+
+    if selected_receipt is None:
+        if selection_policy == "converged_only" and best_valid_receipt is not None:
+            message = (
+                "no admissible converged multi-start EM start under "
+                "selection_policy='converged_only' "
+                f"({len(attempts)} attempted; {len(admissible)} valid)"
+            )
+        else:
+            message = (
+                "all multi-start EM attempts failed or were inadmissible "
+                f"({len(attempts)} attempted)"
+            )
+        error = EMAllStartsFailedError(message, diagnostics)
+        raise error
+
+    if not return_diagnostics:
+        if selected_params is None:
+            # Defensive fallback: rerun? Should be impossible.
+            raise RuntimeError("internal error: selected parameters were not retained")
+        return selected_params
+
+    result = {
+        "params": selected_params,
+        "selected_params": selected_params,
+        "selected_start_id": selected_receipt["start_id"],
+        "diagnostics": diagnostics,
+        "attempts": diagnostics["attempts"],
+        "receipts": diagnostics["attempts"],
+        "selected_receipt": diagnostics["attempts"][selected_index],
+        "attempt_params": {
+            str(start_id): np.asarray(arr, dtype=float)
+            for start_id, arr in selected_params_by_id.items()
+        },
+    }
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2349,6 +3125,10 @@ def compute_lc_posteriors(params, data, spec: ModelSpec):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+_hpc.fit_em_multistart = fit_em_multistart
+_hpc.generate_em_starts = generate_em_starts
+
+
 # Public re-exports for experiment_package.py
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -2363,6 +3143,11 @@ __all__ = [
     "_l2_penalty",
     "fit_em",
     "fit_em_squarem",
+    "fit_em_multistart",
+    "generate_em_starts",
+    "EMAllStartsFailedError",
+    "classify_em_termination",
+    "class_responsibility_diagnostics",
     "print_summary",
     "unpack_lc_params",
     "compute_lc_posteriors",
