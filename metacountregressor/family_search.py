@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 import warnings
 import numpy as np
@@ -456,6 +456,167 @@ def rerank_hierarchical_cmf_result(
         result["ranking_status"] = "no_eligible_candidate"
         # Never leave the pre-ranking search winner looking like a selected
         # model: it was not refit-verified and is ineligible under this policy.
+        result["best_solution"] = None
+        result["best_score"] = None
+        result["ranking_score"] = None
+        result["model_spec"] = None
+        result["fit_result"] = None
+    return result
+
+
+def rerank_count_result(
+    builder,
+    evaluator,
+    result: dict[str, Any],
+    policy: Any = None,
+    *,
+    final_R: Optional[int] = None,
+    max_candidates: int = 20,
+) -> dict[str, Any]:
+    """Refit and re-rank a single-class/pooled count search result.
+
+    This is the count-model analogue of :func:`rerank_hierarchical_cmf_result`.
+    Fixed-offset exposure columns are not model parameters and therefore never
+    appear in ``Candidate.terms`` or receive significance penalties; estimated
+    coefficients retain their production standard errors and p-values.
+    """
+
+    policy = coerce_ranking_policy(policy)
+    if policy.mode == "bic":
+        return result
+
+    cache = getattr(evaluator, "cache", {}) or {}
+    entries: dict[tuple[int, ...], float] = {}
+
+    def _add(decision, score) -> None:
+        if decision is None:
+            return
+        try:
+            vec = tuple(
+                int(v)
+                for v in np.asarray(decision, dtype=int).reshape(-1).tolist()
+            )
+        except (TypeError, ValueError):
+            return
+        try:
+            arr = np.asarray(score, dtype=float).reshape(-1)
+            val = float(arr[0]) if arr.size else float("nan")
+        except (TypeError, ValueError):
+            return
+        if not np.isfinite(val) or val >= 1e12:
+            return
+        if vec not in entries or val < entries[vec]:
+            entries[vec] = val
+
+    if isinstance(cache, Mapping):
+        for key, value in cache.items():
+            if isinstance(key, (tuple, list, np.ndarray)):
+                _add(key, value)
+    solutions = result.get("solutions")
+    scores = result.get("scores")
+    if solutions is not None and scores is not None:
+        try:
+            sol_arr = np.asarray(solutions)
+            score_arr = np.asarray(scores)
+            if sol_arr.ndim >= 1 and sol_arr.shape[0] == score_arr.shape[0]:
+                for dec, sc in zip(sol_arr, score_arr):
+                    _add(dec, sc[0] if np.ndim(sc) > 0 else sc)
+        except Exception:
+            pass
+    if result.get("best_solution") is not None and result.get("best_score") is not None:
+        _add(result["best_solution"], result["best_score"])
+
+    ordered = sorted(entries.items(), key=lambda item: (item[1], item[0]))
+    if max_candidates is not None and int(max_candidates) > 0:
+        ordered = ordered[: int(max_candidates)]
+
+    r_value = int(
+        final_R
+        if final_R is not None
+        else getattr(evaluator, "R", 20) or 20
+    )
+    verified: list[Candidate] = []
+    for vec, score in ordered:
+        decision = np.asarray(vec, dtype=int)
+        spec = None
+        try:
+            spec = evaluator.build_spec(decision)
+            if spec is None:
+                continue
+            model = str(
+                spec.get("model")
+                or ("nb" if int(spec.get("dispersion", 0)) else "poisson")
+            )
+            fit = builder.fit_manual_model(
+                manual_spec=dict(spec),
+                model=model,
+                R=max(1, r_value),
+                print_report=False,
+                continuous_de_warm_start=False,
+            )
+            candidate = candidate_from_fit_result(
+                fit,
+                decision=decision,
+                search_bic=score,
+                refit_ok=True,
+                metadata={"spec": dict(spec), "offset_col": getattr(builder, "offset_col", None)},
+            )
+            # An offset column is never an estimated term in the production
+            # fit table; explicitly drop any accidental pseudonym so fixed
+            # offsets cannot attract significance penalties.
+            offset_col = getattr(builder, "offset_col", None)
+            if offset_col:
+                candidate.terms = tuple(
+                    term for term in candidate.terms if term.name != str(offset_col)
+                )
+            verified.append(candidate)
+        except Exception as exc:
+            verified.append(
+                Candidate(
+                    id=",".join(str(v) for v in vec),
+                    bic=float(score),
+                    terms=(),
+                    refit_ok=False,
+                    metadata={
+                        "vector": list(vec),
+                        "spec": spec,
+                        "refit_error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+            )
+
+    ranked = rank_candidates(verified, policy, final=True)
+    summary = {
+        "mode": policy.mode,
+        "n_refit_candidates": len(verified),
+        "ranked": [d.as_dict() for d in ranked],
+        "winner": None,
+        "winner_eligible": False,
+        "offset_excluded_from_terms": getattr(builder, "offset_col", None),
+    }
+    result["ranking_policy"] = policy.mode
+    result["significance_ranking"] = summary
+    if ranked and ranked[0].eligible:
+        winning = ranked[0]
+        candidate = winning.candidate
+        vec = candidate.metadata.get("vector")
+        fit = candidate.metadata.get("fit")
+        spec = candidate.metadata.get("spec")
+        if vec is not None:
+            result["best_solution"] = np.asarray(vec, dtype=int)
+        result["best_score"] = float(candidate.bic)
+        result["ranking_score"] = float(winning.score)
+        if spec is not None:
+            result["model_spec"] = dict(spec)
+        if fit is not None:
+            result["fit_result"] = fit
+        summary["winner"] = winning.as_dict()
+        summary["winner_eligible"] = True
+    else:
+        summary["reason"] = (
+            "no candidate met the final significance and refit requirements"
+        )
+        result["ranking_status"] = "no_eligible_candidate"
         result["best_solution"] = None
         result["best_score"] = None
         result["ranking_score"] = None

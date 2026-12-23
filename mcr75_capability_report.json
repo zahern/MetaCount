@@ -1,0 +1,75 @@
+{
+  "capability_status": "pass",
+  "checks": {
+    "build_model_from_manual_spec": true,
+    "nb2_estimation_imports": true,
+    "prediction_from_fitted_estimator": true,
+    "random_parameter_apis": true,
+    "search_algorithms_instantiable": true,
+    "zero_inflated_models_disabled": true
+  },
+  "details": {
+    "build_model_from_manual_spec": {
+      "detail": {
+        "module": "C:\\Users\\ahernz\\AppData\\Local\\anaconda3\\envs\\mc-release-1228\\Lib\\site-packages\\metacountregressor\\main_hpc.py"
+      },
+      "ok": true
+    },
+    "nb2_estimation_imports": {
+      "detail": {
+        "module": "C:\\Users\\ahernz\\AppData\\Local\\anaconda3\\envs\\mc-release-1228\\Lib\\site-packages\\metacountregressor\\__init__.py",
+        "nb2_dispersion": "C:\\Users\\ahernz\\AppData\\Local\\anaconda3\\envs\\mc-release-1228\\Lib\\site-packages\\metacountregressor\\nb_parameterization.py",
+        "nb2_loglik": "C:\\Users\\ahernz\\AppData\\Local\\anaconda3\\envs\\mc-release-1228\\Lib\\site-packages\\metacountregressor\\main_hpc.py",
+        "nb2_logpmf": "C:\\Users\\ahernz\\AppData\\Local\\anaconda3\\envs\\mc-release-1228\\Lib\\site-packages\\metacountregressor\\nb_parameterization.py"
+      },
+      "ok": true
+    },
+    "prediction_from_fitted_estimator": {
+      "detail": {
+        "finite_predictions": true,
+        "loglik": -70.99632259127446,
+        "n_predictions": 48
+      },
+      "ok": true
+    },
+    "random_parameter_apis": {
+      "detail": {
+        "random_terms": [
+          "z"
+        ]
+      },
+      "ok": true
+    },
+    "search_algorithms_instantiable": {
+      "detail": {
+        "AdaptiveDE": "AdaptiveDE",
+        "AdvancedSimulatedAnnealing": "AdvancedSimulatedAnnealing",
+        "DynamicHarmony": "DynamicHarmony",
+        "MultiStartSA": "MultiStartSA"
+      },
+      "ok": true
+    },
+    "zero_inflated_models_disabled": {
+      "detail": "diagnostic specifications require zi_terms=[] and zero_inflated=False",
+      "ok": true
+    }
+  },
+  "distribution_path": "C:\\Users\\ahernz\\AppData\\Local\\anaconda3\\envs\\mc-release-1228\\Lib\\site-packages\\metacountregressor-1.0.228.dist-info",
+  "distribution_version": "1.0.228",
+  "generated_at_unix": 1797990927.4434552,
+  "imported_from_source_tree": false,
+  "local_wheel_path": "C:\\Users\\ahernz\\MetaCount\\dist\\metacountregressor-1.0.228-py3-none-any.whl",
+  "local_wheel_sha256": "4ffa49b07c3ac5dea672bff7192396d9c90f4b6c1f41f077f757a34fd53d6d4d",
+  "module_file": "C:\\Users\\ahernz\\AppData\\Local\\anaconda3\\envs\\mc-release-1228\\Lib\\site-packages\\metacountregressor\\__init__.py",
+  "package_version": "1.0.228",
+  "platform": "Windows-11-10.0.26100-SP0",
+  "pypi_resolved_version": "1.0.228",
+  "pypi_wheel_name": "metacountregressor-1.0.228-py3-none-any.whl",
+  "pypi_wheel_sha256": "3426fb44a4562af13fc5ded9c3dcc840468794ee748b148b6e3019a651182870",
+  "python": "3.12.16 | packaged by conda-forge | (main, Oct 26 2026, 11:29:01) [MSC v.1944 64 bit (AMD64)]",
+  "schema": "mcr75_capability_report_v1",
+  "version_matches_pypi": true,
+  "wheel_hash_matches_local": false,
+  "zero_inflated_models_disabled": true,
+  "zero_inflation_policy": "Zero-inflated specifications are excluded from issue #75 diagnostics."
+}

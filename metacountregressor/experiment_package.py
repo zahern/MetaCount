@@ -422,7 +422,7 @@ from scipy.optimize import (
     differential_evolution as scipy_differential_evolution,
     minimize as scipy_minimize,
 )
-from typing import Optional, Dict, List, Union, Any, Sequence
+from typing import Optional, Dict, List, Union, Any, Sequence, Mapping
 from pathlib import Path
 
 try:
@@ -2420,6 +2420,83 @@ class ExperimentBuilder:
             bounds[idx] = (lo, hi)
         return bounds, len(base_target_idx)
 
+    def _build_named_coefficient_bounds(
+        self,
+        spec,
+        coefficient_bounds: Optional[Mapping[str, tuple[Optional[float], Optional[float]]]],
+    ) -> tuple[list[tuple[Optional[float], Optional[float]]], int]:
+        """Map named fixed-effect coefficients to parameter bounds.
+
+        Used by exposure-elasticity constraints (and general constrained
+        fixed coefficients).  Offsets are not parameters and therefore cannot
+        be constrained here; that distinction is explicit.
+        """
+        full_index = build_param_index(spec)
+        total_params = int(full_index["total_params"])
+        bounds: list[tuple[Optional[float], Optional[float]]] = [(None, None)] * total_params
+        if not coefficient_bounds:
+            return bounds, 0
+        if not isinstance(coefficient_bounds, Mapping):
+            raise TypeError("coefficient_bounds must be a mapping of name -> (lower, upper)")
+        base_spec = replace(spec, latent_classes=1)
+        base_index = build_param_index(base_spec)
+        fixed_start = int(base_index["fixed"][0])
+        fixed_names = list(getattr(base_spec, "fixed_names", ()))
+        C = max(1, int(getattr(spec, "latent_classes", 1) or 1))
+        if C > 1 and getattr(spec, "class_fixed_idx", ()):
+            # Per-class variable subsets reorder the fixed block; bounds by
+            # global name would be ambiguous without a per-class API.
+            raise ValueError(
+                "coefficient_bounds is not supported together with "
+                "per-class class_fixed variable subsets"
+            )
+        pindex = build_param_index(spec)
+        if C > 1:
+            class_offsets = list(
+                pindex.get(
+                    "class_offsets",
+                    [c * int(base_index["total_params"]) for c in range(C)],
+                )
+            )
+        else:
+            class_offsets = [0]
+        count = 0
+        seen: set[str] = set()
+        for raw_name, raw_bounds in coefficient_bounds.items():
+            name = str(raw_name)
+            if name in seen:
+                raise ValueError(f"duplicate coefficient bound for {name!r}")
+            seen.add(name)
+            if name not in fixed_names:
+                raise ValueError(
+                    f"coefficient_bounds references {name!r}, which is not a "
+                    "fixed-effect coefficient in this specification. Offsets "
+                    "are not estimated coefficients and cannot be bounded; "
+                    "use a fixed offset or an estimated exposure column."
+                )
+            if not isinstance(raw_bounds, (tuple, list)) or len(raw_bounds) != 2:
+                raise ValueError(
+                    f"coefficient_bounds[{name!r}] must be a (lower, upper) pair"
+                )
+            lo, hi = raw_bounds
+            if lo is not None:
+                lo = float(lo)
+                if not np.isfinite(lo):
+                    raise ValueError(f"lower bound for {name!r} must be finite or None")
+            if hi is not None:
+                hi = float(hi)
+                if not np.isfinite(hi):
+                    raise ValueError(f"upper bound for {name!r} must be finite or None")
+            if lo is not None and hi is not None and lo > hi:
+                raise ValueError(
+                    f"lower bound {lo} exceeds upper bound {hi} for {name!r}"
+                )
+            pos = fixed_names.index(name)
+            for class_offset in class_offsets:
+                bounds[int(class_offset) + fixed_start + pos] = (lo, hi)
+            count += 1
+        return bounds, count
+
     @staticmethod
     def _bounded_refit(objective, start_params, bounds, maxiter: int = 500) -> np.ndarray:
         x0 = np.asarray(start_params, dtype=float).reshape(-1)
@@ -2435,7 +2512,18 @@ class ExperimentBuilder:
                 return 1e20
             return value if np.isfinite(value) else 1e20
 
-        start_val = _obj_val(x0)
+        bound_lo = np.asarray(
+            [-np.inf if b[0] is None else float(b[0]) for b in bounds],
+            dtype=float,
+        )
+        bound_hi = np.asarray(
+            [np.inf if b[1] is None else float(b[1]) for b in bounds],
+            dtype=float,
+        )
+        feasible_start = bool(
+            np.all(x0 >= bound_lo - 1e-12) and np.all(x0 <= bound_hi + 1e-12)
+        )
+        start_val = _obj_val(x0) if feasible_start else float("inf")
 
         try:
             solver = ScipyBoundedMinimize(
@@ -2445,16 +2533,11 @@ class ExperimentBuilder:
                 maxiter=int(maxiter),
             )
             # Convert unconstrained entries to +/-inf for JAXopt's bounded API.
-            lb = jnp.asarray(
-                [-np.inf if b[0] is None else float(b[0]) for b in bounds],
-                dtype=jnp.float64,
-            )
-            ub = jnp.asarray(
-                [np.inf if b[1] is None else float(b[1]) for b in bounds],
-                dtype=jnp.float64,
-            )
+            lb = jnp.asarray(bound_lo, dtype=jnp.float64)
+            ub = jnp.asarray(bound_hi, dtype=jnp.float64)
             result = solver.run(jnp.array(x0, dtype=jnp.float64), (lb, ub))
             cand = np.asarray(result.params, dtype=float)
+            cand = np.clip(cand, bound_lo, bound_hi)
             cand_val = _obj_val(cand)
             if np.isfinite(cand_val) and cand_val <= start_val:
                 return cand
@@ -2640,6 +2723,7 @@ class ExperimentBuilder:
         latent_fast_mode: bool = False,
         latent_random_start: bool = False,
         lower_level_param_bounds: Optional[tuple[float, float]] = None,
+        coefficient_bounds: Optional[Mapping[str, tuple[Optional[float], Optional[float]]]] = None,
         _lc_fallback_applied: bool = False,
         _fallback_slsqp: bool = False,
     ) -> Dict[str, Any]:
@@ -2912,19 +2996,63 @@ class ExperimentBuilder:
                     except Exception:
                         init_obj = None
 
+                    em_trace = None
+                    em_run_error = None
                     try:
-                        params_em = run_with_oom_recovery(
-                            fit_em,
-                            init_params=init_params,
-                            data=data,
-                            spec=spec_c,
-                            max_iter=em_max_iter,
-                            tol=1e-4,
-                            verbose=False,
-                            label="manual CMF EM",
-                        )
-                    except Exception:
+                        try:
+                            em_output = run_with_oom_recovery(
+                                fit_em,
+                                init_params=init_params,
+                                data=data,
+                                spec=spec_c,
+                                max_iter=em_max_iter,
+                                tol=1e-4,
+                                verbose=False,
+                                return_trace=True,
+                                label="manual CMF EM",
+                            )
+                        except TypeError:
+                            # Compatibility with monkeypatched/fake fit_em
+                            # functions that do not accept return_trace.
+                            em_output = run_with_oom_recovery(
+                                fit_em,
+                                init_params=init_params,
+                                data=data,
+                                spec=spec_c,
+                                max_iter=em_max_iter,
+                                tol=1e-4,
+                                verbose=False,
+                                label="manual CMF EM",
+                            )
+                        if isinstance(em_output, tuple) and len(em_output) == 2:
+                            params_em, em_trace = em_output
+                        else:
+                            params_em = em_output
+                    except Exception as _em_exc:
+                        em_run_error = f"{type(_em_exc).__name__}: {_em_exc}"
                         params_em = init_params
+                    de_report.setdefault("latent_class_attempt_errors", [])
+                    if em_trace is not None:
+                        try:
+                            em_calls = len(em_trace)
+                            last_delta = (
+                                float(em_trace[-1][4])
+                                if em_calls and len(em_trace[-1]) > 4
+                                else float("inf")
+                            )
+                            shares = (
+                                tuple(float(v) for v in em_trace[-1][5])
+                                if em_calls and len(em_trace[-1]) > 5
+                                else ()
+                            )
+                        except Exception:
+                            em_calls = 0
+                            last_delta = float("inf")
+                            shares = ()
+                    else:
+                        em_calls = 0
+                        last_delta = float("inf")
+                        shares = ()
 
                     polish_seed, de_report_lc = self._continuous_de_warm_start(
                         objective=lambda p: mixed_model_loglik(p, data, spec_c),
@@ -2939,6 +3067,33 @@ class ExperimentBuilder:
                     de_report_lc["attempt"] = int(seed)
                     de_report_lc["noise_scale"] = str(noise_scale)
                     de_report_lc["init_obj"] = init_obj
+                    de_report_lc["em_trace_available"] = em_trace is not None
+                    de_report_lc["em_iterations"] = int(em_calls)
+                    de_report_lc["em_final_delta_ll"] = float(last_delta)
+                    de_report_lc["em_converged"] = bool(
+                        em_trace is not None and last_delta < 1e-4
+                    )
+                    de_report_lc["em_cap_hit"] = bool(
+                        em_trace is not None
+                        and int(em_calls) >= int(em_max_iter)
+                        and not de_report_lc["em_converged"]
+                    )
+                    de_report_lc["em_class_shares"] = (
+                        list(shares) if shares else []
+                    )
+                    de_report_lc["em_class_collapse"] = bool(
+                        shares
+                        and min(shares) < max(0.005, 0.02 / max(1, C))
+                    )
+                    de_report_lc["em_run_error"] = em_run_error
+                    if em_run_error:
+                        de_report["latent_class_attempt_errors"].append(
+                            {
+                                "attempt": int(seed),
+                                "noise_scale": str(noise_scale),
+                                "error": em_run_error,
+                            }
+                        )
                     try:
                         de_report_lc["seed_obj"] = float(mixed_model_loglik(jnp.array(polish_seed), data, spec_c))
                     except Exception:
@@ -2976,6 +3131,15 @@ class ExperimentBuilder:
 
                 except Exception as exc:
                     last_error = exc
+                    de_report.setdefault(
+                        "latent_class_attempt_errors", []
+                    ).append(
+                        {
+                            "attempt": int(seed),
+                            "noise_scale": str(noise_scale),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
 
             if best_result is None:
                 if not _lc_fallback_applied:
@@ -3068,8 +3232,22 @@ class ExperimentBuilder:
                 )
                 de_report["single_class"] = getattr(fitted, "last_de_report", None)
 
-        if lower_level_param_bounds is not None:
-            cmf_bounds, constrained = self._build_cmf_local_bounds(spec, lower_level_param_bounds)
+        if lower_level_param_bounds is not None or coefficient_bounds is not None:
+            cmf_bounds, constrained = self._build_cmf_local_bounds(spec, lower_level_param_bounds) if lower_level_param_bounds is not None else ([(None, None)] * int(build_param_index(spec)["total_params"]), 0)
+            named_bounds, named_constrained = self._build_named_coefficient_bounds(spec, coefficient_bounds)
+            if named_constrained:
+                if lower_level_param_bounds is not None:
+                    if len(cmf_bounds) != len(named_bounds):
+                        raise ValueError("internal bound layout mismatch")
+                    named_bounds = [
+                        (
+                            lo if lo is not None else lo2,
+                            hi if hi is not None else hi2,
+                        )
+                        for (lo, hi), (lo2, hi2) in zip(cmf_bounds, named_bounds)
+                    ]
+                cmf_bounds = named_bounds
+                constrained = max(constrained, named_constrained)
             if constrained > 0:
                 current_params = np.asarray(
                     result.params if hasattr(result, "params") else fitted.params,
@@ -3081,6 +3259,20 @@ class ExperimentBuilder:
                     bounds=cmf_bounds,
                     maxiter=600,
                 )
+                # A constrained coefficient must respect its declared bounds;
+                # never silently keep the unconstrained iterate if the
+                # bounded refit failed or returned an infeasible point.
+                if coefficient_bounds is not None:
+                    for index, (lo, hi) in enumerate(cmf_bounds):
+                        value = float(bounded_params[index])
+                        if (lo is not None and value < float(lo) - 1e-6) or (
+                            hi is not None and value > float(hi) + 1e-6
+                        ):
+                            raise RuntimeError(
+                                "constrained coefficient refit failed to respect "
+                                f"declared bounds at parameter index {index}: "
+                                f"value={value}, bounds=({lo}, {hi})"
+                            )
                 fitted.params = np.asarray(bounded_params)
 
                 class _BoundedResult:
@@ -3197,6 +3389,15 @@ class ExperimentBuilder:
                 random_parameter_identification_reason
             ),
             "optimization_trace": getattr(fitted, "last_optimization_trace", None),
+            "em_diagnostics": {
+                "attempts": list(de_report.get("latent_class_attempts", [])),
+                "errors": list(de_report.get("latent_class_attempt_errors", [])),
+            } if spec.latent_classes > 1 else {"attempts": [], "errors": []},
+            "coefficient_bounds": (
+                {str(k): tuple(v) for k, v in dict(coefficient_bounds).items()}
+                if coefficient_bounds is not None
+                else {}
+            ),
             "_summary_text": summary_text,
         })
 
@@ -4813,8 +5014,9 @@ class ExperimentBuilder:
                "de"  Differential Evolution NSGA2 (multi mode)
                "hs"  Harmony Search NSGA2 (multi mode)
         ranking_policy : optional ``RankingPolicy``, mode name, or mapping.
-               ``bic`` is the default.  The significance modes apply to CMF
-               searches and perform the required final refit verification.
+               ``bic`` is the default.  Significance modes apply to CMF and
+               count searches and perform the required final refit
+               verification; other families reject them explicitly.
         max_time : wall-time stop in seconds (per SA restart; None = no limit).
         refit : run the end-of-search summary refit; pass False for
                 intermediate chunks of a chunked search to skip a full MLE
@@ -4877,11 +5079,6 @@ class ExperimentBuilder:
             )
 
         if policy.mode != "bic" and not _skip_ranking:
-            if not getattr(evaluator, "cmf_metadata", None):
-                raise ValueError(
-                    "ranking_policy significance modes are supported for CMF "
-                    "searches only; use mode='bic' for other families."
-                )
             base_result = self.run(
                 evaluator=evaluator,
                 algo=algo,
@@ -4895,18 +5092,37 @@ class ExperimentBuilder:
                 _skip_ranking=True,
                 **algo_kwargs,
             )
-            try:
-                from .family_search import rerank_hierarchical_cmf_result
-            except ImportError:
-                from family_search import rerank_hierarchical_cmf_result
-            final_r = max(500, int(getattr(evaluator, "R", 500) or 500))
-            return rerank_hierarchical_cmf_result(
-                self,
-                evaluator,
-                base_result,
-                policy,
-                final_R=final_r,
-                max_candidates=int(ranking_max_candidates or 20),
+            if getattr(evaluator, "cmf_metadata", None):
+                try:
+                    from .family_search import rerank_hierarchical_cmf_result
+                except ImportError:
+                    from family_search import rerank_hierarchical_cmf_result
+                final_r = max(500, int(getattr(evaluator, "R", 500) or 500))
+                return rerank_hierarchical_cmf_result(
+                    self,
+                    evaluator,
+                    base_result,
+                    policy,
+                    final_R=final_r,
+                    max_candidates=int(ranking_max_candidates or 20),
+                )
+            if isinstance(evaluator, StructureEvaluatorLC):
+                try:
+                    from .family_search import rerank_count_result
+                except ImportError:
+                    from family_search import rerank_count_result
+                final_r = max(20, int(getattr(evaluator, "R", 20) or 20))
+                return rerank_count_result(
+                    self,
+                    evaluator,
+                    base_result,
+                    policy,
+                    final_R=final_r,
+                    max_candidates=int(ranking_max_candidates or 20),
+                )
+            raise ValueError(
+                "ranking_policy significance modes are supported for CMF and "
+                "count searches only; use mode='bic' for other families."
             )
 
         D   = len(evaluator.vars)

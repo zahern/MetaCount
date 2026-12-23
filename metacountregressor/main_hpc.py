@@ -1536,6 +1536,16 @@ def balance_panel_dataframe(df, id_col, y_col, feature_cols):
 def extract_offset(df, id_col, offset_col):
     # O(N) single-pass (see balance_panel_dataframe): avoids the O(N^2)
     # per-id boolean scan when id_col is unique.
+    #
+    # Exposure/offset policy: the offset column is already on the linear-
+    # predictor scale (for a log-link count model this is log(exposure)).  It
+    # must be numeric, finite and non-missing on every row.  Missing values are
+    # never silently converted to zero: a missing log-exposure is unobserved
+    # exposure, not unit exposure.
+    if offset_col not in df.columns:
+        raise ValueError(
+            f"offset column {offset_col!r} is not in the dataframe"
+        )
     df_sorted = df.sort_values(id_col, kind="mergesort").reset_index(drop=True)
     codes, uniques = pd.factorize(df_sorted[id_col], sort=False)
     N = len(uniques)
@@ -1553,9 +1563,25 @@ def extract_offset(df, id_col, offset_col):
         )
     P = int(counts.max())
 
+    raw = df_sorted[offset_col]
+    if raw.isna().any():
+        raise ValueError(
+            f"offset column {offset_col!r} has {int(raw.isna().sum())} "
+            "missing value(s); offsets must be complete and finite"
+        )
+    try:
+        off_vals = pd.to_numeric(raw, errors="raise").to_numpy(dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"offset column {offset_col!r} must contain numeric finite values"
+        ) from exc
+    if not np.isfinite(off_vals).all():
+        raise ValueError(
+            f"offset column {offset_col!r} has "
+            f"{int((~np.isfinite(off_vals)).sum())} non-finite value(s)"
+        )
+
     offset = np.zeros((N, P, 1))
-    off_vals = np.asarray(pd.to_numeric(df_sorted[offset_col], errors="coerce").fillna(0.0),
-                          dtype=float)
     pos = np.zeros(N, dtype=np.int64)
     for i in range(len(df_sorted)):
         c = int(codes[i])

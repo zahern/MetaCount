@@ -1,0 +1,37 @@
+{
+  "local_environment": {
+    "capability_status": "pass",
+    "module_file": "C:\\Users\\ahernz\\MetaCount\\metacountregressor\\__init__.py",
+    "package_version": "1.0.228",
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.12.13 | packaged by conda-forge | (main, Mar  5 2026, 16:36:12) [MSC v.1944 64 bit (AMD64)]",
+    "source_tree": true
+  },
+  "note": "QUT Aqua PBS execution is still pending; this receipt records the local provenance and diagnostic artifacts only. It is not a claim of completed HPC verification.",
+  "outputs": {
+    "mcr75_capability_report.json": "pass",
+    "mcr75_proxy_integration.csv": {
+      "ok": 4,
+      "rows": 4
+    },
+    "mcr75_rp_recovery.csv": {
+      "ok": 3,
+      "rows": 3
+    }
+  },
+  "schema": "mcr75_hpc_receipt_v1",
+  "settings": {
+    "R_values": [
+      10
+    ],
+    "hb_gamma": 0.9,
+    "hb_n": 150,
+    "quick": true,
+    "rp_n": 60,
+    "seeds": [
+      75
+    ]
+  },
+  "status": "pending_hpc_execution",
+  "zero_inflation_policy": "Issue #75 diagnostic specifications forbid zero-inflated components: zi_terms must be empty and zero_inflated must be False/absent."
+}
