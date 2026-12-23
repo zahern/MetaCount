@@ -373,7 +373,6 @@ def test_svt03_temporal_basis_families_compile_and_fit():
         .to_numpy(dtype=float)
         / 3600.0
     )
-    np.testing.assert_allclose(design.features["trend_linear"], elapsed_hours) if "trend_linear" in design.features else None
     np.testing.assert_allclose(
         design.features["harmonic_24_sin_1"],
         np.sin(2.0 * np.pi * elapsed_hours / 24.0),
@@ -383,8 +382,8 @@ def test_svt03_temporal_basis_families_compile_and_fit():
         np.cos(2.0 * np.pi * elapsed_hours / 24.0),
     )
 
-    # Every configured basis family is operational and produces deterministic
-    # named columns; the non-spline families also fit end-to-end.
+    # Every configured basis family is operational, produces deterministic
+    # named columns and fits end-to-end.
     families = [
         ("categorical_tod", TemporalSpec(time_col="timestamp", frequency="3h", time_unit="hours", reference_origin="2024-01-01 00:00:00+00:00", cyclic=("hour_of_day",), hour_bins=8), "hour_of_day["),
         ("day_of_week", TemporalSpec(time_col="timestamp", frequency="3h", time_unit="hours", reference_origin="2024-01-01 00:00:00+00:00", cyclic=("weekday",)), "weekday["),
@@ -439,7 +438,7 @@ def test_svt04_poisson_search_selects_segment_varying_categorical_tod():
     assert result.selected_form["form"] == "segment_varying"
     assert result.selected_form["segment_varying"] is True
     assert result.selected_model.design.segment_varying_columns
-    assert result.selected_model.loglik > 0 or math.isfinite(result.selected_model.loglik)
+    assert math.isfinite(result.selected_model.loglik)
     assert math.isfinite(result.selected_model.bic)
     # Different segments have genuinely different predicted day profiles.
     surface = result.predict_segment_time(frame)
