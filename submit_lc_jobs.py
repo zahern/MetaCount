@@ -72,9 +72,9 @@ ssh.connect(HOST, port=PORT, username=USER, password=PASSWORD, timeout=30)
 print("Connected.\n")
 
 # ── 1. Upgrade metacountregressor in zigenv (always latest from PyPI) ──────
-#     The publish workflow bumps the version and uploads to PyPI on every
-#     push to master, so `pip install --upgrade` here always grabs the newest
-#     commit you pushed.
+#     Releases are published manually from a merged version-bump commit, so
+#     `pip install --upgrade` here grabs the newest published release, not an
+#     unreleased commit.
 print("Upgrading metacountregressor (PyPI) in conda env '%s' ..." % CONDA_ENV)
 upgrade_cmd = (
     f"source /home/{USER}/miniconda3/etc/profile.d/conda.sh && "

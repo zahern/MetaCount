@@ -14,12 +14,15 @@ import pandas as pd
 from scipy.optimize import minimize
 
 try:
+    from .search_errors import expected_failure
+except ImportError:  # flat import fallback
+    from search_errors import expected_failure
+
+try:
     from numba import njit
-except ImportError as exc:  # pragma: no cover - exercised only without optional extra
-    raise ImportError(
-        "engine='numba' requires the optional dependency: "
-        "pip install 'metacountregressor[numba]'"
-    ) from exc
+except (ImportError, OSError) as exc:  # pragma: no cover - optional/native guard
+    expected_failure(exc, context="loading Numba for engine='numba'", dependency="numba")
+    raise
 
 
 @njit(cache=True)

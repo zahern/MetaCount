@@ -45,16 +45,29 @@ from functools import partial
 from scipy.optimize import minimize
 from scipy.stats import norm
 from scipy.stats import qmc
-from jax.scipy.stats import norm as norm_jax
+try:
+    from .search_errors import expected_failure
+except ImportError:  # flat import fallback
+    from search_errors import expected_failure
 try:
     from .Solvers_METAJAX import MultiStartSA
 except ImportError:
     from Solvers_METAJAX import MultiStartSA
 
-import jax
-import jax.numpy as jnp
-from jax.scipy.special import gammaln, logsumexp
-from jaxopt import ScipyMinimize as JaxoptMinimize
+try:
+    import jax
+    import jax.numpy as jnp
+    from jax.scipy.stats import norm as norm_jax
+    from jax.scipy.special import gammaln, logsumexp
+    from jaxopt import ScipyMinimize as JaxoptMinimize
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
+
+try:
+    from .significance import inference_from_hessian, normal_wald_pvalue
+except ImportError:  # flat import fallback
+    from significance import inference_from_hessian, normal_wald_pvalue
 
 # Enable 64-bit floats â€” essential for numerical optimisation
 try:
@@ -1088,6 +1101,26 @@ def compute_se(result, y_jax, AADT_jax, baseline_jax, locals_jax,
 # MODEL EVALUATOR  (called inside GA fitness)
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+def _stationary_gradient_converged(objective, params, bounds, tol=1e-5) -> bool:
+    """True when a polished point meets the bounded first-order condition."""
+
+    try:
+        import jax
+        x = np.asarray(params, dtype=float).reshape(-1)
+        lb = np.array([b[0] for b in bounds], dtype=float)
+        ub = np.array([b[1] for b in bounds], dtype=float)
+        g = np.asarray(jax.grad(objective)(jnp.asarray(x)), dtype=float)
+    except Exception:
+        return False
+    if not (np.isfinite(x).all() and np.isfinite(g).all()):
+        return False
+    free = ~(
+        ((x <= lb + 1e-9) & (g > 0.0))
+        | ((x >= ub - 1e-9) & (g < 0.0))
+    )
+    return bool(np.linalg.norm(g[free]) <= float(tol))
+
+
 def _newton_polish(objective, params, bounds, iters=50, tol=1e-6):
     """Damped Newton finisher using the exact JAX Hessian.
 
@@ -1386,6 +1419,35 @@ def check_exposure_terms(upper, lower, mode):
             "the length exponent would be fitted as zero")
 
 
+def _optimizer_converged(result) -> bool:
+    """Read convergence from jaxopt OptStep.state or a scipy-like result."""
+
+    state = getattr(result, "state", None)
+    if state is not None:
+        success = getattr(state, "success", None)
+        if success is not None:
+            try:
+                return bool(success)
+            except (TypeError, ValueError):
+                return False
+        err = getattr(state, "error", None)
+        if err is not None:
+            try:
+                import numpy as _np
+                err_arr = _np.asarray(err, dtype=float).reshape(-1)
+                if err_arr.size and not _np.isfinite(err_arr[0]):
+                    return False
+            except Exception:
+                pass
+    success = getattr(result, "success", None)
+    if success is not None:
+        try:
+            return bool(success)
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def evaluate_model(solution,
                    data,
                    baseline_vars,
@@ -1531,15 +1593,9 @@ def evaluate_model(solution,
     ll        = -float(objective(params))
     bic       = -2.0 * ll + (n_params + (1 if (rho and n_rand > 1) else 0)) * np.log(N)
 
-    # Significance penalty â€” diagonal Hessian via forward-over-reverse autodiff (O(p))
-    grad_fn   = jax.grad(objective)
-    n_p       = len(params)
-    diag_hess = jnp.array([
-        jax.jvp(grad_fn, (params,), (jnp.eye(n_p)[i],))[1][i]
-        for i in range(n_p)
-    ])
-    se_approx = np.array(jnp.sqrt(jnp.maximum(1.0 / (jnp.abs(diag_hess) + 1e-30), 0.0)))
-
+    # Coefficient inference from the exact observed-information Hessian.  A
+    # diagonal approximation is not a covariance matrix: report unavailable
+    # inference when the full Hessian fails validation, never an invented p.
     params    = np.array(params)
     # Site-specific AADT elasticity B_i = beta0 + sum_k beta_k z_ik.  The
     # search may constrain the spread of B_i; the coefficients here are in
@@ -1547,6 +1603,38 @@ def evaluate_model(solution,
     # to that standardisation (it shifts beta0 by a constant only).
     labels = _param_labels(active_baseline, active_local,
                            rand_baseline, rand_local, model)
+    boundary_labels = {
+        lbl for lbl in labels if lbl.startswith('sigma_')
+    }
+    excluded_labels = {
+        lbl for lbl in labels
+        if lbl.startswith('sigma_') or lbl in ('log_theta', 'log_alpha')
+    }
+    try:
+        hessian = np.asarray(jax.hessian(objective)(jnp.asarray(params)), dtype=float)
+        inference = inference_from_hessian(
+            hessian,
+            params,
+            labels,
+            expected_sign='positive',
+            converged=_optimizer_converged(res),
+            boundary_names=boundary_labels,
+        )
+    except Exception as exc:  # pragma: no cover - numerical safety net
+        inference = inference_from_hessian(
+            np.full((len(labels), len(labels)), np.nan),
+            params,
+            labels,
+            expected_sign='positive',
+            boundary_names=boundary_labels,
+        )
+        inference.diagnostics['reason'] = (
+            f"hessian evaluation failed: {type(exc).__name__}: {exc}"
+        )
+    terms = inference.as_terms(
+        boundary_names=boundary_labels,
+        excluded_names=excluded_labels,
+    )
     p = dict(zip(labels, params))
     if k_loc_act:
         elasticity = p["beta0"] + lmat_np @ np.asarray(
@@ -1560,21 +1648,29 @@ def evaluate_model(solution,
     std_info["elasticity_spread"] = float(e95 - e05)
     std_info["elasticity_range"] = float(np.ptp(elasticity))
 
-    z         = np.where(se_approx > 1e-12, params / se_approx, 0.0)
-    p_vals    = 2 * (1 - norm.cdf(np.abs(z)))
-    # exclude sigma and log_theta from significance test
-    sig_mask  = ~np.array([
-        lbl.startswith('sigma_') or lbl == 'log_theta'
-        for lbl in _param_labels(active_baseline, active_local, rand_baseline, rand_local, model)
-    ])
-    n_insig   = (p_vals[sig_mask] > 0.05).sum()
+    required = [t for t in terms if t.required]
+    insignificant = [
+        t for t in required
+        if not (t.available and np.isfinite(t.effective_p_value)
+                and t.effective_p_value <= 0.05)
+    ]
+    n_insig   = len(insignificant)
     penalty   = 5.0 * n_insig
 
     # Expose the significance screen to the search objective.  The returned
-    # BIC already includes the soft penalty above; the extra fields let a
-    # caller impose a hard gate (max_insig) without refitting the candidate.
-    std_info["p_values"] = {str(lbl): float(pv)
-                            for lbl, pv in zip(labels, p_vals)}
+    # BIC still includes the legacy soft penalty above; ``bic`` carries the
+    # unpenalised value for the explicit RankingPolicy integration.
+    std_info["bic"] = float(bic)
+    std_info["fitness"] = float(bic + penalty)
+    std_info["p_values"] = {
+        str(lbl): float(pv) for lbl, pv in zip(labels, inference.p_values)
+    }
+    std_info["p_values_available"] = {
+        str(lbl): bool(ok) for lbl, ok in zip(labels, inference.available)
+    }
+    std_info["standard_errors"] = {
+        str(lbl): float(se) for lbl, se in zip(labels, inference.standard_errors)
+    }
     # The fitted coefficients on the fitted (standardised) scale, keyed by
     # parameter label.  A free-length fit's exposure exponent is its log-length
     # coefficient, so a caller that scores a candidate has to be able to read
@@ -1582,11 +1678,15 @@ def evaluate_model(solution,
     # from the old 1 + gamma convention, because both describe one likelihood.
     std_info["coefficients"] = {str(lbl): float(val)
                                 for lbl, val in zip(labels, params)}
+    std_info["significance_terms"] = terms
+    std_info["inference"] = inference
+    std_info["p_value_method"] = inference.diagnostics.get("method", "unavailable")
+    std_info["inference_available"] = bool(
+        inference.diagnostics.get("available", False)
+    )
+    std_info["inference_diagnostics"] = dict(inference.diagnostics)
     std_info["n_insig"] = int(n_insig)
-    std_info["insig_labels"] = [
-        str(lbl) for lbl, keep, pv in zip(labels, sig_mask, p_vals)
-        if keep and pv > 0.05
-    ]
+    std_info["insig_labels"] = [str(t.name) for t in insignificant]
 
     fmt_b = [f"{v}({'R' if r else 'F'})" for v, r in zip(active_baseline, rand_baseline)]
     fmt_l = [f"{v}({'R' if r else 'F'})" for v, r in zip(active_local,    rand_local)]
@@ -2083,7 +2183,12 @@ def fit_final_model(data,
     _xp, _fp = _newton_polish(objective, np.asarray(res.params), _bnds)
     if _fp < float(objective(jnp.array(res.params))):
         from types import SimpleNamespace
-        res = SimpleNamespace(params=jnp.array(_xp))
+        res = SimpleNamespace(
+            params=jnp.array(_xp),
+            state=SimpleNamespace(
+                success=_stationary_gradient_converged(objective, _xp, _bnds)
+            ),
+        )
 
     std_info = {
         "baseline_means": b_means,
@@ -2120,10 +2225,20 @@ def build_summary_table(result,
         if lbl.startswith('sigma_'):
             display_params[i] = abs(params[i])
 
-    z      = np.where(se > 1e-12, display_params / se, 0.0)
-    p      = 2 * (1 - norm.cdf(np.abs(z)))
+    se_arr = np.asarray(se, dtype=float)
+    z      = np.full(len(labels), np.nan, dtype=float)
+    p      = np.full(len(labels), np.nan, dtype=float)
+    for i, (lbl, est, se_i) in enumerate(zip(labels, display_params, se_arr)):
+        if not (np.isfinite(se_i) and se_i > 0.0 and np.isfinite(est)):
+            continue
+        z[i] = float(est / se_i)
+        # Random-effect SDs live on the boundary sigma >= 0: ordinary Wald
+        # inference is not valid and is left unavailable rather than invented.
+        if lbl.startswith('sigma_'):
+            continue
+        p[i] = normal_wald_pvalue(est, se_i)
 
-    rows = list(zip(labels, display_params, se, z, p))
+    rows = list(zip(labels, display_params, se_arr, z, p))
     return pd.DataFrame(rows, columns=["Parameter", "Estimate", "Std.Err", "z-value", "p-value"])
 
 

@@ -43,6 +43,23 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
+try:
+    from .search_errors import evaluate_safely, get_failure_tracker
+except ImportError:  # flat import fallback
+    from search_errors import evaluate_safely, get_failure_tracker
+try:
+    from .search_fingerprint import (
+        SearchContext,
+        merge_search_diagnostics,
+        score_is_failed,
+    )
+except ImportError:  # flat import fallback
+    from search_fingerprint import (
+        SearchContext,
+        merge_search_diagnostics,
+        score_is_failed,
+    )
+
 # Prior mass used when seeding a role gene.  Mirrors Solvers_METAJAX's
 # ROLE_PROBS so a GA started from scratch explores a comparable region of
 # the space to the SA it sits beside (exclusion is the most likely single
@@ -158,8 +175,13 @@ class GeneticAlgorithmSearch:
         on_iteration: Optional[Callable[..., None]] = None,
         cache_clear_every: int = 0,
         init_solutions: Optional[List[np.ndarray]] = None,
+        max_spec_retries: Optional[int] = None,
     ) -> None:
         self.evaluator = evaluator
+        self.max_spec_retries = max_spec_retries
+        self._search_context = None
+        self.search_diagnostics = None
+        self.no_distinct_neighbor = False
         self.dim = int(dimension)
         self.dim_core = len(evaluator.vars)
         if self.dim <= self.dim_core:
@@ -290,12 +312,25 @@ class GeneticAlgorithmSearch:
     # ------------------------------------------------------------------
     # feasibility
     # ------------------------------------------------------------------
+    def _mutex_indices(self, group) -> list[int]:
+        """Resolve a mutual-exclusion group given names or indices."""
+        index = {var: i for i, var in enumerate(self.evaluator.vars)}
+        resolved = []
+        for item in group:
+            if isinstance(item, (int, np.integer)):
+                idx = int(item)
+            else:
+                idx = index.get(str(item))
+            if idx is not None and 0 <= idx < len(self.evaluator.vars):
+                resolved.append(int(idx))
+        return resolved
+
     def _mutex_violations(self, roles: np.ndarray) -> int:
         if not self.mutual_exclusion:
             return 0
         violations = 0
         for group in self.mutual_exclusion:
-            active = [i for i in group if int(roles[i]) != 0]
+            active = [i for i in self._mutex_indices(group) if int(roles[i]) != 0]
             if len(active) > 1:
                 violations += len(active) - 1
         return violations
@@ -305,7 +340,7 @@ class GeneticAlgorithmSearch:
         if not self.mutual_exclusion:
             return roles
         for group in self.mutual_exclusion:
-            active = [i for i in group if int(roles[i]) != 0]
+            active = [i for i in self._mutex_indices(group) if int(roles[i]) != 0]
             for i in active[1:]:
                 roles[i] = 0
         return roles
@@ -457,31 +492,57 @@ class GeneticAlgorithmSearch:
     # ------------------------------------------------------------------
     # evaluation
     # ------------------------------------------------------------------
-    def evaluate(self, individual: np.ndarray) -> float:
-        """Score one individual, memoised on the gene vector."""
+    def evaluate(
+        self, individual: np.ndarray, *, fingerprint: Optional[str] = None
+    ) -> float:
+        """Score one individual, memoised by effective-spec fingerprint."""
+        context = self._search_context
+        if context is not None:
+            eval_kwargs = {}
+            if fingerprint is not None:
+                eval_kwargs["fingerprint"] = fingerprint
+            raw = context.evaluate(
+                individual,
+                lambda d: evaluate_safely(
+                    self.evaluator,
+                    np.asarray(d, dtype=int),
+                    context="genetic algorithm fitness evaluation",
+                ),
+                failed_fn=lambda v: score_is_failed(v, _MAX_ALLOWED_FITNESS),
+                **eval_kwargs,
+            )
+            if not is_valid_fitness(raw):
+                return _BAD_FITNESS
+            return _scalar_score(raw)
+
         key = np.asarray(individual, dtype=np.int64).tobytes()
         if key in self._cache:
             return self._cache[key]
 
-        try:
-            raw = self.evaluator.fitness(np.asarray(individual, dtype=int))
-        except Exception:
-            # A structure the evaluator cannot build is simply a bad
-            # structure; the search repairs and moves on.
-            self._cache[key] = _BAD_FITNESS
-            return _BAD_FITNESS
+        raw = evaluate_safely(
+            self.evaluator,
+            np.asarray(individual, dtype=int),
+            context="genetic algorithm fitness evaluation",
+        )
 
         score = _scalar_score(raw)
         if not is_valid_fitness(raw):
-            score = _BAD_FITNESS
+            # Failed/invalid candidates get the bad-fitness penalty and are
+            # NOT cached as successful scores.
+            return _BAD_FITNESS
         self._cache[key] = score
         return score
 
-    def _init_population(self) -> tuple[np.ndarray, np.ndarray]:
+    def _init_population(
+        self, context: Optional[SearchContext] = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         population: List[np.ndarray] = []
-        seen = set()
-        attempts = 0
-        max_attempts = 200 * self.population_size
+        seen_fps: set[str] = set()
+        seen_bytes = set()
+        retries = (
+            max(0, int(self.max_spec_retries))
+            if self.max_spec_retries is not None else 4
+        )
 
         # Warm-start structures go in first so a resumed search cannot lose
         # its incumbent to random draws.
@@ -489,21 +550,41 @@ class GeneticAlgorithmSearch:
             if len(population) >= self.population_size:
                 break
             population.append(warm)
-            seen.add(warm.tobytes())
+            seen_bytes.add(warm.tobytes())
+            if context is not None:
+                fp = context.fingerprint(warm)
+                if fp is not None:
+                    seen_fps.add(fp)
 
-        # Seed with distinct structures; fall back to permitting duplicates
-        # rather than spinning if the space is small.
-        while len(population) < self.population_size and attempts < max_attempts:
-            attempts += 1
-            candidate = self._random_individual()
-            key = candidate.tobytes()
-            if key in seen:
-                continue
-            seen.add(key)
-            population.append(candidate)
-
+        # Seed with distinct effective structures; each population slot has a
+        # bounded retry budget, then reuses a duplicate rather than spinning
+        # when the effective-spec space is small/saturated.
         while len(population) < self.population_size:
-            population.append(self._random_individual())
+            chosen = None
+            for _attempt in range(retries + 1):
+                candidate = self._random_individual()
+                if context is not None:
+                    context.diagnostics.raw_proposals += 1
+                    fp = context.fingerprint(candidate)
+                    if fp in seen_fps:
+                        context.diagnostics.no_op_proposals += 1
+                        continue
+                    if fp is not None:
+                        seen_fps.add(fp)
+                    context.diagnostics.effective_proposals += 1
+                else:
+                    key = candidate.tobytes()
+                    if key in seen_bytes:
+                        continue
+                    seen_bytes.add(key)
+                chosen = candidate
+                break
+            if chosen is None:
+                chosen = self._random_individual()
+                if context is not None:
+                    context.diagnostics.raw_proposals += 1
+                    context.diagnostics.no_op_proposals += 1
+            population.append(chosen)
 
         pop = np.asarray(population, dtype=int)
         scores = np.asarray([self.evaluate(ind) for ind in pop], dtype=float)
@@ -515,7 +596,14 @@ class GeneticAlgorithmSearch:
     def optimize(self) -> tuple[np.ndarray, np.ndarray]:
         """Run the GA and return the full ``(solutions, scores)`` archive."""
         started = time.time()
-        population, scores = self._init_population()
+        context = SearchContext(
+            self.evaluator,
+            repair_fn=self.repair,
+            max_retries=self.max_spec_retries,
+        )
+        self._search_context = context
+        self.no_distinct_neighbor = False
+        population, scores = self._init_population(context=context)
 
         self.archive = [row.copy() for row in population]
         self.archive_scores = [float(s) for s in scores]
@@ -534,17 +622,46 @@ class GeneticAlgorithmSearch:
             elites = [population[i].copy() for i in order[: self.elite_size]]
 
             children: List[np.ndarray] = list(elites)
+            child_fps: List[Optional[str]] = [
+                context.fingerprint(e) for e in elites
+            ]
+            proposed_ok = 0
             while len(children) < self.population_size:
                 parent_a = self._select(population, scores)
-                if self._rng.random() < self.crossover_rate:
-                    parent_b = self._select(population, scores)
-                    child = self.crossover(parent_a, parent_b)
-                else:
-                    child = parent_a.copy()
-                children.append(self.mutate(child))
+                parent_fp = context.fingerprint(parent_a)
+
+                def _propose(_attempt: int) -> np.ndarray:
+                    if self._rng.random() < self.crossover_rate:
+                        parent_b = self._select(population, scores)
+                        child = self.crossover(parent_a, parent_b)
+                    else:
+                        child = parent_a.copy()
+                    return self.mutate(child)
+
+                proposal = context.propose(
+                    parent_a, _propose, current_fp=parent_fp
+                )
+                if proposal.status == "no_distinct_neighbor":
+                    children.append(parent_a.copy())
+                    child_fps.append(parent_fp)
+                    continue
+                proposed_ok += 1
+                children.append(proposal.decision)
+                child_fps.append(proposal.fingerprint)
+
+            if proposed_ok == 0:
+                self.no_distinct_neighbor = True
+                print("[STOP] No distinct effective-spec offspring available")
+                break
 
             population = np.asarray(children, dtype=int)
-            scores = np.asarray([self.evaluate(ind) for ind in population], dtype=float)
+            scores = np.asarray(
+                [
+                    self.evaluate(ind, fingerprint=fp)
+                    for ind, fp in zip(population, child_fps)
+                ],
+                dtype=float,
+            )
 
             self.archive.extend(row.copy() for row in population)
             self.archive_scores.extend(float(s) for s in scores)
@@ -573,6 +690,7 @@ class GeneticAlgorithmSearch:
                 self._clear_device_cache()
 
         self.runtime = time.time() - started
+        self.search_diagnostics = context.diagnostics.as_dict()
         return np.asarray(self.archive, dtype=float), np.asarray(
             self.archive_scores, dtype=float
         )
@@ -651,6 +769,8 @@ class MultiStartGA:
             "runtime": search.runtime,
             "best_score": search.best_score,
             "best_solution": search.best_solution,
+            "search_diagnostics": search.search_diagnostics,
+            "no_distinct_neighbor": bool(search.no_distinct_neighbor),
         }
 
     def _forward(self, gen: int, decision, score: float, elapsed: float) -> None:
@@ -673,6 +793,20 @@ class MultiStartGA:
             solutions.extend(np.asarray(r["archive"]).tolist())
             scores.extend(np.asarray(r["scores"], dtype=float).ravel().tolist())
 
+        tracker = get_failure_tracker(self.evaluator)
+        if tracker is not None:
+            tracker.summarize()
+            diag = tracker.diagnostics()
+            for r in results:
+                r["failure_counts"] = dict(diag["failure_counts"])
+                r["failures"] = [dict(f) for f in diag["failures"]]
+
+        self.search_diagnostics = merge_search_diagnostics(
+            r.get("search_diagnostics") for r in results
+        )
+        self.no_distinct_neighbor = any(
+            bool(r.get("no_distinct_neighbor")) for r in results
+        )
         return np.asarray(solutions, dtype=float), np.asarray(scores, dtype=float)
 
 

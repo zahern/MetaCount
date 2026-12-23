@@ -2,9 +2,9 @@
 Refresh the metacountregressor install on the HPC (aquarius01) from PyPI.
 
 Use this before submitting ANY job (QLD RP, latent-class, etc.) to make sure
-the shared `zigenv` conda environment has your most recent push.  The publish
-workflow bumps the version and uploads to PyPI on every push to master, so
-`pip install --upgrade` here always grabs the newest commit.
+the shared `zigenv` conda environment has the newest published release.
+Releases are published manually from a merged version-bump commit (see
+BRANCH_MIGRATION.md), so an unreleased commit is not picked up here.
 
 Requires MCR_SSH_PASSWORD in the environment (the password is deliberately
 not stored in this repo; it was committed here previously and has since been

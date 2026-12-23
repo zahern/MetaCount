@@ -41,11 +41,15 @@ from scipy.optimize import minimize
 from scipy.stats import norm, qmc
 
 try:
+    from .search_errors import expected_failure
+except ImportError:  # flat import fallback
+    from search_errors import expected_failure
+
+try:
     from numba import njit, prange
-except ImportError as exc:  # pragma: no cover
-    raise ImportError(
-        "engine='numba-rp' requires: pip install 'metacountregressor[numba]'"
-    ) from exc
+except (ImportError, OSError) as exc:  # pragma: no cover - optional/native guard
+    expected_failure(exc, context="loading Numba for engine='numba-rp'", dependency="numba")
+    raise
 
 DIST_CODES = {"normal": 0, "lognormal": 1, "triangular": 2, "uniform": 3, "neglognormal": 4}
 CODE_DISTS = {v: k for k, v in DIST_CODES.items()}

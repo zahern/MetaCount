@@ -1,6 +1,35 @@
-import jax
-import jax.numpy as jnp
-import jax.scipy as jsp
+try:
+    from .search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        check_optimizer_convergence,
+        validate_specification,
+        evaluate_safely,
+        attach_failure_diagnostics,
+        get_failure_tracker,
+    )
+except ImportError:  # flat import (script run from inside the package dir)
+    from search_errors import (
+        InvalidSpecificationError,
+        NumericalEstimationError,
+        SearchFailureTracker,
+        expected_failure,
+        check_optimizer_convergence,
+        validate_specification,
+        evaluate_safely,
+        attach_failure_diagnostics,
+        get_failure_tracker,
+    )
+
+try:
+    import jax
+    import jax.numpy as jnp
+    import jax.scipy as jsp
+except (ImportError, OSError) as _jax_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jax_exc, context="loading JAX", dependency="jax")
+    raise
 import numpy as np
 import pandas as pd
 import os
@@ -9,13 +38,10 @@ import itertools
 from functools import partial
 from typing import NamedTuple as TypingNamedTuple
 try:
-    from jaxopt import LBFGS
-except ImportError as _jaxopt_exc:  # pragma: no cover - dependency guard
-    raise ImportError(
-        "metacountregressor requires the 'jaxopt' package.  "
-        "Install the backend with:  pip install jax jaxlib jaxopt"
-    ) from _jaxopt_exc
-from jaxopt import LBFGS, GradientDescent, NonlinearCG, BFGS, OptStep
+    from jaxopt import LBFGS, GradientDescent, NonlinearCG, BFGS, OptStep
+except (ImportError, OSError) as _jaxopt_exc:  # pragma: no cover - dependency guard
+    expected_failure(_jaxopt_exc, context="loading jaxopt", dependency="jaxopt")
+    raise
 import pandas as pd
 import scipy.stats as stats
 try:
@@ -35,6 +61,10 @@ except ImportError:
         nb2_logpmf,
         nb2_logpmf_from_mean,
     )
+try:
+    from .search_fingerprint import spec_fingerprint
+except ImportError:
+    from search_fingerprint import spec_fingerprint
 try:
     from .Solvers_METAJAX import *  # type: ignore[attr-defined]
 except ImportError:
@@ -4446,6 +4476,19 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
     _z[_identified] = _est[_identified] / _se[_identified]
     df["z-value"] = _z
     df["p-value"] = 2 * (1 - stats.norm.cdf(np.abs(_z)))
+    # Random-effect SDs (and diagonal Cholesky scale terms) live on the
+    # boundary sigma >= 0.  Do not report an ordinary Wald p-value for them;
+    # a likelihood-ratio boundary test is required instead.
+    _param_names = df["Parameter"].astype(str)
+    _boundary = _param_names.str.startswith("sd(") | _param_names.str.startswith("group_sd(")
+    for _i, _name in enumerate(_param_names):
+        if _name.startswith("chol(") and _name.endswith(")"):
+            _inside = _name[5:-1].split(",")
+            if len(_inside) == 2 and _inside[0].strip() == _inside[1].strip():
+                _boundary.iloc[_i] = True
+    if _boundary.any():
+        df.loc[_boundary, "z-value"] = np.nan
+        df.loc[_boundary, "p-value"] = np.nan
     # ==========================================================
     # CLEAN DISPLAY (remove raw columns)
     # ==========================================================
@@ -5329,42 +5372,74 @@ class CountModel:
         # --------------------------------------------------
         # 2️⃣ OPTIMIZE
         # --------------------------------------------------
-        if getattr(self, "_use_slsqp", False):
-            import jaxopt
-            solver = jaxopt.ScipyMinimize(
-                fun=self.objective, method="SLSQP", maxiter=3000, tol=1e-8
+        try:
+            if getattr(self, "_use_slsqp", False):
+                import jaxopt
+                solver = jaxopt.ScipyMinimize(
+                    fun=self.objective, method="SLSQP", maxiter=3000, tol=1e-8
+                )
+                # SLSQP does not expose the L-BFGS state loop; keep convergence
+                # diagnostics but leave the iteration trace unavailable.
+                result = run_with_oom_recovery(
+                    solver.run, init, label="CountModel.fit"
+                )
+                self.last_optimization_trace = None
+            else:
+                # The previous default (500 iterations, tol=1e-3) could stop
+                # while the GSE random-parameter block was still moving and leave
+                # every random SD at the variance floor.  Use the longer settings
+                # already documented in this module: 2,000 iterations, tighter
+                # gradient tolerance, and a 20-step L-BFGS history.
+                solver = LBFGS(
+                    fun=self.objective,
+                    maxiter=int(lbfgs_maxiter),
+                    tol=float(lbfgs_tol),
+                    history_size=int(lbfgs_history_size),
+                )
+                # OOM-aware: on a GPU out-of-memory the call is retried after
+                # cache clears and finally falls back to CPU.  The trace is the
+                # actual objective sequence from the successful L-BFGS run.
+                result, self.last_optimization_trace = run_lbfgs_with_trace(
+                    solver, init, label="CountModel.fit"
+                )
+        except Exception as _fit_exc:
+            _expected = expected_failure(
+                _fit_exc, context="CountModel.fit optimizer"
             )
-            # SLSQP does not expose the L-BFGS state loop; keep convergence
-            # diagnostics but leave the iteration trace unavailable.
-            result = run_with_oom_recovery(
-                solver.run, init, label="CountModel.fit"
+            if _expected is not None:
+                raise _expected from _fit_exc
+            raise
+
+        params = result.params if hasattr(result, "params") else result.x
+        try:
+            final_obj = float(self.objective(params))
+        except Exception as _obj_exc:
+            _expected = expected_failure(
+                _obj_exc, context="CountModel.fit objective"
             )
-            self.last_optimization_trace = None
-        else:
-            # The previous default (500 iterations, tol=1e-3) could stop
-            # while the GSE random-parameter block was still moving and leave
-            # every random SD at the variance floor.  Use the longer settings
-            # already documented in this module: 2,000 iterations, tighter
-            # gradient tolerance, and a 20-step L-BFGS history.
-            solver = LBFGS(
-                fun=self.objective,
-                maxiter=int(lbfgs_maxiter),
-                tol=float(lbfgs_tol),
-                history_size=int(lbfgs_history_size),
-            )
-            # OOM-aware: on a GPU out-of-memory the call is retried after
-            # cache clears and finally falls back to CPU.  The trace is the
-            # actual objective sequence from the successful L-BFGS run.
-            result, self.last_optimization_trace = run_lbfgs_with_trace(
-                solver, init, label="CountModel.fit"
+            if _expected is not None:
+                raise _expected from _obj_exc
+            raise
+        if not np.isfinite(final_obj):
+            raise NumericalEstimationError(
+                f"non-finite log-likelihood after fit (value={final_obj!r})"
             )
 
+        check_optimizer_convergence(
+            result,
+            maxiter=lbfgs_maxiter,
+            tol=lbfgs_tol,
+            context="fit",
+            subject="optimizer",
+            check_maxiter=not getattr(self, "_use_slsqp", False),
+        )
+
         try:
-            self.last_de_report["final_obj"] = float(self.objective(result.params))
+            self.last_de_report["final_obj"] = final_obj
         except Exception:
             self.last_de_report["final_obj"] = None
 
-        self.params = result.params
+        self.params = params
         return result
     
     
@@ -5871,6 +5946,7 @@ class StructureEvaluator:
             )
 
         self.cache = {}
+        self.fingerprint_cache = {}
         # Bounded result cache.  cache memoises every distinct decision vector
         # ever scored; over a multi-hour chunked search the key space is
         # unbounded, so this plain dict was the dominant long-run RSS growth.
@@ -5890,6 +5966,8 @@ class StructureEvaluator:
         self.structure_cache = set()
         self._failed_structures = set()  # structural signatures that failed to converge
         self._last_successful_decision = None   # for progressive variable-ban
+        self.last_rejection_reason = None
+        self.failure_tracker = SearchFailureTracker()
 
     # ----------------------------------------
     # Build Spec
@@ -6138,9 +6216,9 @@ class StructureEvaluator:
         if key in self.cache:
             return self.cache[key]
 
-        # Every 1e12 return below is indistinguishable to the caller, which
-        # is how a broken probe scaffold reported a confident "grouped loses"
-        # for every term having fitted nothing. Count the reason for each.
+        # Keep rejection diagnostics for run-level reporting.  Expected
+        # failures raise structured exceptions; the search loop records them
+        # and turns them into the same 1e12 penalty used historically.
         _fail = np.array([1e12, 1e12]) if self.mode == "multi" else 1e12
 
         def _note(reason, **kw):
@@ -6163,13 +6241,31 @@ class StructureEvaluator:
 
         spec_dict = self.build_spec(decision)
         if spec_dict is None:
-            return _note("build_spec_rejected",
-                         detail=str(getattr(self, "last_rejection_reason",
-                                            ""))[:200])
+            detail = str(getattr(self, "last_rejection_reason", "") or "")
+            _note("build_spec_rejected", detail=detail[:200])
+            raise InvalidSpecificationError(
+                "Invalid model specification: "
+                + (detail or "build_spec returned None")
+            )
+        try:
+            validate_specification(spec_dict, group_id_col=self.group_id_col)
+        except InvalidSpecificationError as _spec_exc:
+            _note("invalid_specification", detail=str(_spec_exc)[:200])
+            raise
+
         sig = self.structural_signature(spec_dict)
+        spec_fp = spec_fingerprint(spec_dict)
+        if spec_fp is not None and spec_fp in self.fingerprint_cache:
+            cached_value = self.fingerprint_cache[spec_fp]
+            value = cached_value.copy() if isinstance(cached_value, np.ndarray) else cached_value
+            self._cache_put(key, value)
+            return value
 
         if sig in self._failed_structures:
-            return _note("known_failed_structure")
+            _note("known_failed_structure")
+            raise NumericalEstimationError(
+                "Candidate structure previously failed numerical estimation"
+            )
 
         if sig in self.structure_cache:
             # structure_cache holds one entry and is cleared on every success,
@@ -6190,14 +6286,32 @@ class StructureEvaluator:
 
             model = CountModel(spec, data_train)
             model.fit()
-           # print("Expected total params:", model.param_index["total_params"])
-           # print("Actual total params:", len(model.params))
 
             bic = model.bic()
+            bic_val = float(bic)
+            if not np.isfinite(bic_val):
+                raise NumericalEstimationError(
+                    f"non-finite BIC from CountModel fit (value={bic_val!r})"
+                )
+            try:
+                ll_val = float(model.loglik())
+            except Exception as _ll_exc:
+                _expected = expected_failure(
+                    _ll_exc, context="StructureEvaluator.fitness loglik"
+                )
+                if _expected is not None:
+                    raise _expected from _ll_exc
+                raise
+            if not np.isfinite(ll_val):
+                raise NumericalEstimationError(
+                    f"non-finite log-likelihood from CountModel fit (value={ll_val!r})"
+                )
 
             if self.mode == "single":
-                value = float(bic)
+                value = bic_val
                 self._cache_put(key, value)
+                if spec_fp is not None:
+                    self.fingerprint_cache[spec_fp] = float(value)
                 self._last_successful_decision = decision.copy()
                 return value
 
@@ -6214,21 +6328,32 @@ class StructureEvaluator:
             preds = model_test.predict()
             y_true = np.array(data_test["y"]).squeeze()
             rmse = np.sqrt(np.mean((preds - y_true)**2))
+            if not np.isfinite(rmse):
+                raise NumericalEstimationError(
+                    f"non-finite test RMSE from CountModel prediction (value={rmse!r})"
+                )
 
-            value = np.array([float(bic), float(rmse)])
+            value = np.array([bic_val, float(rmse)])
 
             self._cache_put(key, value)
+            if spec_fp is not None:
+                self.fingerprint_cache[spec_fp] = np.array(value, copy=True)
             self._last_successful_decision = decision.copy()
             return value
 
         except Exception as e:
-            print("Fitness error:", e)
-            # Blame any variable whose ROLE changed, not only one that went
-            # 0 -> non-zero. A variable that fails specifically as Grouped
-            # (role 1 -> 4) was already active, so the old 0->non-zero test
-            # scored it innocent: the failure was recorded against nobody
-            # and the SA simply saw an unexplained 1e12. That is how a whole
-            # structural axis (grouped RP) stayed untested across two runs.
+            expected = expected_failure(e, context="StructureEvaluator.fitness")
+            if expected is None:
+                # AttributeError, TypeError, IndexError, shape errors and all
+                # other unexpected exceptions propagate with their traceback.
+                raise
+            if isinstance(expected, InvalidSpecificationError):
+                _note("invalid_specification", detail=f"{type(e).__name__}: {e}"[:200])
+                raise expected from e
+
+            # Numerical estimation failure: remember the structure so a repeat
+            # does not re-fit it, and record variable blame diagnostics.
+            # Never cache a failed value as a successful fitness.
             if (sig is not None and self._last_successful_decision is not None
                     and len(decision) >= len(self.vars)
                     and len(self._last_successful_decision) >= len(self.vars)):
@@ -6262,8 +6387,7 @@ class StructureEvaluator:
                 if len(self._failed_structures) > 2000:
                     self._failed_structures.clear()
             _note("fit_exception", detail=f"{type(e).__name__}: {e}"[:200])
-            self._cache_put(key, _fail)
-            return _fail
+            raise expected from e
 
     def reject_summary(self):
         """Counts per 1e12 rejection reason, for run-level reporting.
@@ -6720,7 +6844,8 @@ def structure_dimension(evaluator) -> int:
     return (4 * D + 2) if has_membership else (3 * D + 2)
 
 
-def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
+def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1,
+             max_spec_retries=None):
 
     np.random.seed(seed)
 
@@ -6731,7 +6856,8 @@ def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
     pop_size=pop_size,
     max_iter=max_iter,
     n_jobs=n_jobs,
-    save_history=True
+    save_history=True,
+    max_spec_retries=max_spec_retries
     )
     
 
@@ -6750,7 +6876,7 @@ def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
     algo=operator.__class__.__name__,
     seed=seed
     )
-    return {
+    result = {
         "algorithm": operator.__class__.__name__,
         "seed": seed,
         "solutions": solutions,
@@ -6760,7 +6886,11 @@ def run_nsga(evaluator, operator, seed, pop_size=30, max_iter=40, n_jobs=1):
         "pareto_history": engine.pareto_history,
         "search_stats": engine.search_stats,
         "stats_csv": [stats_csv],   # list, for consistency with the sa/hc branch's one-per-restart shape
+        "search_diagnostics": engine.search_diagnostics,
+        "no_distinct_neighbor": bool(getattr(engine, "no_distinct_neighbor", False)),
     }
+    attach_failure_diagnostics(result, evaluator, summarize=True)
+    return result
 
 
 def run_stepwise(evaluator, seed):
@@ -6768,7 +6898,9 @@ def run_stepwise(evaluator, seed):
     np.random.seed(seed)
 
     solver = StepwiseStructureSolver(
-        fitness_function=evaluator.fitness,
+        fitness_function=lambda decision: evaluate_safely(
+            evaluator, decision, context="stepwise fitness evaluation"
+        ),
         all_variables=evaluator.vars,
         allowed_roles=evaluator.allowed_roles,
         allowed_distributions=evaluator.allowed_distributions,
@@ -6777,12 +6909,14 @@ def run_stepwise(evaluator, seed):
 
     solution, score = solver.optimize()
 
-    return {
+    result = {
         "algorithm": "Stepwise",
         "seed": seed,
         "solution": solution,
         "score": score
     }
+    attach_failure_diagnostics(result, evaluator, summarize=True)
+    return result
 
 
 

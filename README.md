@@ -299,10 +299,141 @@ which model family you need.
 | Distribution restrictions | `.allow_random(..., distributions=[...])` | [Constraint cookbook](https://github.com/zahern/MetaCount#constraint-cookbook) |
 | Multi-objective search (BIC plus test error) | `mode='multi'` with `algo='de'` or `algo='hs'` | [Search algorithms](https://github.com/zahern/MetaCount#search-algorithms) |
 | Sparse variable selection | `algo='agds'` | [Search algorithms](https://github.com/zahern/MetaCount#search-algorithms) |
+| Significance-aware CMF ranking | `ranking_policy='significance_constrained'` or `'significance_penalized'` | [Significance-aware ranking](https://github.com/zahern/MetaCount#significance-aware-ranking) |
 | Checkpoint and resume | `SearchOutputConfig(checkpoint_every=...)` | [Output and results](https://github.com/zahern/MetaCount#output-and-results) |
 | HPC batch or parallel seeds | `max_time`, PBS/SLURM templates | [HPC search](https://github.com/zahern/MetaCount#hpc-search) |
 | Bayesian uncertainty | `builder.build_bayesian_model(result)` | [Bayesian compilation](https://github.com/zahern/MetaCount#bayesian-compilation) |
 | Let a wizard write the spec | `metacount-copilot` | [Copilot](https://github.com/zahern/MetaCount#optional-let-the-copilot-write-the-specification) |
+
+---
+
+## Significance-aware ranking
+
+CMF searches can rank candidates on more than BIC. The default mode remains
+`bic`, so existing searches are unchanged unless you opt in:
+
+```python
+from metacountregressor import RankingPolicy
+
+policy = RankingPolicy(
+    mode="significance_constrained",   # or "significance_penalized"
+    alpha=0.05,
+    penalty_per_term=5.0,              # penalized mode only
+)
+
+result = builder.run(
+    evaluator,
+    algo="sa",
+    max_iter=1000,
+    ranking_policy=policy,
+)
+```
+
+| Mode | What it does |
+| --- | --- |
+| `bic` | Default. Eligible by finite BIC only; no significance gate. |
+| `significance_constrained` | Rejects any candidate with a required term whose p-value is missing, unavailable, or above `alpha`; eligible candidates are ranked by BIC. |
+| `significance_penalized` | Adds `penalty_per_term` per insignificant required term, plus explicit penalties for unavailable inference and missing lower-order terms. |
+
+The same policy is accepted by the legacy, hierarchical, and AGDS CMF search
+paths (`run_agds_search(..., ranking_policy=...)` also performs the final
+refit verification):
+
+```python
+result = cmf_problem.run(
+    ...,
+    ranking_policy="significance_constrained",
+    ranking_max_candidates=20,
+)
+```
+
+How inference is handled:
+
+- Coefficient p-values are two-sided normal Wald values
+  `2 * norm.sf(abs(beta / se))`, computed from the exact observed-information
+  Hessian and the correctly aligned parameter vector.
+- A singular, indefinite, asymmetric, or ill-conditioned Hessian, a
+  non-converged optimizer, a zero variance, or a non-positive SE reports
+  inference unavailable instead of a fabricated p-value.
+- Random-effect SDs at the boundary are not tested with ordinary Wald
+  inference. They are marked unavailable or use the boundary likelihood-ratio
+  mixture `0.5 * chi2_0 + 0.5 * chi2_1`.
+- Joint tests use `b * Cov^-1 * b ~ chi2(df)` with a positive-definite
+  covariance sub-block. Terms can declare `lower_order_terms` for hierarchy
+  checks.
+- In significance modes the final winner is refitted; a failed refit is
+  ineligible. `result["significance_ranking"]` records the winner, score,
+  insignificant/unavailable terms, and hierarchy violations, and
+  `result["fit_result"]` holds the final fit.
+- P-values computed during the search are exploratory. Refit the selected
+  specification before reporting post-selection inference; decisions carry
+  `inference_scope="exploratory"` or `"post_selection_refit"` accordingly.
+
+Runnable regression tests:
+
+```bash
+pytest tests/test_significance_ranking.py -q
+```
+
+---
+
+## Effective-specification perturbation guard
+
+Metaheuristic genotypes can contain inactive genes (for example, the mixing
+distribution of a fixed-effect variable) or encode the same likelihood in more
+than one way. Every supported search path now passes each candidate through
+**constraint repair -> decode -> canonical effective-spec fingerprint** before
+evaluation:
+
+- Active terms, transforms, distributions, fixed/random/correlated/grouped
+  parameters, heterogeneity, zero inflation, latent-class/membership masks,
+  interactions, hierarchy, exposure/offset roles, and model family are covered.
+  Inactive genes and equivalent encodings map to the same 128-bit
+  deterministic fingerprint; non-likelihood metadata is ignored.
+- Proposals that decode to the current specification or an already evaluated
+  fingerprint are resampled up to a bounded budget. Configure it per run with
+  `max_spec_retries=` (or `spec_max_retries=` alias) or globally with
+  `METACOUNT_SPEC_RETRIES` (default `4`). After the budget, the search
+  deterministically enumerates legal single-gene neighbours; if none exists it
+  stops with `no_distinct_neighbor=True` and diagnostics status
+  `no_distinct_neighbor` instead of looping, refitting, or returning a
+  duplicate candidate.
+- Successful objective values are reused by fingerprint within a run and
+  across restarts that share an evaluator cache. Failed fits remain failures
+  (`failed_fits`), are recorded by the failure tracker, and are never reused as
+  valid objective values.
+- Proposal-distribution change: SA, parallel/multi-start SA, GA, NSGA-II
+  DE/HS, AGDS/SparseEA, CMF AGDS/legacy CMF search, `BanditGuidedSA`, legacy
+  SA/DE/HS (including their `MP` multiprocessing wrappers), and DELPHOS/RL
+  repeat draws only inside the retry budget, then fall
+  back to deterministic legal-neighbour enumeration. SA's Metropolis
+  acceptance rule, likelihoods, BIC/AIC definitions, and default
+  hyperparameters are unchanged. DELPHOS/RL additionally rejects action
+  transitions to an already evaluated/current effective spec and terminates an
+  episode with explicit `no_distinct_neighbor` status when no unseen distinct
+  action remains.
+
+Diagnostics are attached to result dictionaries (`result["search_diagnostics"]`,
+`result["no_distinct_neighbor"]`, and `result["unique_evaluations"]` for
+DELPHOS) and to engine instances:
+
+| Field | Meaning |
+| --- | --- |
+| `raw_proposals` | All proposal draws attempted |
+| `effective_proposals` | Draws that produced a distinct effective spec |
+| `no_op_proposals` / `no_op_rate` | Draws collapsing to the current/saturated spec |
+| `retries` | Bounded resampling attempts |
+| `unique_evaluations` | Actual unique objective evaluations |
+| `cache_hits` | Objective values reused by fingerprint |
+| `failed_fits` | Evaluations that returned a failure penalty |
+| `fallback_enumerations` | Saturated draws followed by legal-neighbour fallback |
+| `no_distinct_neighbor` / `status` | Explicit saturation signal |
+
+Run the regression and efficiency suites:
+
+```bash
+pytest tests/test_effective_spec_fingerprint.py tests/test_metaheuristic_perturbations.py        tests/test_metaheuristic_constraints.py tests/test_metaheuristic_search_efficiency.py -q
+```
 
 ---
 
@@ -313,7 +444,7 @@ estimators for specialised data structures:
 
 | Estimator | What it models | Import |
 | --- | --- | --- |
-| `BivariateCopulaNB` | Two correlated counts, such as crashes and near-misses, with Frank, Normal, or Kimeldorf-Sampson dependence | `from metacountregressor import BivariateCopulaNB` |
+| `BivariateCopulaNB` | Two correlated counts, such as crashes and near-misses, with Frank, Gaussian, Kimeldorf-Sampson, Joe, or Gumbel dependence; supports two-stage, IFM, and joint MLE fits | `from metacountregressor import BivariateCopulaNB` |
 | `MultivariateCountRegressor` | Several correlated activity counts per person with NB or Poisson marginals and a Gaussian or vine copula | `from metacountregressor import MultivariateCountRegressor` |
 | `PavementCLROptimizer` | Clusterwise log-log pavement deterioration with OLS, AR(1), AR(2), random-walk, or near-unit-root errors | `from metacountregressor import PavementCLROptimizer` |
 | `TemporalRandomParameterRegressor` | Random-parameter models with AR(1), AR(2), random-walk, or random-walk-with-drift dependence | `from metacountregressor import TemporalRandomParameterRegressor` |
@@ -323,6 +454,35 @@ estimators for specialised data structures:
 These estimators are documented in their module docstrings and in the worked
 examples. The core search remains the recommended path when you want the
 package to discover the specification.
+
+### Bivariate copula numerical checks
+
+Use `compare_ifm_vs_joint_mle(y1, y2, x1, x2, offset1, offset2, copula=...)`
+to fit IFM and full joint MLE on identical samples and marginal models. IFM
+fixes both univariate NB margins and estimates only the dependence parameter.
+Joint MLE re-estimates both linear predictors, both alphas, and dependence.
+The helper returns a comparison table and a dictionary with `"ifm"` and
+`"joint"` fits. Each fit exposes `numerical_health` with cell-mass floors,
+non-positive masses, CDF underflows/overflows, and a `valid` flag.
+
+Numerical tolerances checked by the stress tests (`tests/test_copula_stress.py`):
+
+* Copula log-CDF against mpmath (60 decimal digits): absolute error <= `1e-8`
+  for all five families, including rare negative Gaussian lower tails.
+* Joint cell log-probabilities against mpmath: absolute error <= `1e-8`.
+* Normalization over the truncated NB support: `|sum p - 1| <= 1e-8` when the
+  omitted marginal tail is below `1e-12`.
+* NB tail log-CDF against mpmath: absolute error <= `1e-10`.
+* IFM vs joint MLE: joint maximized log-likelihood is at least the IFM value
+  minus `1e-6` on identical samples and margins.
+* Valid fits have zero floored cell masses, zero non-positive cell masses, and
+  zero interior CDF underflows/overflows. Unrepresentable extreme tails are
+  flagged invalid and obey `on_failure="warn"|"raise"|"ignore"`.
+
+A fully synthetic, reproducible example (known-parameter scenarios, zero
+inflation, large-count tails, normalization, IFM vs joint MLE, and fail-loud
+extreme-tail auditing) is in
+`metacountregressor/examples/joint_hb_crash_example.py`.
 
 ---
 
@@ -354,6 +514,7 @@ Extended walkthroughs:
 | Batch and HPC deep dive | Markdown | [Tutorial_Batch.md](https://github.com/zahern/MetaCount/blob/main/Tutorial_Batch.md) |
 | Hierarchical CMF tutorial | Python script | [manual_hierarchical_cmf_tutorial.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/manual_hierarchical_cmf_tutorial.py) |
 | Hierarchical CMF narrative guide | Markdown | [TUTORIAL_HIERARCHICAL_CMF.md](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/TUTORIAL_HIERARCHICAL_CMF.md) |
+| Grouped-fold nested model search | Python script | [grouped_fold_model_search.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/grouped_fold_model_search.py) |
 | CMF versus count for a non-technical audience | Notebook | [cmf_vs_count_general_audience.ipynb](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_general_audience.ipynb) |
 | CMF versus count slide deck | Markdown | [cmf_vs_count_comparison_slides.md](https://github.com/zahern/MetaCount/blob/main/metacountregressor/cmf_vs_count_comparison_slides.md) |
 
@@ -433,6 +594,50 @@ builder.describe()
 
 For a first run, keep the search small: `default_roles=[0, 1, 2]`, `R=50`,
 `max_iter=20`. Refit the winner with a larger `R` for final standard errors.
+
+### Validation and nested selection
+
+```python
+from metacountregressor import (
+    CountModelCandidate,
+    make_folds,
+    nested_select_fit_predict,
+)
+
+folds = make_folds(
+    df, groups=df['spatial_block'], n_splits=10, random_state=42,
+)
+candidates = (
+    CountModelCandidate('main', ('speed_kmh', 'curves_per_km')),
+    CountModelCandidate(
+        'main_nb', ('speed_kmh', 'curves_per_km'), family='nb',
+    ),
+)
+result = nested_select_fit_predict(
+    df, 'crashes',
+    candidates=candidates,
+    folds=folds,
+    groups=df['spatial_block'],
+    inner_splits=5,
+    offset='log_exposure',
+    random_state=42,
+)
+result.selection_counts      # winning candidates across outer folds
+result.predictions           # held-out mean per row, row labels kept
+result.logpmf                # held-out log PMF per row
+result.fits[0].dispersion_parameterisation
+```
+
+`make_folds` accepts explicit fold IDs, train/test row IDs, groups, or
+seeded random folds. The nested workflow fits transforms on outer-train
+rows only, cross-fits generated features on inner folds, and reads the
+test response only after the test predictions are made. It supports
+Poisson and NB2 here. `result.fits` records fit diagnostics and metadata
+such as family, dispersion, offset, convergence, seed and package
+version.
+
+The grouped-fold example runs a full search with no test outcome access:
+[grouped_fold_model_search.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/grouped_fold_model_search.py).
 
 ### ExperimentBuilder API
 
