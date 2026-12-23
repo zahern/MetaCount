@@ -9,7 +9,7 @@ The source of truth is `metacountregressor/main_hpc_lc_patch.py`. It exports `fi
 | EMA03 | `lc.fit_em` | `fit_em_multistart` instrumentation | Monkeypatch per-start runner; assert same data/spec/max_iter/tol and objective |
 | EMA04 | `lc.compute_lc_posteriors` | `em_class_diagnostics.class_responsibility_diagnostics` | Exact 4x2 responsibility matrix, counts 2/2, invalid rows rejected |
 | EMA05 | Existing in-loop `mean_w` and `min_class_proportion` | Read-only class diagnostics | 200x2 matrix with 0.5% effective second class; thresholds 5% vs 0.1%; no mutation |
-| EMA06 | `lc.fit_em(..., return_trace=True)` | Typed termination record | Distinguish max_iter, convergence, numerical failure, missing gradient; currently RED |
+| EMA06 | `lc.fit_em(..., return_trace=True)` | `classify_em_termination` / `fit_em_multistart` receipt | Distinguish max_iter, convergence, numerical failure, missing gradient (`NOT_MEASURED`) |
 | EMA07 | `lc.fit_em` | Multi-start failure receipt and typed all-failed exception | Inject valid/NaN/exception/capped start; retain every result |
 | EMA08 | `lc.mixed_model_loglik` (returns **negative** LL objective) | Multi-start training selection | Compare actual log likelihood `-float(mixed_model_loglik(...))`, not minimise raw LL |
 | EMA09 | `lc.compute_lc_posteriors` | Read-only class diagnostics | Permute 5x3 posterior columns and align counts/shares/hard labels |
@@ -24,6 +24,14 @@ fixtures and a live max-iteration EM run; EMA11 exercises real LC2 and LC3 NB2
 models through `build_model_from_manual_spec`, `fit_em`, `compute_lc_posteriors`
 and `fit_em_multistart`.  The local acceptance run completed with **13 passed**
 for the five PR A test modules.
+
+Follow-up LC3 validation adds `metacountregressor/lc3_recovery.py` and four test
+modules (`test_em_lc3_synthetic_recovery.py`, `test_em_lc3_membership_recovery.py`,
+`test_em_lc3_collapse.py`, `test_em_lc3_multistart_comparison.py`).  Receipts now
+also include final parameter hashes, effective class counts/shares, explicit
+`best_valid` versus `best_converged` winners and `selection_policy`; repeated
+starts on the same training data reuse compiled M-step runners without changing
+any likelihood calculation.
 
 ## Implementation cautions
 

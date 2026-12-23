@@ -75,5 +75,38 @@ python -m pytest tests/test_em_class_diagnostics.py \
 Result: **13 passed**.  Existing LC/model-spec regression tests
 (`test_lc_patch_modelspec_parity.py`, `test_nb_parameterization.py`,
 `test_prediction_levels.py`, `test_delphos_membership.py`, selected
-`test_experiment_builder.py` cases) also passed.  PR B (split-and-merge) and
-PR C (search and three-class recovery) remain out of scope for this branch.
+`test_experiment_builder.py` cases) also passed.  Follow-up LC3 validation
+adds the recovery campaign module, scripts and four LC3 test modules (see
+`docs/LC3_SYNTHETIC_RECOVERY.md`).
+
+Additional follow-up hardening in this branch:
+
+- `fit_em_multistart` explicitly records `selection_policy` (`best_valid` or
+  `converged_only`), both the best numerically valid and best converged start,
+  and `max_iter_outranks_converged`; `MAX_ITER` is never treated as equivalent
+  to `CONVERGED`.
+- Receipts include `final_parameters_sha256`, `effective_class_count`,
+  `minimum_class_share`, `collapse_warning` and `numerical_failure`.
+- Repeated EM starts on identical training data/spec reuse compiled M-step
+  runners through a bounded, content-fingerprinted cache.  This changes only
+  runtime, not the likelihood or parameter update equations.
+- Controlled synthetic LC3 recovery, membership-gamma recovery, collapse and
+  nested-multistart tests run in addition to EMA01-EMA12.
+
+PR B (split-and-merge) and further search integration remain outside PR A.
+
+### Final LC3 validation verification
+
+- PR A + LC3 focused tests: **27 passed**.
+- Related LC/model regression checks: **19 passed**.
+- Controlled synthetic campaign: 400 attempts / 80 nested comparisons for the
+  four proposed scenarios, plus 200 attempts / 40 comparisons for the two
+  strong-separation validation fixtures.  Results are in
+  `docs/LC3_SYNTHETIC_RECOVERY.md` and
+  `docs/validation/lc3_recovery_campaign_summary.json`.
+- `python -m pytest -ra`: **851 passed**, with one environment-setup error in
+  `tests/test_wheel_contents.py::test_sdist_excludes_generated_and_test_trees`
+  where `python -m build --sdist` failed inside Windows `ensurepip` while
+  creating its isolated venv (before building the project).  This is an
+  environment-level packaging-tool failure, not a test/code failure in the
+  changed modules; it reproduces alone and is unrelated to this branch diff.

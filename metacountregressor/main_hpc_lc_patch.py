@@ -1056,6 +1056,69 @@ def _call_loglik_lc(params, data, spec, indivi: bool = False):
     return mixed_model_loglik(params, data, spec, indivi=indivi)
 
 
+# Bounded cache of compiled M-step runners for repeated EM starts on the
+# same training data/specification (multistart experiments and model search).
+# Runners are stateless LBFGS closures; the cache only avoids rebuilding and
+# recompiling them for every start.  Keys include a CRC fingerprint of the
+# training arrays so changed data never reuses stale runners.
+_LC_MSTEP_RUNNER_CACHE = {}
+_LC_MSTEP_RUNNER_CACHE_LIMIT = 8
+
+
+def _get_mstep_runners_cached(
+    C, class_data, class_base_specs, Z_mats_jnp, per_class_K_mem,
+    total_theta, l2_penalty,
+):
+    try:
+        import zlib
+
+        def _data_fingerprint(d):
+            parts = []
+            for name in sorted(d):
+                value = d[name]
+                if not hasattr(value, "shape") or not hasattr(value, "dtype"):
+                    continue
+                try:
+                    arr = np.ascontiguousarray(np.asarray(value))
+                except Exception:
+                    continue
+                if arr.dtype.kind not in "biufc":
+                    continue
+                parts.append(
+                    (
+                        name,
+                        tuple(arr.shape),
+                        str(arr.dtype),
+                        int(zlib.crc32(arr.view(np.uint8))),
+                    )
+                )
+            return tuple(parts)
+
+        key = (
+            tuple(_data_fingerprint(d) for d in class_data),
+            tuple(class_base_specs),
+            tuple(per_class_K_mem),
+            int(C),
+            int(total_theta),
+            float(l2_penalty),
+        )
+        hash(key)
+    except Exception:
+        key = None
+    if key is not None and key in _LC_MSTEP_RUNNER_CACHE:
+        return _LC_MSTEP_RUNNER_CACHE[key]
+    runners = _build_mstep_runners(
+        C, class_data, class_base_specs, Z_mats_jnp,
+        per_class_K_mem, total_theta, l2_penalty,
+    )
+    if key is not None:
+        if len(_LC_MSTEP_RUNNER_CACHE) >= _LC_MSTEP_RUNNER_CACHE_LIMIT:
+            oldest = next(iter(_LC_MSTEP_RUNNER_CACHE))
+            _LC_MSTEP_RUNNER_CACHE.pop(oldest, None)
+        _LC_MSTEP_RUNNER_CACHE[key] = runners
+    return runners
+
+
 @partial(jax.jit, static_argnames=("spec", "indivi"))
 def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
 
@@ -1361,7 +1424,7 @@ def fit_em(init_params, data, spec: ModelSpec,
     Z_mats_jnp = tuple(jnp.array(Z_c) for Z_c in Z_mats)
 
     # Stable, once-compiled M-step runners (see _build_mstep_runners)
-    theta_objectives, theta_runners, gamma_runners = _build_mstep_runners(
+    theta_objectives, theta_runners, gamma_runners = _get_mstep_runners_cached(
         C, class_data, class_base_specs, Z_mats_jnp,
         per_class_K_mem, total_theta, spec.l2_penalty,
     )
@@ -1666,7 +1729,7 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
 
     # ── Quick marginal loglik (no M-step) for step-halving checks ──────
     # Stable, once-compiled M-step runners (see _build_mstep_runners)
-    theta_objectives, theta_runners, gamma_runners = _build_mstep_runners(
+    theta_objectives, theta_runners, gamma_runners = _get_mstep_runners_cached(
         C, class_data, class_base_specs, Z_mats_jnp,
         per_class_K_mem, total_theta, spec.l2_penalty,
     )
@@ -1966,6 +2029,7 @@ def fit_em_multistart(
     min_effective_share=None,
     selection="training_loglik",
     return_diagnostics=True,
+    selection_policy="best_valid",
     gradient_fn=None,
     gradient_tol=1e-3,
 ):
@@ -1995,6 +2059,13 @@ def fit_em_multistart(
         When True (default), return a dictionary containing the selected
         parameters, diagnostics and per-start receipts.  When False, return
         only the selected parameter vector.
+    selection_policy
+        ``"best_valid"`` (default) selects the highest finite unchanged
+        training likelihood among admissible starts; ``"converged_only"``
+        restricts selection to starts with ``termination_reason ==
+        "CONVERGED"``.  Both the best numerically valid and best converged
+        winners are always recorded, so a higher-likelihood MAX_ITER result is
+        never silently treated as equivalent to a converged result.
     gradient_fn, gradient_tol
         Optional callable ``gradient_fn(params, data, spec) -> array``.  When
         omitted the receipt records ``gradient_status="NOT_MEASURED"`` rather
@@ -2004,6 +2075,10 @@ def fit_em_multistart(
         raise ValueError(
             "selection must be 'training_loglik'; held-out/predictive "
             "selection is outside PR A"
+        )
+    if selection_policy not in {"best_valid", "converged_only"}:
+        raise ValueError(
+            "selection_policy must be 'best_valid' or 'converged_only'"
         )
     threshold = 0.05 if min_effective_share is None else float(min_effective_share)
     threshold_diag = class_responsibility_diagnostics(
@@ -2047,6 +2122,7 @@ def fit_em_multistart(
             "seed": seed,
             "strategy": strategy,
             "initial_parameters_sha256": None,
+            "final_parameters_sha256": None,
             "initial_loglik": None,
             "training_loglik": None,
             "objective_start": None,
@@ -2070,6 +2146,10 @@ def fit_em_multistart(
             "posterior_valid": False,
             "effective_class_sizes": [],
             "effective_class_shares": [],
+            "effective_class_count": None,
+            "minimum_class_share": None,
+            "collapse_warning": False,
+            "numerical_failure": False,
             "effective_counts": [],
             "effective_shares": [],
             "hard_counts": [],
@@ -2082,6 +2162,8 @@ def fit_em_multistart(
             "has_class_collapse": False,
             "admissible": False,
             "selected": False,
+            "selected_best_valid": False,
+            "selected_best_converged": False,
             "rejection_reason": None,
             "error": None,
             "elapsed_seconds": None,
@@ -2157,6 +2239,7 @@ def fit_em_multistart(
                 raise _EMStartHandled()
 
             receipt["iterations"] = int(len(trace)) if trace is not None else 0
+            receipt["final_parameters_sha256"] = initial_parameters_sha256(final_params)
             params_finite = bool(
                 final_params.size > 0 and np.isfinite(final_params).all()
             )
@@ -2237,6 +2320,16 @@ def fit_em_multistart(
                         "near_empty_classes": responsibility["near_empty_classes"],
                         "has_collapse": responsibility["has_collapse"],
                         "has_class_collapse": responsibility["has_class_collapse"],
+                        "collapse_warning": responsibility["has_collapse"],
+                        "effective_class_count": int(
+                            sum(
+                                float(share) >= threshold
+                                for share in responsibility["effective_class_shares"]
+                            )
+                        ),
+                        "minimum_class_share": float(
+                            min(responsibility["effective_class_shares"])
+                        ),
                     }
                 )
             except Exception as exc:
@@ -2264,29 +2357,65 @@ def fit_em_multistart(
             receipt["elapsed_seconds"] = float(
                 __import__("time").perf_counter() - started
             )
+            receipt["numerical_failure"] = bool(
+                receipt.get("termination_reason") in {"NUMERICAL_FAILURE", "EXCEPTION"}
+                or receipt.get("parameter_finite") is False
+            )
             receipt = _em_jsonable(receipt)
             attempts.append(receipt)
 
-    admissible = [a for a in attempts if a.get("admissible") is True]
-    selected_receipt = None
-    if admissible:
-        ordered = sorted(
-            admissible,
-            key=lambda a: (
-                -float(a["training_loglik"]),
-                str(a.get("initial_parameters_sha256") or ""),
-                str(a.get("strategy") or ""),
-                str(a.get("seed")),
-                str(a.get("start_id")),
-            ),
+    def _winner_sort_key(receipt):
+        return (
+            -float(receipt["training_loglik"]),
+            str(receipt.get("initial_parameters_sha256") or ""),
+            str(receipt.get("strategy") or ""),
+            str(receipt.get("seed")),
+            str(receipt.get("start_id")),
         )
-        selected_receipt = ordered[0]
+
+    admissible = [
+        a
+        for a in attempts
+        if a.get("admissible") is True
+        and a.get("training_loglik") is not None
+        and np.isfinite(float(a["training_loglik"]))
+    ]
+    best_valid_receipt = (
+        sorted(admissible, key=_winner_sort_key)[0] if admissible else None
+    )
+    converged_candidates = [
+        a
+        for a in admissible
+        if a.get("termination_reason") == "CONVERGED"
+    ]
+    best_converged_receipt = (
+        sorted(converged_candidates, key=_winner_sort_key)[0]
+        if converged_candidates
+        else None
+    )
+    if selection_policy == "best_valid":
+        selected_receipt = best_valid_receipt
+    else:
+        selected_receipt = best_converged_receipt
+
+    if selected_receipt is not None:
         for attempt in attempts:
+            attempt["selected"] = attempt is selected_receipt
+            attempt["selected_best_valid"] = attempt is best_valid_receipt
+            attempt["selected_best_converged"] = (
+                attempt is best_converged_receipt
+            )
             if attempt is selected_receipt:
-                attempt["selected"] = True
                 attempt["rejection_reason"] = None
             elif attempt.get("admissible") is True:
-                if float(attempt["training_loglik"]) < float(selected_receipt["training_loglik"]):
+                if attempt is best_valid_receipt or attempt is best_converged_receipt:
+                    attempt["rejection_reason"] = (
+                        "not_selected: selection_policy="
+                        f"{selection_policy} selected {selected_receipt['start_id']}"
+                    )
+                elif float(attempt["training_loglik"]) < float(
+                    selected_receipt["training_loglik"]
+                ):
                     attempt["rejection_reason"] = (
                         "not_selected: lower training_loglik than selected start"
                     )
@@ -2297,7 +2426,13 @@ def fit_em_multistart(
     else:
         for attempt in attempts:
             if not attempt.get("rejection_reason"):
-                attempt["rejection_reason"] = "inadmissible final state"
+                if attempt.get("termination_reason") == "MAX_ITER" and selection_policy == "converged_only":
+                    attempt["rejection_reason"] = (
+                        "not_selected: no admissible converged start "
+                        "(MAX_ITER excluded by selection_policy)"
+                    )
+                else:
+                    attempt["rejection_reason"] = "inadmissible final state"
 
     selected_index = (
         attempts.index(selected_receipt) if selected_receipt is not None else None
@@ -2336,6 +2471,7 @@ def fit_em_multistart(
         "model_spec": spec_dict,
         "spec_fingerprint": spec_hash,
         "selection": selection,
+        "selection_policy": selection_policy,
         "selection_objective": "unpenalized_training_loglik",
         "selection_data": "training_only",
         "max_iter": max_iter_i,
@@ -2348,6 +2484,56 @@ def fit_em_multistart(
             selected_receipt["start_id"] if selected_receipt is not None else None
         ),
         "selected_start_index": selected_index,
+        "selected_termination_reason": (
+            selected_receipt.get("termination_reason")
+            if selected_receipt is not None
+            else None
+        ),
+        "best_valid_start_id": (
+            best_valid_receipt["start_id"]
+            if best_valid_receipt is not None
+            else None
+        ),
+        "best_valid_training_loglik": (
+            best_valid_receipt.get("training_loglik")
+            if best_valid_receipt is not None
+            else None
+        ),
+        "best_valid_termination_reason": (
+            best_valid_receipt.get("termination_reason")
+            if best_valid_receipt is not None
+            else None
+        ),
+        "best_converged_start_id": (
+            best_converged_receipt["start_id"]
+            if best_converged_receipt is not None
+            else None
+        ),
+        "best_converged_training_loglik": (
+            best_converged_receipt.get("training_loglik")
+            if best_converged_receipt is not None
+            else None
+        ),
+        "best_converged_termination_reason": (
+            best_converged_receipt.get("termination_reason")
+            if best_converged_receipt is not None
+            else None
+        ),
+        "selected_is_best_valid": bool(
+            selected_receipt is not None
+            and selected_receipt is best_valid_receipt
+        ),
+        "selected_is_best_converged": bool(
+            selected_receipt is not None
+            and selected_receipt is best_converged_receipt
+        ),
+        "max_iter_outranks_converged": bool(
+            best_valid_receipt is not None
+            and best_converged_receipt is not None
+            and best_valid_receipt is not best_converged_receipt
+            and float(best_valid_receipt["training_loglik"])
+            > float(best_converged_receipt["training_loglik"])
+        ),
         "selected_seed": (
             selected_receipt.get("seed") if selected_receipt is not None else None
         ),
@@ -2379,11 +2565,18 @@ def fit_em_multistart(
     diagnostics = _em_jsonable(diagnostics)
 
     if selected_receipt is None:
-        error = EMAllStartsFailedError(
-            "all multi-start EM attempts failed or were inadmissible "
-            f"({len(attempts)} attempted)",
-            diagnostics,
-        )
+        if selection_policy == "converged_only" and best_valid_receipt is not None:
+            message = (
+                "no admissible converged multi-start EM start under "
+                "selection_policy='converged_only' "
+                f"({len(attempts)} attempted; {len(admissible)} valid)"
+            )
+        else:
+            message = (
+                "all multi-start EM attempts failed or were inadmissible "
+                f"({len(attempts)} attempted)"
+            )
+        error = EMAllStartsFailedError(message, diagnostics)
         raise error
 
     if not return_diagnostics:
@@ -2400,6 +2593,10 @@ def fit_em_multistart(
         "attempts": diagnostics["attempts"],
         "receipts": diagnostics["attempts"],
         "selected_receipt": diagnostics["attempts"][selected_index],
+        "attempt_params": {
+            str(start_id): np.asarray(arr, dtype=float)
+            for start_id, arr in selected_params_by_id.items()
+        },
     }
     return result
 
