@@ -2,6 +2,8 @@
 
 from .compiler import (
     COMPILER_CAPABILITIES,
+    SOURCE_TYPES,
+    TemporalLeakageError,
     CompiledDesign,
     CompiledOffset,
     RankDeficiencyError,
@@ -44,6 +46,8 @@ from .specification import (
 
 __all__ = [
     "COMPILER_CAPABILITIES",
+    "SOURCE_TYPES",
+    "TemporalLeakageError",
     "CompiledDesign",
     "CompiledOffset",
     "RankDeficiencyError",

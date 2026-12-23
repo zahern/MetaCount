@@ -80,6 +80,11 @@ from typing import Any, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from ..temporal_validation import (
+    TemporalFeatureProvenance,
+    TemporalLeakageError,
+    validate_temporal_features,
+)
 from .specification import (
     EVENT_COVARIATES,
     EVENT_RELATIVE_TIME,
@@ -102,6 +107,8 @@ from .specification import (
 
 __all__ = [
     "COMPILER_CAPABILITIES",
+    "SOURCE_TYPES",
+    "TemporalLeakageError",
     "CompiledDesign",
     "CompiledOffset",
     "RankDeficiencyError",
@@ -148,6 +155,17 @@ _TIME_UNIT_SECONDS = {
 }
 
 _RANK_POLICIES = ("error", "warn", "drop")
+
+#: Provenance source types accepted for issue-time compilation.
+#: ``static``: a segment attribute that does not change over time (checked to
+#: be constant within each unit); ``scheduled``: information published ahead
+#: (e.g. a fixture schedule) -- its ``available_at`` is the publication time;
+#: ``forecast``: a pre-issued forecast -- ``available_at`` is when it was
+#: issued; ``observed``: a measurement -- ``available_at`` is when it was
+#: recorded and usable. Calendar terms derived from the target timestamp need
+#: no declaration.
+SOURCE_TYPES = ("static", "scheduled", "forecast", "observed")
+_UNAVAILABLE_EVENT_POLICIES = ("error", "exclude")
 _MISSING_EVENT_POLICIES = ("error", "zero")
 _UNSEEN_POLICIES = ("error", "reference")
 
@@ -364,6 +382,21 @@ def _local_wall_clock(values: pd.Series, tz: str, context: str) -> pd.Series:
     if getattr(ts.dt, "tz", None) is not None:
         ts = ts.dt.tz_convert(tz).dt.tz_localize(None)
     return ts
+
+
+def _to_utc_naive(values: Any, tz: str) -> Any:
+    """Absolute instants as naive UTC: aware values are converted; naive
+    values are local wall-clock times in ``tz`` (ambiguous/nonexistent local
+    times raise). Accepts a scalar or a Series."""
+    if isinstance(values, pd.Series):
+        ts = pd.to_datetime(values)
+        if getattr(ts.dt, "tz", None) is None:
+            ts = ts.dt.tz_localize(tz, ambiguous="raise", nonexistent="raise")
+        return ts.dt.tz_convert("UTC").dt.tz_localize(None)
+    stamp = pd.Timestamp(values)
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize(tz, ambiguous="raise", nonexistent="raise")
+    return stamp.tz_convert("UTC").tz_localize(None)
 
 
 def _origin_wall_clock(origin: str, tz: str) -> pd.Timestamp:
@@ -583,6 +616,11 @@ class SpatialTemporalCompiler:
         self.vocabulary_ = vocab
         self.impute_values_ = impute
         self.scaling_ = scaling
+        # latest training observation, as a naive-UTC ISO string: a mapping
+        # fitted on rows after an issue time must not serve that forecast
+        through = _to_utc_naive(work[self.spec.temporal.time_col],
+                                self.spec.temporal.time_zone).max()
+        self.fitted_through_ = through.isoformat()
 
         blocks, cols, info, groups, event_diag = self._build(work)
         X = np.hstack(blocks) if blocks else np.zeros((len(work), 0))
@@ -612,17 +650,41 @@ class SpatialTemporalCompiler:
         self.schema_fingerprint_ = _canonical_hash(self.schema_)
         return self
 
-    def transform(self, frame: pd.DataFrame, *, _diagnostics=None) -> CompiledDesign:
+    def transform(self, frame: pd.DataFrame, *, forecast_issue_time: Any = None,
+                  provenance: Optional[Mapping[str, Any]] = None,
+                  unavailable_events: str = "error",
+                  _diagnostics=None) -> CompiledDesign:
         """Apply the fitted mapping to ``frame`` (training, held-out or
         deployment rows) without re-fitting anything.
 
         The returned design has exactly the fitted columns, in the fitted
         order, and the fitted schema. Rank diagnostics on these rows are
         reported for information; the rank policy is a fit-time decision.
+
+        Issue-time compilation (``forecast_issue_time``): every data-derived
+        input -- spatial fixed effects, the event schedule (``start_col``),
+        event covariates, ``priority_col``, exposure and offset -- must have
+        declared ``provenance`` (column -> mapping with ``source_type`` in
+        :data:`SOURCE_TYPES` and ``available_at``, a column name or a
+        timestamp; or a :class:`TemporalFeatureProvenance`). Each is checked
+        with :func:`metacountregressor.temporal_validation.validate_temporal_features`
+        (``available_at <= forecast_issue_time`` on every row it is used);
+        violations raise :class:`TemporalLeakageError`. Calendar terms need
+        no declaration. Events announced after the issue time raise
+        (``unavailable_events="error"``) or are left out of the schedule
+        (``"exclude"``). A mapping fitted on rows later than the issue time
+        is rejected. The returned diagnostics carry an ``issue_time`` block
+        with a snapshot fingerprint for cache keys.
         """
         if self.vocabulary_ is None or getattr(self, "columns_", None) is None:
             raise SpecificationError("compiler is not fitted; call fit() or compile()")
         work = self._prepare(frame, training=False)
+        issue_block = None
+        if forecast_issue_time is not None:
+            work, issue_block = self._apply_issue_time(
+                work, forecast_issue_time, provenance or {}, unavailable_events)
+        elif provenance:
+            raise SpecificationError("provenance given without forecast_issue_time")
         blocks, cols, info, groups, event_diag = self._build(work)
         index = {c: i for i, c in enumerate(cols)}
         missing = [c for c in self.columns_ if c not in index]
@@ -646,6 +708,15 @@ class SpatialTemporalCompiler:
                                dropped_columns=self.dropped_columns_)
             if event_diag:
                 diagnostics["events"] = event_diag
+        if issue_block is not None:
+            issue_block["snapshot_fingerprint"] = _canonical_hash({
+                "schema_fingerprint": self.schema_fingerprint_,
+                "effective_spec_fingerprint": self.effective_spec_fingerprint,
+                "issue_time": issue_block["forecast_issue_time"],
+                "features": issue_block["validated_features"],
+                "excluded_events": issue_block["excluded_events"],
+            })
+            diagnostics["issue_time"] = issue_block
 
         exposure = offset = None
         if self.spec.exposure_col is not None:
@@ -685,6 +756,139 @@ class SpatialTemporalCompiler:
             schema=MappingProxyType(self.schema_),
             schema_fingerprint=self.schema_fingerprint_,
         )
+
+    def _issue_inputs(self) -> list:
+        """Data-derived input columns that need issue-time provenance."""
+        sp, ev = self.spec.spatial, self.spec.event
+        cols = list(sp.fixed_effects)
+        if ev is not None:
+            cols.append(ev.start_col)
+            if ev.priority_col:
+                cols.append(ev.priority_col)
+            cols.extend(ev.covariates)
+        for c in (self.spec.exposure_col, self.spec.offset_col):
+            if c is not None:
+                cols.append(c)
+        return list(dict.fromkeys(cols))
+
+    def _apply_issue_time(self, work, issue, provenance, unavailable_events):
+        if unavailable_events not in _UNAVAILABLE_EVENT_POLICIES:
+            raise SpecificationError(
+                f"unavailable_events must be one of {_UNAVAILABLE_EVENT_POLICIES}")
+        sp, tp, ev = self.spec.spatial, self.spec.temporal, self.spec.event
+        T = _to_utc_naive(issue, tp.time_zone)
+        through = getattr(self, "fitted_through_", None)
+        if through is not None and pd.Timestamp(through) > T:
+            raise TemporalLeakageError(
+                f"the feature mapping was fitted on rows up to {through} (UTC), after "
+                f"the forecast issue time {T.isoformat()} (UTC); its vocabulary, "
+                "imputation and scaling could carry future information -- fit on rows "
+                "available by the issue time")
+        needed = self._issue_inputs()
+        missing = [c for c in needed if c not in provenance]
+        if missing:
+            raise TemporalLeakageError(
+                "declare issue-time provenance for: " + ", ".join(missing)
+                + f" (source_type one of {SOURCE_TYPES})")
+        unknown = sorted(set(provenance) - set(needed))
+        if unknown:
+            raise SpecificationError(
+                "provenance given for columns the specification does not use: "
+                + ", ".join(unknown))
+        work = work.copy()
+        n = len(work)
+        row_time = _to_utc_naive(work[tp.time_col], tp.time_zone).reset_index(drop=True)
+
+        def resolve(value, label, col):
+            if isinstance(value, str) and value in work.columns:
+                return _to_utc_naive(work[value], tp.time_zone).reset_index(drop=True)
+            if value is None:
+                return None
+            try:
+                stamp = _to_utc_naive(value, tp.time_zone)
+            except (ValueError, TypeError) as exc:
+                raise SpecificationError(
+                    f"provenance {label} for {col!r} must be a column name or a "
+                    f"timestamp; got {value!r}") from exc
+            return pd.Series([stamp] * n)
+
+        specs = {}
+        for col in needed:
+            raw = provenance[col]
+            if isinstance(raw, TemporalFeatureProvenance):
+                raw = raw.to_dict()
+            if not isinstance(raw, Mapping):
+                raise SpecificationError(f"provenance for {col!r} must be a mapping")
+            src = str(raw.get("source_type", "")).lower()
+            if src not in SOURCE_TYPES:
+                raise SpecificationError(
+                    f"provenance source_type for {col!r} must be one of {SOURCE_TYPES}; "
+                    f"got {raw.get('source_type')!r}")
+            if src == "static":
+                per_unit = work.groupby(sp.unit_col)[col].nunique(dropna=False)
+                if (per_unit > 1).any():
+                    raise TemporalLeakageError(
+                        f"{col!r} is declared static but varies over time within "
+                        f"unit(s) {sorted(per_unit[per_unit > 1].index.tolist())[:5]!r}; "
+                        "declare its availability instead")
+                avail = pd.Series([pd.Timestamp.min.ceil("s")] * n)
+            else:
+                if "available_at" not in raw:
+                    raise TemporalLeakageError(
+                        f"provenance for {col!r} ({src}) needs available_at")
+                avail = resolve(raw["available_at"], "available_at", col)
+            obs = resolve(raw.get("observation_time"), "observation_time", col)
+            specs[col] = (src, avail, row_time if obs is None else obs)
+
+        excluded = []
+        event_rows = None
+        if ev is not None:
+            has_event = work[ev.event_id_col].notna().reset_index(drop=True)
+            src, avail, _ = specs[ev.start_col]
+            late = has_event & (avail > T)
+            if late.any():
+                late_ids = sorted(set(work.loc[late.values, ev.event_id_col].tolist()),
+                                  key=_level_sort_key)
+                if unavailable_events == "error":
+                    raise TemporalLeakageError(
+                        f"event(s) {late_ids!r} were not scheduled by the forecast issue "
+                        f"time {T.isoformat()} (UTC); use unavailable_events='exclude' "
+                        "to leave them out of the schedule")
+                drop = work[ev.event_id_col].isin(late_ids)
+                schedule_cols = [ev.event_id_col, ev.start_col, ev.end_col]
+                if ev.priority_col:
+                    schedule_cols.append(ev.priority_col)
+                work.loc[drop, schedule_cols + list(ev.covariates)] = None
+                excluded = late_ids
+            event_rows = work[ev.event_id_col].notna().reset_index(drop=True)
+
+        records, meta = [], []
+        event_cols = set()
+        if ev is not None:
+            event_cols = {ev.start_col, *ev.covariates}
+            if ev.priority_col:
+                event_cols.add(ev.priority_col)
+        for col, (src, avail, obs) in specs.items():
+            use = event_rows if col in event_cols else pd.Series([True] * n)
+            if not bool(use.any()):
+                meta.append({"feature_name": col, "source_type": src, "rows_checked": 0})
+                continue
+            records.append(TemporalFeatureProvenance(
+                feature_name=col, observation_time=obs[use.values].tolist(),
+                available_at=avail[use.values].tolist(), forecast_issue_time=T,
+                source_type=src))
+            meta.append({"feature_name": col, "source_type": src,
+                         "rows_checked": int(use.sum()),
+                         "latest_available_at": None if src == "static"
+                         else avail[use.values].max().isoformat()})
+        for rec in records:          # one feature at a time: per-feature lengths
+            validate_temporal_features(rec, forecast_issue_time=T,
+                                       n_rows=len(rec.available_at))
+        block = {"forecast_issue_time": T.isoformat(), "validated_features": meta,
+                 "calendar_terms_need_no_provenance": True,
+                 "excluded_events": [_encode_level(e) for e in excluded],
+                 "fitted_through": through}
+        return work, block
 
     def _dependence(self) -> dict:
         sp = self.spec.spatial
@@ -1009,6 +1213,7 @@ class SpatialTemporalCompiler:
             "scaling": {k: list(v) for k, v in self.scaling_.items()},
             "columns": list(self.columns_),
             "dropped_columns": list(self.dropped_columns_),
+            "fitted_through": getattr(self, "fitted_through_", None),
         }
 
     @property
@@ -1085,6 +1290,7 @@ class SpatialTemporalCompiler:
         comp.scaling_ = {k: (float(v[0]), float(v[1])) for k, v in fitted["scaling"].items()}
         comp.columns_ = tuple(fitted["columns"])
         comp.dropped_columns_ = tuple(fitted["dropped_columns"])
+        comp.fitted_through_ = fitted.get("fitted_through")
         comp.schema_ = dict(schema)
         comp.schema_fingerprint_ = state["schema_fingerprint"]
         comp.fit_diagnostics_ = MappingProxyType({})

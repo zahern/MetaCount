@@ -1,0 +1,110 @@
+name: Spatial-temporal
+
+# Dedicated job for the shared spatial-temporal layer (issues #60-#65).
+#
+# It installs the *built wheel* (not the source tree) into a fresh virtual
+# environment and runs ST-A01..ST-A08 plus the existing temporal and
+# forecast-leakage regressions from a copy of the tests outside the checkout,
+# so a passing run proves the installed package works on its own -- including
+# with CMF modules blocked (ST-A07).
+#
+# This is deliberately a separate workflow. It is not one of the required
+# status checks on main (cmf-tests (3.12), full-package); those keep gating
+# merges, and this job's result is a model-dependency signal, not a merge gate.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: spatial-temporal-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  spatial-temporal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      JAX_PLATFORMS: cpu
+      PYTHONIOENCODING: utf-8
+      PYTHON_VERSION: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Build the wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir "$RUNNER_TEMP/dist"
+
+      - name: Install the wheel into a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/venv/bin/python" -m pip install "$RUNNER_TEMP"/dist/*.whl pytest mpmath
+
+      - name: Copy the tests outside the checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/st-tests"
+          shopt -s nullglob
+          files=(tests/test_spatiotemporal_*.py tests/test_temporal*.py tests/test_forecast_leakage*.py)
+          test "${#files[@]}" -gt 0
+          cp "${files[@]}" "$RUNNER_TEMP/st-tests/"
+          printf '%s\n' "${files[@]}"
+
+      - name: Smoke-test the installed package
+        working-directory: ${{ runner.temp }}/st-tests
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import sys
+          import metacountregressor, metacountregressor.spatial_temporal as st
+          assert "site-packages" in metacountregressor.__file__, metacountregressor.__file__
+          assert not any("cmf" in m.lower() for m in sys.modules), sorted(sys.modules)
+          print("installed:", metacountregressor.__version__, metacountregressor.__file__)
+          PY
+
+      - name: Run ST-A01..ST-A08 and temporal regressions from the wheel
+        working-directory: ${{ runner.temp }}/st-tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          "$RUNNER_TEMP/venv/bin/python" -m pytest . -ra -q -p no:cacheprovider \
+            --rootdir="$RUNNER_TEMP/st-tests" \
+            --junitxml="$RUNNER_TEMP/reports/spatial-temporal.xml"
+
+      - name: Publish the test report
+        if: always()
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os, xml.etree.ElementTree as ET
+          path = os.path.join(os.environ["RUNNER_TEMP"], "reports", "spatial-temporal.xml")
+          print("## Spatial-temporal test report\n")
+          print(f"- Commit: `{os.environ['GITHUB_SHA']}`")
+          print(f"- Python: {os.environ['PYTHON_VERSION']} (installed wheel, clean venv)")
+          if not os.path.exists(path):
+              print("- No report produced (the run failed before pytest finished).")
+          else:
+              root = ET.parse(path).getroot()
+              suite = root if root.tag == "testsuite" else root.find("testsuite")
+              tests = int(suite.get("tests", 0)); fail = int(suite.get("failures", 0))
+              err = int(suite.get("errors", 0)); skip = int(suite.get("skipped", 0))
+              print(f"- Collected: {tests}")
+              print(f"- Passed: {tests - fail - err - skip}")
+              print(f"- Failed: {fail}, errors: {err}, skipped: {skip}")
+          PY
+
+      - name: Upload the test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: spatial-temporal-report
+          path: ${{ runner.temp }}/reports/spatial-temporal.xml
+          if-no-files-found: warn

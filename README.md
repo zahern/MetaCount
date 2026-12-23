@@ -985,6 +985,40 @@ covariate population); it is not generally the mean of conditional CMFs or
 the CMF with random effects set to zero. Neither estimand is computed by this
 schema.
 
+### Spatial-temporal features (deterministic, family-neutral)
+
+`metacountregressor.spatial_temporal` compiles a declarative
+`SpatialTemporalSpec` into a deterministic design matrix that is independent of
+the model family. It covers:
+
+- spatial fixed effects and segment indicators;
+- trends, hour/weekday/month terms and harmonics in a stated time zone;
+- event windows such as pre/during/post kickoff, with explicit overlap policies;
+- spatial × temporal or event interactions.
+
+Exposure and offsets are kept as typed vectors rather than design columns. The
+fitted mapping is frozen and JSON-serialisable for deployment. Forecasts can be
+compiled at an issue time with declared provenance, and any input that was not
+available then raises `TemporalLeakageError`. The layer runs without CMF
+modules. Estimator adapters come later, so this is a feature layer only.
+
+```python
+from metacountregressor.spatial_temporal import (
+    SpatialSpec, SpatialTemporalCompiler, SpatialTemporalSpec, TemporalSpec)
+
+spec = SpatialTemporalSpec(
+    spatial=SpatialSpec(unit_col="segment", fixed_effects=("lanes",)),
+    temporal=TemporalSpec(time_col="timestamp", frequency="hourly", time_unit="hours",
+                          time_zone="Australia/Brisbane", reference_origin="2024-01-01",
+                          cyclic=("hour_of_day",), reference_levels={"hour_of_day": 0}))
+compiler = SpatialTemporalCompiler(spec).fit(history)      # learn once
+design = compiler.transform(new_rows)                      # reuse, never refit
+```
+
+Full API and worked examples (game-day events with an issue-time forecast, and
+segment crash counts with exposure):
+[docs/spatial_temporal.md](https://github.com/zahern/MetaCount/blob/main/docs/spatial_temporal.md).
+
 ### Duration search
 
 ```python
