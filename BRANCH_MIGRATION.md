@@ -120,6 +120,23 @@ The rollout below is manual and starts only after this PR merges.
       a valid expiry. An empty secret stops at "Require RELEASE_TOKEN";
       missing scopes fail at checkout, the branch push, or `gh pr create`.
 
+> **Current state (2026-12-13):** `RELEASE_TOKEN` holds this account's `gh`
+> login token (`gho_...`), not a repo-scoped fine-grained token. It was set
+> to open PR #34. That token can reach every repository the account can
+> access and can edit workflows.
+>
+> To replace it, create the fine-grained token above and run
+> `gh secret set RELEASE_TOKEN --repo zahern/MetaCount`, then paste the
+> value. The secret name does not change, so no workflow edit is needed.
+> PR #34 already uses `release/v1.0.228`, so confirm the new secret on the
+> next bump, after #34 merges.
+>
+> To revoke the old token, go to GitHub -> Settings -> Applications ->
+> **Authorized OAuth Apps** -> **GitHub CLI** -> **Revoke access**. This
+> signs out `gh` for the account on every machine, so run `gh auth login`
+> again. Revoke only after the new secret works; until then the secret
+> holds this same token, so revoking it would break the next prepare run.
+
 ### 2. Prepare and merge one bump
 
 `release-check` needs a real merged bump, and `prepare` needs `main` to match

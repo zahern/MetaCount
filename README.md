@@ -624,16 +624,29 @@ result = nested_select_fit_predict(
 result.selection_counts      # winning candidates across outer folds
 result.predictions           # held-out mean per row, row labels kept
 result.logpmf                # held-out log PMF per row
-result.fits[0].dispersion_parameterisation
+result.diagnostics           # per-row PMF, zero and residual diagnostics
+fit = result.fits[0]
+fit.metadata                 # full fit metadata set
+fit.model_mask               # selected terms across the candidate pool
+fit.likelihood_constants     # data-only constants in the log likelihood
+fit.inner_logpmf             # per-row inner-test log PMF per candidate
 ```
 
 `make_folds` accepts explicit fold IDs, train/test row IDs, groups, or
 seeded random folds. The nested workflow fits transforms on outer-train
 rows only, cross-fits generated features on inner folds, and reads the
 test response only after the test predictions are made. It supports
-Poisson and NB2 here. `result.fits` records fit diagnostics and metadata
-such as family, dispersion, offset, convergence, seed and package
-version.
+Poisson and NB2 here. `result.diagnostics` holds per-observation held-out
+`observed`, `predicted_mean`, `predicted_variance`, `log_pmf`,
+`zero_probability`, `deviance_residual` and `pearson_residual` columns.
+`fit.metadata` returns the full fit metadata set: family, dispersion
+parameterisation, offset, likelihood constants, convergence, model mask,
+seed and package version. `fit.inner_logpmf` has one row per outer-train
+row and one column per candidate.
+`fit.likelihood_constants.without_constants(loglik)` removes the
+data-only log-factorial constant. `fit.model_mask` covers `const` plus
+the candidate feature pool in first-seen order. On a single-fold run,
+`result.diagnostics` covers only the held-out test rows.
 
 The grouped-fold example runs a full search with no test outcome access:
 [grouped_fold_model_search.py](https://github.com/zahern/MetaCount/blob/main/metacountregressor/examples/grouped_fold_model_search.py).
@@ -1147,6 +1160,24 @@ describe_book_latent_class_spec()
 spec = load_book_latent_class_spec()
 fit = builder.fit_manual_model(manual_spec=spec, model='nb', R=200)
 ```
+
+### Sparse risk surfaces
+
+`metacountregressor.sparse` fits one sparse ARD regressor per (post, bucket)
+panel from attendance, kickoff-time, calendar and fixture-type covariates, and
+keeps the exact `(fixtures, posts, buckets)` shape through fitting, prediction,
+leave-one-out validation and posterior sampling.
+
+```python
+from metacountregressor import RiskPredictor
+
+predictor = RiskPredictor(posts_df=posts, n_buckets=28)
+predictor.fit(fixtures_df, risk_panel)
+risk, std = predictor.predict_panel(fixture_specs, return_std=True)
+```
+
+`example_sparse_risk_prediction.py` runs a complete synthetic example end to
+end.
 
 ### Bayesian compilation
 
