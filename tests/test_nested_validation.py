@@ -3,11 +3,14 @@
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.special import gammaln
 from scipy.stats import nbinom, poisson
 
 import metacountregressor
 from metacountregressor.nested_validation import (
     CountModelCandidate,
+    FitConvergence,
+    LikelihoodConstants,
     nested_select_fit_predict,
 )
 from metacountregressor.validation import Fold, make_folds
@@ -90,6 +93,8 @@ class GroupMeanFeature:
 
 def test_public_exports():
     assert metacountregressor.CountModelCandidate is CountModelCandidate
+    assert metacountregressor.FitConvergence is FitConvergence
+    assert metacountregressor.LikelihoodConstants is LikelihoodConstants
     assert (
         metacountregressor.nested_select_fit_predict
         is nested_select_fit_predict
@@ -258,6 +263,9 @@ def test_test_outcomes_do_not_change_predictions_or_selection():
     assert leaked_fit.coefficients.equals(base_fit.coefficients)
     assert leaked_fit.alpha == base_fit.alpha
     assert leaked_fit.loglik == pytest.approx(base_fit.loglik)
+    assert leaked_fit.inner_logpmf.equals(base_fit.inner_logpmf)
+    assert leaked_fit.model_mask.equals(base_fit.model_mask)
+    assert leaked_fit.likelihood_constants == base_fit.likelihood_constants
     assert leaked.selection_scores.loc[0].equals(
         base.selection_scores.loc[0]
     )
@@ -417,6 +425,11 @@ def test_nonconsecutive_and_shuffled_labels_are_kept():
 
     assert list(result.predictions.index) == list(data.index)
     assert list(result.logpmf.index) == list(data.index)
+    assert list(result.diagnostics.index) == list(data.index)
+    assert np.allclose(
+        result.diagnostics["log_pmf"].to_numpy(),
+        result.logpmf.to_numpy(),
+    )
 
 
 def test_response_and_misaligned_groups_are_rejected():
@@ -486,3 +499,418 @@ def test_inner_folds_are_reproducible_and_disjoint():
             assert np.intersect1d(
                 fold.train_positions, fold.test_positions
             ).size == 0
+
+METADATA_KEYS = {
+    "family",
+    "dispersion_parameterisation",
+    "offset",
+    "likelihood_constants",
+    "convergence",
+    "model_mask",
+    "seed",
+    "package_version",
+}
+
+
+def test_fit_metadata_set_is_complete_for_poisson():
+    data = make_data(n_rows=120, n_groups=8, seed=41)
+    folds = make_folds(data, test_ids=data.index[:30])
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(CountModelCandidate("x", ("x",)),),
+        folds=folds,
+        offset="exposure",
+        random_state=7,
+    )
+
+    fit = result.fits[0]
+    assert set(fit.metadata) == METADATA_KEYS
+    assert fit.family == "poisson"
+    assert fit.metadata["family"] == fit.family
+    assert fit.dispersion is None
+    assert fit.dispersion_parameterisation is None
+    assert fit.metadata["dispersion_parameterisation"] is None
+    assert fit.offset_column == "exposure"
+    assert fit.metadata["offset"] == "exposure"
+    assert isinstance(fit.convergence, FitConvergence)
+    assert fit.metadata["convergence"] == fit.convergence
+    assert fit.converged is True
+    assert fit.convergence.converged is True
+    assert fit.convergence.warnflag == 0
+    assert fit.convergence.iterations is not None
+    assert fit.convergence.iterations >= 1
+    assert isinstance(fit.likelihood_constants, LikelihoodConstants)
+    assert fit.metadata["likelihood_constants"] == fit.likelihood_constants
+    assert fit.model_mask.dtype == bool
+    assert fit.model_mask.index.tolist() == ["const", "x"]
+    assert fit.model_mask.all()
+    assert fit.metadata["model_mask"].equals(fit.model_mask)
+    assert fit.metadata["seed"] == fit.seed == 7
+    assert fit.package_version == metacountregressor.__version__
+    assert fit.metadata["package_version"] == fit.package_version
+
+
+def test_nb_fit_metadata_uses_nb2_parameterisation():
+    data = make_data(n_rows=120, n_groups=8, seed=31)
+    folds = make_folds(data, test_ids=data.index[:30])
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(
+            CountModelCandidate("x_nb", ("x",), family="nb"),
+        ),
+        folds=folds,
+        random_state=9,
+    )
+
+    fit = result.fits[0]
+    assert set(fit.metadata) == METADATA_KEYS
+    assert fit.family == "nb"
+    assert fit.alpha is not None and fit.alpha > 0
+    assert fit.dispersion == fit.alpha
+    assert fit.dispersion_parameterisation.startswith("NB2")
+    assert fit.metadata["dispersion_parameterisation"] == (
+        fit.dispersion_parameterisation
+    )
+    assert fit.converged is True
+    assert fit.convergence.warnflag == 0
+    assert fit.convergence.function_evaluations is not None
+    assert fit.convergence.function_evaluations >= 1
+    assert fit.seed == 9
+    assert fit.metadata["seed"] == 9
+    assert fit.model_mask.index.tolist() == ["const", "x"]
+    assert fit.model_mask.all()
+
+
+def test_likelihood_constants_match_full_and_reduced_loglik():
+    data = make_data(n_rows=120, n_groups=8, seed=43)
+    folds = make_folds(data, test_ids=data.index[:30])
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(CountModelCandidate("x", ("x",)),),
+        folds=folds,
+        offset="exposure",
+    )
+
+    fit = result.fits[0]
+    train = data.loc[folds[0].train_index]
+    train_y = train["y"].to_numpy(dtype=float)
+    log_factorial = float(np.sum(gammaln(train_y + 1.0)))
+    constants = fit.likelihood_constants
+    assert constants.log_factorial_sum == pytest.approx(log_factorial)
+
+    mu_train = np.exp(
+        fit.coefficients["const"]
+        + fit.coefficients["x"] * train["x"].to_numpy(dtype=float)
+        + train["exposure"].to_numpy(dtype=float)
+    )
+    full = float(np.sum(poisson.logpmf(train_y, mu_train)))
+    reduced = float(np.sum(train_y * np.log(mu_train) - mu_train))
+    assert fit.loglik == pytest.approx(full)
+    assert constants.without_constants(fit.loglik) == pytest.approx(reduced)
+
+    fit_nb = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(
+            CountModelCandidate("x_nb", ("x",), family="nb"),
+        ),
+        folds=folds,
+        offset="exposure",
+    ).fits[0]
+    constants_nb = fit_nb.likelihood_constants
+    assert constants_nb.log_factorial_sum == pytest.approx(log_factorial)
+    assert constants_nb.without_constants(fit_nb.loglik) == pytest.approx(
+        fit_nb.loglik + log_factorial
+    )
+
+    import statsmodels.api as sm
+
+    design = sm.add_constant(train[["x"]].to_numpy())
+    reference = sm.NegativeBinomial(
+        train_y, design, offset=train["exposure"].to_numpy()
+    ).fit(disp=False, maxiter=500)
+    alpha = float(reference.params[-1])
+    mu_nb = np.exp(
+        design @ reference.params[:-1]
+        + train["exposure"].to_numpy()
+    )
+    full_nb = float(
+        np.sum(
+            nbinom.logpmf(
+                train_y,
+                1.0 / alpha,
+                1.0 / (1.0 + alpha * mu_nb),
+            )
+        )
+    )
+    assert fit_nb.alpha == pytest.approx(alpha, rel=1e-5)
+    assert fit_nb.llf == pytest.approx(reference.llf, rel=1e-6)
+    assert fit_nb.loglik == pytest.approx(full_nb, rel=1e-6)
+    assert constants_nb.without_constants(fit_nb.loglik) == pytest.approx(
+        full_nb + log_factorial, rel=1e-6
+    )
+
+
+def test_model_mask_marks_selected_terms_over_candidate_pool():
+    data = make_data()
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(
+            CountModelCandidate("x_only", ("x",)),
+            CountModelCandidate("z_only", ("z",)),
+        ),
+        groups=data["group"],
+        n_splits=4,
+        random_state=11,
+    )
+
+    assert all(name == "x_only" for name in result.selected)
+    for fit in result.fits:
+        assert fit.model_mask.index.tolist() == ["const", "x", "z"]
+        assert fit.model_mask.tolist() == [True, True, False]
+        assert fit.model_mask[fit.model_mask].index.tolist() == list(
+            fit.coefficients.index
+        )
+
+
+@pytest.mark.parametrize("family", ["poisson", "nb"])
+def test_per_observation_diagnostics_match_scipy_reference(family):
+    data = make_data(n_rows=120, n_groups=8, seed=31)
+    data.loc[data.index[:6], "y"] = 0
+    folds = make_folds(data, test_ids=data.index[:30])
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(CountModelCandidate("x", ("x",), family=family),),
+        folds=folds,
+        offset="exposure",
+        random_state=5,
+    )
+
+    import statsmodels.api as sm
+
+    train = data.loc[folds[0].train_index]
+    test = data.loc[folds[0].test_index]
+    design_train = sm.add_constant(train[["x"]].to_numpy())
+    design_test = sm.add_constant(test[["x"]].to_numpy())
+    y_test = test["y"].to_numpy(dtype=float)
+    if family == "poisson":
+        reference = sm.Poisson(
+            train["y"].to_numpy(),
+            design_train,
+            offset=train["exposure"].to_numpy(),
+        ).fit(disp=False, maxiter=500)
+        mu = np.exp(
+            design_test @ reference.params
+            + test["exposure"].to_numpy()
+        )
+        alpha = None
+        log_pmf = poisson.logpmf(y_test, mu)
+        variance = mu
+        zero_probability = np.exp(poisson.logpmf(0.0, mu))
+        log_ratio = np.zeros_like(y_test)
+        positive = y_test > 0
+        log_ratio[positive] = np.log(y_test[positive] / mu[positive])
+        deviance = 2.0 * (y_test * log_ratio - (y_test - mu))
+    else:
+        reference = sm.NegativeBinomial(
+            train["y"].to_numpy(),
+            design_train,
+            offset=train["exposure"].to_numpy(),
+        ).fit(disp=False, maxiter=500)
+        beta = reference.params[:-1]
+        alpha = float(reference.params[-1])
+        mu = np.exp(
+            design_test @ beta + test["exposure"].to_numpy()
+        )
+        log_pmf = nbinom.logpmf(
+            y_test,
+            1.0 / alpha,
+            1.0 / (1.0 + alpha * mu),
+        )
+        variance = mu + alpha * mu**2
+        zero_probability = np.exp(
+            nbinom.logpmf(
+                0.0,
+                1.0 / alpha,
+                1.0 / (1.0 + alpha * mu),
+            )
+        )
+        log_ratio = np.zeros_like(y_test)
+        positive = y_test > 0
+        log_ratio[positive] = np.log(y_test[positive] / mu[positive])
+        deviance = 2.0 * (
+            y_test * log_ratio
+            - (y_test + 1.0 / alpha)
+            * np.log((1.0 + alpha * y_test) / (1.0 + alpha * mu))
+        )
+    deviance = np.maximum(deviance, 0.0)
+    deviance_residual = np.sign(y_test - mu) * np.sqrt(deviance)
+    pearson_residual = (y_test - mu) / np.sqrt(variance)
+
+    diagnostics = result.diagnostics
+    assert diagnostics.index.equals(result.predictions.index)
+    assert list(diagnostics.index) == list(test.index)
+    assert list(diagnostics.columns) == [
+        "fold_id",
+        "candidate",
+        "family",
+        "observed",
+        "predicted_mean",
+        "predicted_variance",
+        "log_pmf",
+        "zero_probability",
+        "deviance_residual",
+        "pearson_residual",
+    ]
+    assert (diagnostics["fold_id"] == 0).all()
+    assert (diagnostics["candidate"] == "x").all()
+    assert (diagnostics["family"] == family).all()
+    assert np.allclose(diagnostics["observed"], y_test)
+    assert (y_test == 0).any()
+    assert np.allclose(diagnostics["predicted_mean"], mu)
+    assert np.allclose(diagnostics["predicted_variance"], variance)
+    assert np.allclose(diagnostics["log_pmf"], log_pmf)
+    assert np.allclose(result.logpmf.loc[test.index], log_pmf)
+    assert np.allclose(diagnostics["zero_probability"], zero_probability)
+    assert np.allclose(diagnostics["deviance_residual"], deviance_residual)
+    assert np.allclose(diagnostics["pearson_residual"], pearson_residual)
+    assert np.isfinite(
+        diagnostics.select_dtypes("number").to_numpy()
+    ).all()
+
+
+def test_inner_logpmf_diagnostics_match_inner_fits_and_scores():
+    data = make_data(n_rows=120, n_groups=8, seed=37)
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(
+            CountModelCandidate("x_only", ("x",)),
+            CountModelCandidate("x_and_z", ("x", "z")),
+        ),
+        groups=data["group"],
+        n_splits=3,
+        inner_splits=3,
+        random_state=19,
+    )
+
+    import statsmodels.api as sm
+
+    for fit in result.fits:
+        inner = fit.inner_logpmf
+        assert inner.index.equals(fit.train_index)
+        assert list(inner.columns) == ["x_only", "x_and_z"]
+        assert not inner.isna().any().any()
+        assert np.isfinite(inner.to_numpy()).all()
+
+        for name in ("x_only", "x_and_z"):
+            fold_means = []
+            for inner_fold in fit.inner_folds:
+                labels = fit.train_index.take(inner_fold.test_positions)
+                fold_means.append(float(inner.loc[labels, name].mean()))
+            assert result.selection_scores.loc[fit.fold_id, name] == (
+                pytest.approx(float(np.mean(fold_means)))
+            )
+
+        inner_fold = fit.inner_folds[0]
+        train_frame = data.loc[
+            fit.train_index.take(inner_fold.train_positions)
+        ]
+        test_frame = data.loc[
+            fit.train_index.take(inner_fold.test_positions)
+        ]
+        design_train = sm.add_constant(train_frame[["x"]].to_numpy())
+        design_test = sm.add_constant(test_frame[["x"]].to_numpy())
+        reference = sm.Poisson(
+            train_frame["y"].to_numpy(), design_train
+        ).fit(disp=False, maxiter=500)
+        mu = np.exp(design_test @ reference.params)
+        expected = poisson.logpmf(test_frame["y"].to_numpy(), mu)
+        assert np.allclose(
+            inner.loc[test_frame.index, "x_only"], expected
+        )
+
+
+def test_inner_logpmf_marks_failed_candidate_as_nan(monkeypatch):
+    from metacountregressor import nested_validation
+
+    data = make_data(n_rows=120, n_groups=8, seed=37)
+    real_fit = nested_validation._fit_candidate
+
+    def fail_nb(candidate, frame, y, offset):
+        if candidate.family == "nb":
+            raise nested_validation._FitFailure("forced nb failure")
+        return real_fit(candidate, frame, y, offset)
+
+    monkeypatch.setattr(nested_validation, "_fit_candidate", fail_nb)
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(
+            CountModelCandidate("x_only", ("x",)),
+            CountModelCandidate("x_nb", ("x",), family="nb"),
+        ),
+        groups=data["group"],
+        n_splits=3,
+        inner_splits=3,
+        random_state=19,
+    )
+
+    assert all(name == "x_only" for name in result.selected)
+    assert np.isneginf(result.selection_scores["x_nb"]).all()
+    assert np.isfinite(result.selection_scores["x_only"]).all()
+    for fit in result.fits:
+        assert fit.candidate.name == "x_only"
+        assert fit.inner_logpmf["x_nb"].isna().all()
+        assert fit.inner_logpmf["x_only"].notna().all()
+
+
+def test_multi_fold_diagnostics_with_generated_features():
+    data = make_data(n_rows=120, n_groups=12, seed=9)
+    result = nested_select_fit_predict(
+        data,
+        "y",
+        candidates=(
+            CountModelCandidate("with_feature", ("x", "group_mean")),
+            CountModelCandidate("x_nb", ("x",), family="nb"),
+        ),
+        n_splits=3,
+        inner_splits=3,
+        random_state=13,
+        generated={"group_mean": GroupMeanFeature()},
+    )
+
+    diagnostics = result.diagnostics
+    assert diagnostics.index.equals(result.predictions.index)
+    assert list(diagnostics.index) == list(data.index)
+    assert np.allclose(
+        diagnostics["observed"], data.loc[diagnostics.index, "y"]
+    )
+    assert np.allclose(diagnostics["predicted_mean"], result.predictions)
+    assert np.allclose(diagnostics["log_pmf"], result.logpmf)
+    assert diagnostics["zero_probability"].between(0.0, 1.0).all()
+    assert np.isfinite(
+        diagnostics.select_dtypes("number").to_numpy()
+    ).all()
+
+    for fit in result.fits:
+        fold = next(
+            item for item in result.folds if item.fold_id == fit.fold_id
+        )
+        rows = diagnostics.index[diagnostics["fold_id"] == fit.fold_id]
+        assert rows.equals(fold.test_index)
+        assert (diagnostics.loc[rows, "candidate"] == fit.candidate.name).all()
+        assert (diagnostics.loc[rows, "family"] == fit.family).all()
+        assert fit.model_mask.index.tolist() == [
+            "const",
+            "x",
+            "group_mean",
+        ]
+        assert fit.model_mask[fit.model_mask].index.tolist() == list(
+            fit.coefficients.index
+        )
