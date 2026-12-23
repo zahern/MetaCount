@@ -4900,6 +4900,60 @@ def run_lbfgs_with_trace(solver, init_params, *, label="LBFGS"):
     return run_with_oom_recovery(_run, label=label)
 
 
+
+def _boundary_projected_gradient(result, params, objective, spec, param_index,
+                                 maxiter, tol):
+    """Projected-gradient check for fits that stop at the iteration limit.
+
+    Returns ``None`` unless the optimiser hit ``maxiter`` and at least one
+    random-effect scale sits at the variance boundary (same rule as
+    :func:`random_parameter_convergence_diagnostics`: ``scale <= 1.05 *
+    floor`` or ``>= 0.95 * cap``). Otherwise returns a dict with the full
+    and projected gradient norms -- the projection drops the boundary
+    scales' components -- and ``accepted`` when the projected norm meets the
+    same ``max(10 * tol, 1)`` threshold that ``check_optimizer_convergence``
+    applies to the full gradient.
+    """
+    state = getattr(result, "state", None)
+    iter_num = getattr(state, "iter_num", None)
+    if iter_num is None or int(iter_num) < int(maxiter):
+        return None
+    try:
+        pairs = _random_mean_scale_pairs(spec, param_index)
+    except Exception:
+        return None
+    if not pairs:
+        return None
+    p = np.asarray(params, dtype=float).reshape(-1)
+    floor = max(float(getattr(spec, "variance_floor", 1e-3)), 1e-12)
+    cap = max(float(getattr(spec, "variance_cap", 50.0)), floor)
+    at_bound, labels = [], []
+    for pair in pairs:
+        scale = float(np.exp(np.clip(p[pair["scale_index"]], -12.0, 6.0)))
+        if scale <= floor * 1.05 or scale >= cap * 0.95:
+            at_bound.append(int(pair["scale_index"]))
+            labels.append(pair["label"])
+    if not at_bound:
+        return None
+    try:
+        g = np.asarray(jax.grad(objective)(jnp.asarray(p)), dtype=float)
+    except Exception:
+        return None
+    if not np.all(np.isfinite(g)):
+        return None
+    g_proj = g.copy()
+    g_proj[at_bound] = 0.0
+    threshold = max(float(tol) * 10.0, 1.0)
+    proj_norm = float(np.linalg.norm(g_proj))
+    return {
+        "boundary_parameters": labels,
+        "gradient_norm": float(np.linalg.norm(g)),
+        "projected_gradient_norm": proj_norm,
+        "threshold": threshold,
+        "accepted": bool(proj_norm <= threshold),
+    }
+
+
 def random_parameter_convergence_diagnostics(
     params,
     objective,
@@ -5408,13 +5462,28 @@ class CountModel:
                 f"non-finite log-likelihood after fit (value={final_obj!r})"
             )
 
+        check_maxiter = not getattr(self, "_use_slsqp", False)
+        self.last_boundary_projection = None
+        if check_maxiter:
+            projection = _boundary_projected_gradient(
+                result, params, self.objective, self.spec,
+                self.param_index, lbfgs_maxiter, lbfgs_tol,
+            )
+            if projection is not None and projection["accepted"]:
+                # A random SD pinned at the variance floor/cap is a boundary
+                # estimate, not an optimiser failure: its gradient component
+                # points into the barrier and cannot be reduced. The
+                # iteration-limit rule is applied to the projected (KKT)
+                # gradient instead; diagnostics still flag the boundary.
+                check_maxiter = False
+            self.last_boundary_projection = projection
         check_optimizer_convergence(
             result,
             maxiter=lbfgs_maxiter,
             tol=lbfgs_tol,
             context="fit",
             subject="optimizer",
-            check_maxiter=not getattr(self, "_use_slsqp", False),
+            check_maxiter=check_maxiter,
         )
 
         try:
