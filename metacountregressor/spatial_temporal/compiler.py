@@ -105,6 +105,7 @@ __all__ = [
     "CompiledDesign",
     "CompiledOffset",
     "RankDeficiencyError",
+    "SchemaMismatchError",
     "SpatialTemporalCompiler",
     "UnseenCategoryError",
     "compile_design",
@@ -157,6 +158,10 @@ class RankDeficiencyError(SpecificationError):
 
 class UnseenCategoryError(SpecificationError):
     """A categorical level at transform time was not seen when fitting."""
+
+
+class SchemaMismatchError(SpecificationError):
+    """Rows, a reloaded state or a specification do not match the fitted schema."""
 
 
 # ----------------------------------------------------------------------
@@ -293,6 +298,54 @@ def _json_default(value: Any) -> Any:
     return str(value)
 
 
+def _encode_level(value: Any) -> Any:
+    """JSON-safe level value (numpy scalars -> Python scalars)."""
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    return value
+
+
+def _typed_level(value: Any) -> dict:
+    """Level with its type, so JSON round-trips keep 1 != 1.0 != '1'."""
+    value = _encode_level(value)
+    if isinstance(value, bool):
+        return {"type": "bool", "value": value}
+    if isinstance(value, int):
+        return {"type": "int", "value": value}
+    if isinstance(value, float):
+        return {"type": "float", "value": value}
+    if isinstance(value, str):
+        return {"type": "str", "value": value}
+    raise SpecificationError(
+        f"categorical level {value!r} of type {type(value).__name__} cannot be "
+        "serialised; use str, int, float or bool levels")
+
+
+def _untyped_level(payload: Mapping[str, Any]) -> Any:
+    kind, value = payload.get("type"), payload.get("value")
+    caster = {"bool": bool, "int": int, "float": float, "str": str}.get(kind)
+    if caster is None:
+        raise SchemaMismatchError(f"unknown serialised level type {kind!r}")
+    return caster(value)
+
+
+def _jsonable(value: Any) -> Any:
+    """Recursively convert to plain JSON types (tuples -> lists, numpy -> Python)."""
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, (np.generic,)):
+        return _encode_level(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _canonical_hash(payload: Any) -> str:
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"),
                       default=_json_default)
@@ -337,6 +390,14 @@ class SpatialTemporalCompiler:
         ``"reference"`` (all of that term's indicators are zero, i.e. the row
         is coded at the reference level; requires a reference level).
     rank_tol : relative singular-value tolerance for the rank test.
+    unseen_unit_policy : like ``unseen_policy`` but for the unit (segment)
+        identifier when it is a categorical fixed effect; defaults to
+        ``unseen_policy``.
+    impute : missing numeric fixed effects: ``"none"`` (error, default),
+        ``"mean"`` or ``"median"`` -- the value is learned by :meth:`fit` on
+        training rows and reused unchanged for every later transform.
+    scale_numeric : standardise numeric fixed effects with the training mean
+        and SD (fitted once; recorded in the schema).
     missing_event_metadata : an event covariate missing for a scheduled event:
         ``"error"`` (default) or ``"zero"`` (that event contributes 0 to the
         covariate's event term; recorded in diagnostics). A missing event start
@@ -345,7 +406,9 @@ class SpatialTemporalCompiler:
 
     def __init__(self, spec: SpatialTemporalSpec, *, rank_policy: str = "error",
                  unseen_policy: str = "error", rank_tol: float = 1e-10,
-                 missing_event_metadata: str = "error"):
+                 missing_event_metadata: str = "error",
+                 unseen_unit_policy: Optional[str] = None,
+                 impute: str = "none", scale_numeric: bool = False):
         if not isinstance(spec, SpatialTemporalSpec):
             raise SpecificationError(
                 f"spec must be a SpatialTemporalSpec; got {type(spec).__name__}")
@@ -366,6 +429,17 @@ class SpatialTemporalCompiler:
             raise UnsupportedCapabilityError(
                 "the spatial-temporal compiler does not compile: " + ", ".join(missing))
         self.missing_event_metadata = missing_event_metadata
+        unseen_unit_policy = unseen_policy if unseen_unit_policy is None else unseen_unit_policy
+        if unseen_unit_policy not in _UNSEEN_POLICIES:
+            raise SpecificationError(f"unseen_unit_policy must be one of {_UNSEEN_POLICIES}")
+        if impute not in ("none", "mean", "median"):
+            raise SpecificationError("impute must be 'none', 'mean' or 'median'")
+        self.unseen_unit_policy = unseen_unit_policy
+        self.impute = impute
+        self.scale_numeric = bool(scale_numeric)
+        self.impute_values_: dict = {}
+        self.scaling_: dict = {}
+        self.columns_ = None
         self.spec = spec
         self.rank_policy = rank_policy
         self.unseen_policy = unseen_policy
@@ -430,50 +504,219 @@ class SpatialTemporalCompiler:
                     "term's main effect would otherwise be aliased)")
 
     # -- frame preparation -------------------------------------------------
-    def _prepare(self, frame: pd.DataFrame) -> pd.DataFrame:
+    def _prepare(self, frame: pd.DataFrame, *, training: bool) -> pd.DataFrame:
         if not isinstance(frame, pd.DataFrame):
             raise SpecificationError("frame must be a pandas DataFrame")
-        self.spec.validate(frame)            # required columns present
+        # Training rows get the specification's full data validation (e.g.
+        # reference levels must be identifiable). Prediction rows -- possibly a
+        # single deployment row -- only need the required columns.
+        if training:
+            self.spec.validate(frame)
+        else:
+            self.spec.validate(columns=list(frame.columns))
         sp, tp = self.spec.spatial, self.spec.temporal
         unit, tcol = sp.unit_col, tp.time_col
         work = frame.copy()
         work["__row_index__"] = list(frame.index)
+        raw = pd.to_datetime(work[tcol])
         work["__wall__"] = _local_wall_clock(work[tcol], tp.time_zone, f"{tcol!r}").values
+        # Identity/order use the absolute instant when it is known (aware
+        # input), so the repeated wall-clock hour at a DST fall-back is not a
+        # false duplicate; naive input is already local wall-clock time.
+        if getattr(raw.dt, "tz", None) is not None:
+            work["__abs__"] = raw.dt.tz_convert("UTC").dt.tz_localize(None).values
+        else:
+            work["__abs__"] = work["__wall__"].values
         if work[unit].isna().any():
             raise SpecificationError(f"{unit!r} has missing unit identifiers")
-        dup = work.duplicated(subset=[unit, "__wall__"], keep=False)
+        dup = work.duplicated(subset=[unit, "__abs__"], keep=False)
         if dup.any():
             raise SpecificationError(
                 f"duplicate ({unit!r}, {tcol!r}) keys in {int(dup.sum())} row(s); "
                 "rows must be unique per unit and time")
+        abs_ns = pd.DatetimeIndex(work["__abs__"]).as_unit("ns").asi8
         order = sorted(range(len(work)),
-                       key=lambda i: (_level_sort_key(work[unit].iloc[i]),
-                                      work["__wall__"].iloc[i].value))
+                       key=lambda i: (_level_sort_key(work[unit].iloc[i]), int(abs_ns[i])))
         return work.iloc[order].reset_index(drop=True)
 
     # -- fit / transform ----------------------------------------------------
     def fit(self, frame: pd.DataFrame) -> "SpatialTemporalCompiler":
-        """Learn spatial categorical vocabularies (sorted, type-stable)."""
-        work = self._prepare(frame)
+        """Fit every data-dependent part of the feature mapping on ``frame``.
+
+        Learns spatial categorical vocabularies, optional numeric imputation
+        and scaling values, builds the training design, applies the rank
+        policy, and freezes the resulting column list and schema. Nothing is
+        re-learned by :meth:`transform`.
+        """
+        work = self._prepare(frame, training=True)
+        sp = self.spec.spatial
         vocab = {}
-        for term in self.spec.spatial.categorical_terms:
+        for term in sp.categorical_terms:
             col = work[term]
             if col.isna().any():
                 raise SpecificationError(f"categorical term {term!r} has missing values")
             levels = sorted(set(col.tolist()), key=_level_sort_key)
-            ref = self.spec.spatial.reference_levels.get(term)
+            ref = sp.reference_levels.get(term)
             if ref is not None and ref not in levels:
                 raise SpecificationError(
                     f"reference level {ref!r} for {term!r} does not occur in the data")
             vocab[term] = tuple(levels)
+        impute, scaling = {}, {}
+        for term in sp.fixed_effects:
+            if term in sp.categorical_terms:
+                continue
+            x = pd.to_numeric(work[term], errors="coerce").to_numpy(dtype=float)
+            ok = np.isfinite(x)
+            if self.impute != "none":
+                if not ok.any():
+                    raise SpecificationError(f"cannot impute {term!r}: no observed values")
+                impute[term] = float(np.mean(x[ok]) if self.impute == "mean"
+                                     else np.median(x[ok]))
+                x = np.where(ok, x, impute[term])
+            elif not ok.all():
+                raise SpecificationError(
+                    f"fixed effect {term!r} has {int((~ok).sum())} missing or non-numeric "
+                    "value(s); clean them or set impute='mean'|'median'")
+            if self.scale_numeric:
+                sd = float(np.std(x, ddof=1)) if len(x) > 1 else 0.0
+                scaling[term] = (float(np.mean(x)), sd if sd > 0 else 1.0)
         self.vocabulary_ = vocab
+        self.impute_values_ = impute
+        self.scaling_ = scaling
+
+        blocks, cols, info, groups, event_diag = self._build(work)
+        X = np.hstack(blocks) if blocks else np.zeros((len(work), 0))
+        diagnostics = self._rank_diagnostics(X, cols)
+        dropped: list = []
+        if diagnostics["aliased_columns"]:
+            msg = ("design is rank deficient (rank %d < %d columns); aliased: %s"
+                   % (diagnostics["rank"], len(cols),
+                      ", ".join(diagnostics["aliased_columns"])))
+            if self.rank_policy == "error":
+                raise RankDeficiencyError(msg)
+            if self.rank_policy == "warn":
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            else:
+                dropped = list(diagnostics["aliased_columns"])
+                keep = [i for i, c in enumerate(cols) if c not in set(dropped)]
+                diagnostics = dict(diagnostics, dropped_columns=tuple(dropped),
+                                   rank_after_drop=self._rank_diagnostics(
+                                       X[:, keep], [cols[i] for i in keep])["rank"])
+        if event_diag:
+            diagnostics = dict(diagnostics, events=event_diag)
+        kept = [c for c in cols if c not in set(dropped)]
+        self.columns_ = tuple(kept)
+        self.dropped_columns_ = tuple(dropped)
+        self.fit_diagnostics_ = MappingProxyType(dict(diagnostics, rank_policy_applied=True))
+        self.schema_ = self._make_schema(kept, info, groups)
+        self.schema_fingerprint_ = _canonical_hash(self.schema_)
         return self
 
-    def transform(self, frame: pd.DataFrame) -> CompiledDesign:
-        """Compile ``frame`` with the fitted vocabulary (no refitting)."""
-        if self.vocabulary_ is None:
+    def transform(self, frame: pd.DataFrame, *, _diagnostics=None) -> CompiledDesign:
+        """Apply the fitted mapping to ``frame`` (training, held-out or
+        deployment rows) without re-fitting anything.
+
+        The returned design has exactly the fitted columns, in the fitted
+        order, and the fitted schema. Rank diagnostics on these rows are
+        reported for information; the rank policy is a fit-time decision.
+        """
+        if self.vocabulary_ is None or getattr(self, "columns_", None) is None:
             raise SpecificationError("compiler is not fitted; call fit() or compile()")
-        work = self._prepare(frame)
+        work = self._prepare(frame, training=False)
+        blocks, cols, info, groups, event_diag = self._build(work)
+        index = {c: i for i, c in enumerate(cols)}
+        missing = [c for c in self.columns_ if c not in index]
+        if missing:
+            raise SchemaMismatchError(
+                "rows do not reproduce the fitted feature schema; missing: "
+                + ", ".join(missing))
+        for c in self.columns_:
+            if _jsonable(info[c]) != self.schema_["column_info"][c]:
+                raise SchemaMismatchError(f"column definition changed for {c!r}")
+        n = len(work)
+        X = (np.hstack([blocks[index[c]] for c in self.columns_]) if self.columns_
+             else np.zeros((n, 0)))
+        X = np.ascontiguousarray(X, dtype=float)
+        X.setflags(write=False)
+        if _diagnostics is not None:
+            diagnostics = dict(_diagnostics)
+        else:
+            diagnostics = dict(self._rank_diagnostics(X, list(self.columns_)),
+                               rank_policy_applied=False,
+                               dropped_columns=self.dropped_columns_)
+            if event_diag:
+                diagnostics["events"] = event_diag
+
+        exposure = offset = None
+        if self.spec.exposure_col is not None:
+            ev = pd.to_numeric(work[self.spec.exposure_col], errors="coerce").to_numpy(float)
+            if not np.isfinite(ev).all():
+                raise SpecificationError(f"exposure {self.spec.exposure_col!r} has non-finite values")
+            if self.spec.exposure_transform == "log":
+                if (ev <= 0).any():
+                    raise SpecificationError(
+                        f"log exposure {self.spec.exposure_col!r} must be strictly positive")
+                exposure = CompiledOffset("log_exposure", self.spec.exposure_col, ev)
+            else:
+                exposure = CompiledOffset("identity_exposure", self.spec.exposure_col, ev)
+        if self.spec.offset_col is not None:
+            ov = pd.to_numeric(work[self.spec.offset_col], errors="coerce").to_numpy(float)
+            if not np.isfinite(ov).all():
+                raise SpecificationError(f"offset {self.spec.offset_col!r} has non-finite values")
+            offset = CompiledOffset("identity_offset", self.spec.offset_col, ov)
+
+        sp, tp = self.spec.spatial, self.spec.temporal
+        # identity columns keep their original dtypes (e.g. tz-aware times)
+        id_cols = [sp.unit_col, tp.time_col]
+        if self.spec.event is not None:
+            id_cols.append(self.spec.event.event_id_col)
+        keys = work[id_cols].copy()
+        kept_groups = {g: tuple(c for c in v if c in set(self.columns_))
+                       for g, v in groups.items()}
+        return CompiledDesign(
+            X=X, columns=self.columns_,
+            groups=MappingProxyType({g: v for g, v in kept_groups.items() if v}),
+            column_info=MappingProxyType({c: MappingProxyType(info[c]) for c in self.columns_}),
+            keys=keys, row_index=tuple(work["__row_index__"].tolist()),
+            exposure=exposure, offset=offset,
+            dependence=MappingProxyType(self._dependence()),
+            diagnostics=MappingProxyType(diagnostics),
+            spec_fingerprint=self.spec.fingerprint(),
+            schema=MappingProxyType(self.schema_),
+            schema_fingerprint=self.schema_fingerprint_,
+        )
+
+    def _dependence(self) -> dict:
+        sp = self.spec.spatial
+        dependence = dict(self.spec.stochastic_dependence_metadata)
+        dependence["adjacency_ref"] = sp.adjacency_ref
+        dependence["coordinates"] = tuple(sp.coordinates)
+        dependence["compiled_as_columns"] = False
+        return dependence
+
+    def _make_schema(self, cols, info, groups) -> dict:
+        exp = self.spec.exposure_col
+        return _jsonable({
+            "version": COMPILER_SCHEMA_VERSION,
+            "spec_fingerprint": self.spec.fingerprint(),
+            "columns": list(cols),
+            "column_info": {c: info[c] for c in cols},
+            "groups": {g: [c for c in v if c in set(cols)] for g, v in groups.items()
+                       if any(c in set(cols) for c in v)},
+            "vocabulary": {k: [_encode_level(x) for x in v] for k, v in self.vocabulary_.items()},
+            "impute_values": dict(self.impute_values_),
+            "scaling": {k: list(v) for k, v in self.scaling_.items()},
+            "exposure": None if exp is None else {
+                "kind": "log_exposure" if self.spec.exposure_transform == "log"
+                else "identity_exposure", "source": exp},
+            "offset": None if self.spec.offset_col is None else {
+                "kind": "identity_offset", "source": self.spec.offset_col},
+            "dependence": self._dependence(),
+            "dropped_columns": list(self.dropped_columns_) if hasattr(self, "dropped_columns_") else [],
+        })
+
+    def _build(self, work: pd.DataFrame):
+        """All candidate columns for ``work`` with the fitted state."""
         blocks, cols, info = [], [], {}
         groups: dict[str, list] = {}
 
@@ -505,18 +748,23 @@ class SpatialTemporalCompiler:
         if sp.include_intercept:
             add("intercept", np.ones(n), "intercept", source=None, kind="intercept")
 
-        # spatial fixed effects, in spec order
         for term in sp.fixed_effects:
             if term in sp.categorical_terms:
                 levels = self.vocabulary_[term]
                 ref = refs.get(term)
                 vals = work[term].tolist()
+                if any(pd.isna(v) for v in vals):
+                    raise SpecificationError(f"categorical term {term!r} has missing values")
                 unseen = sorted({v for v in vals if v not in set(levels)}, key=_level_sort_key)
                 if unseen:
-                    if self.unseen_policy == "error" or ref is None:
+                    policy = (self.unseen_unit_policy if term == sp.unit_col
+                              else self.unseen_policy)
+                    if policy == "error" or ref is None:
+                        kind = "segment(s)" if term == sp.unit_col else "level(s)"
                         raise UnseenCategoryError(
-                            f"{term!r} has level(s) not seen when fitting: "
-                            + ", ".join(repr(u) for u in unseen))
+                            f"{term!r} has {kind} not seen when fitting: "
+                            + ", ".join(repr(u) for u in unseen)
+                            + ("" if ref is not None else " (no reference level to map to)"))
                 keep = [lv for lv in levels if not (ref is not None and lv == ref)]
                 if ref is None and term != first_cat:      # defensive; validated
                     raise SpecificationError(f"{term!r} needs a reference level")
@@ -524,17 +772,24 @@ class SpatialTemporalCompiler:
                 for lv in keep:
                     add(f"spatial:{term}[{_level_token(lv)}]", (arr == lv).astype(float),
                         f"spatial:{term}", source=term, kind="categorical",
-                        level=_json_default(lv) if not isinstance(lv, str) else lv,
-                        reference=_json_default(ref) if ref is not None and not isinstance(ref, str) else ref)
+                        level=_encode_level(lv),
+                        reference=None if ref is None else _encode_level(ref))
             else:
                 x = pd.to_numeric(work[term], errors="coerce").to_numpy(dtype=float)
-                if not np.isfinite(x).all():
-                    raise SpecificationError(
-                        f"fixed effect {term!r} has {int((~np.isfinite(x)).sum())} "
-                        "missing or non-numeric value(s)")
-                add(f"spatial:{term}", x, "spatial:numeric", source=term, kind="numeric")
+                bad = ~np.isfinite(x)
+                if bad.any():
+                    if term not in self.impute_values_:
+                        raise SpecificationError(
+                            f"fixed effect {term!r} has {int(bad.sum())} missing or "
+                            "non-numeric value(s); clean them or fit with impute=")
+                    x = np.where(bad, self.impute_values_[term], x)
+                meta = {}
+                if term in self.scaling_:
+                    mu, sd = self.scaling_[term]
+                    x = (x - mu) / sd
+                    meta = {"scaled": True}
+                add(f"spatial:{term}", x, "spatial:numeric", source=term, kind="numeric", **meta)
 
-        # temporal terms on the local wall clock
         wall = pd.DatetimeIndex(work["__wall__"])
         origin = _origin_wall_clock(tp.reference_origin, tp.time_zone)
         t = (wall - origin).total_seconds().to_numpy(dtype=float) / _TIME_UNIT_SECONDS[tp.time_unit]
@@ -569,7 +824,6 @@ class SpatialTemporalCompiler:
                         kind="harmonic", period=float(h.period), order=k, part=part,
                         time_unit=tp.time_unit)
 
-        # term name -> compiled columns, for interaction expansion
         term_cols: dict[str, list] = {}
         for c in cols:
             meta = info[c]
@@ -598,90 +852,14 @@ class SpatialTemporalCompiler:
                 raise SpecificationError(
                     f"interaction {it.name!r} has no compiled columns for "
                     f"{s_term if not s_cols else o_term!r}")
-            for a in s_cols:
-                for b in o_cols:
-                    nm = add(f"{a}__x__{b}", values[a] * values[b],
-                             f"interaction:{it.name}", source=(a, b),
-                             kind="interaction", terms=(s_term, o_term))
+            for a_ in s_cols:
+                for b_ in o_cols:
+                    nm = add(f"{a_}__x__{b_}", values[a_] * values[b_],
+                             f"interaction:{it.name}", source=[a_, b_],
+                             kind="interaction", terms=[s_term, o_term])
                     values[nm] = blocks[-1][:, 0]
-
-        X = np.hstack(blocks) if blocks else np.zeros((n, 0))
-        diagnostics = self._rank_diagnostics(X, cols)
-        if event_diag:
-            diagnostics = dict(diagnostics, events=event_diag)
-        if diagnostics["aliased_columns"]:
-            msg = ("design is rank deficient (rank %d < %d columns); aliased: %s"
-                   % (diagnostics["rank"], len(cols),
-                      ", ".join(diagnostics["aliased_columns"])))
-            if self.rank_policy == "error":
-                raise RankDeficiencyError(msg)
-            if self.rank_policy == "warn":
-                warnings.warn(msg, RuntimeWarning, stacklevel=2)
-            else:
-                keep_idx = [i for i, c in enumerate(cols)
-                            if c not in set(diagnostics["aliased_columns"])]
-                X = X[:, keep_idx]
-                dropped = [c for c in cols if c in set(diagnostics["aliased_columns"])]
-                cols = [cols[i] for i in keep_idx]
-                for c in dropped:
-                    info.pop(c)
-                groups = {g: [c for c in v if c not in set(dropped)] for g, v in groups.items()}
-                groups = {g: v for g, v in groups.items() if v}
-                diagnostics = dict(diagnostics, dropped_columns=tuple(dropped),
-                                   rank_after_drop=self._rank_diagnostics(X, cols)["rank"])
-        X = np.ascontiguousarray(X, dtype=float)
-        X.setflags(write=False)
-
-        exposure = offset = None
-        if self.spec.exposure_col is not None:
-            ev = pd.to_numeric(work[self.spec.exposure_col], errors="coerce").to_numpy(float)
-            if not np.isfinite(ev).all():
-                raise SpecificationError(f"exposure {self.spec.exposure_col!r} has non-finite values")
-            if self.spec.exposure_transform == "log":
-                if (ev <= 0).any():
-                    raise SpecificationError(
-                        f"log exposure {self.spec.exposure_col!r} must be strictly positive")
-                exposure = CompiledOffset("log_exposure", self.spec.exposure_col, ev)
-            else:
-                exposure = CompiledOffset("identity_exposure", self.spec.exposure_col, ev)
-        if self.spec.offset_col is not None:
-            ov = pd.to_numeric(work[self.spec.offset_col], errors="coerce").to_numpy(float)
-            if not np.isfinite(ov).all():
-                raise SpecificationError(f"offset {self.spec.offset_col!r} has non-finite values")
-            offset = CompiledOffset("identity_offset", self.spec.offset_col, ov)
-
-        dependence = dict(self.spec.stochastic_dependence_metadata)
-        dependence["adjacency_ref"] = sp.adjacency_ref
-        dependence["coordinates"] = tuple(sp.coordinates)
-        dependence["compiled_as_columns"] = False
-
-        schema = {
-            "version": COMPILER_SCHEMA_VERSION,
-            "spec_fingerprint": self.spec.fingerprint(),
-            "columns": list(cols),
-            "column_info": {c: info[c] for c in cols},
-            "groups": {g: list(v) for g, v in groups.items()},
-            "vocabulary": {k: [_json_default(x) if not isinstance(x, str) else x for x in v]
-                           for k, v in self.vocabulary_.items()},
-            "exposure": None if exposure is None else {"kind": exposure.kind, "source": exposure.source_col},
-            "offset": None if offset is None else {"kind": offset.kind, "source": offset.source_col},
-            "dependence": {k: (list(v) if isinstance(v, tuple) else v) for k, v in dependence.items()},
-            "dropped_columns": list(diagnostics.get("dropped_columns", ())),
-        }
-        keys = work[[sp.unit_col]].copy()
-        keys[tp.time_col] = work[tp.time_col].values
-        return CompiledDesign(
-            X=X, columns=tuple(cols),
-            groups=MappingProxyType({g: tuple(v) for g, v in groups.items()}),
-            column_info=MappingProxyType({c: MappingProxyType(info[c]) for c in cols}),
-            keys=keys, row_index=tuple(work["__row_index__"].tolist()),
-            exposure=exposure, offset=offset,
-            dependence=MappingProxyType(dependence),
-            diagnostics=MappingProxyType(diagnostics),
-            spec_fingerprint=self.spec.fingerprint(),
-            schema=MappingProxyType(schema),
-            schema_fingerprint=_canonical_hash(schema),
-        )
+        info = {c: _jsonable(m) for c, m in info.items()}
+        return blocks, cols, info, groups, event_diag
 
     # -- events -------------------------------------------------------------
     def _event_schedule(self, work: pd.DataFrame) -> pd.DataFrame:
@@ -809,9 +987,122 @@ class SpatialTemporalCompiler:
                 "rows_in_any_window": int((n_in > 0).sum()),
                 "missing_event_metadata": missing_meta}
 
+    # -- serialization ------------------------------------------------------
+    STATE_FORMAT = "metacountregressor.spatial_temporal.fitted_compiler"
+    STATE_VERSION = 1
+
+    def _options(self) -> dict:
+        return {
+            "rank_policy": self.rank_policy,
+            "unseen_policy": self.unseen_policy,
+            "unseen_unit_policy": self.unseen_unit_policy,
+            "rank_tol": self.rank_tol,
+            "missing_event_metadata": self.missing_event_metadata,
+            "impute": self.impute,
+            "scale_numeric": self.scale_numeric,
+        }
+
+    def _fitted_payload(self) -> dict:
+        return {
+            "vocabulary": {k: [_typed_level(x) for x in v] for k, v in self.vocabulary_.items()},
+            "impute_values": dict(self.impute_values_),
+            "scaling": {k: list(v) for k, v in self.scaling_.items()},
+            "columns": list(self.columns_),
+            "dropped_columns": list(self.dropped_columns_),
+        }
+
+    @property
+    def effective_spec_fingerprint(self) -> str:
+        """Fingerprint of the complete fitted feature mapping (spec, options and
+        fitted state), computed with the package's search-cache contract
+        (:func:`metacountregressor.search_fingerprint.spec_fingerprint`), so it
+        can key the same caches as decoded model specifications."""
+        self._require_fitted()
+        from ..search_fingerprint import spec_fingerprint
+        return spec_fingerprint({"spatial_temporal_spec": self.spec.to_dict(),
+                                 "compiler_options": self._options(),
+                                 "fitted": self._fitted_payload()})
+
+    def _require_fitted(self) -> None:
+        if self.vocabulary_ is None or self.columns_ is None:
+            raise SpecificationError("compiler is not fitted; call fit() or compile()")
+
+    def to_dict(self) -> dict:
+        """Versioned, JSON-compatible fitted state.
+
+        Contains only data -- the serialised specification, options, fitted
+        vocabulary/imputation/scaling values, the frozen column list and the
+        feature schema with its fingerprint -- never executable callables.
+        """
+        self._require_fitted()
+        try:
+            from .._version import __version__ as pkg_version
+        except Exception:  # pragma: no cover
+            pkg_version = None
+        state = {
+            "format": self.STATE_FORMAT,
+            "format_version": self.STATE_VERSION,
+            "package_version": pkg_version,
+            "spec": _jsonable(self.spec.to_dict()),
+            "spec_fingerprint": self.spec.fingerprint(),
+            "options": self._options(),
+            "fitted": self._fitted_payload(),
+            "schema": self.schema_,
+            "schema_fingerprint": self.schema_fingerprint_,
+            "effective_spec_fingerprint": self.effective_spec_fingerprint,
+        }
+        json.dumps(state, allow_nan=False)        # fail loudly if not pure JSON
+        return state
+
+    def to_json(self, **kwargs) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, allow_nan=False, **kwargs)
+
+    @classmethod
+    def from_dict(cls, state: Mapping[str, Any]) -> "SpatialTemporalCompiler":
+        """Rebuild a fitted compiler; verifies format, version and integrity."""
+        if not isinstance(state, Mapping):
+            raise SchemaMismatchError("fitted state must be a mapping")
+        if state.get("format") != cls.STATE_FORMAT:
+            raise SchemaMismatchError(
+                f"not a fitted spatial-temporal compiler state (format={state.get('format')!r})")
+        if state.get("format_version") != cls.STATE_VERSION:
+            raise SchemaMismatchError(
+                f"unsupported state format_version {state.get('format_version')!r}; "
+                f"this release reads version {cls.STATE_VERSION}")
+        spec = SpatialTemporalSpec.from_dict(state["spec"])
+        if spec.fingerprint() != state.get("spec_fingerprint"):
+            raise SchemaMismatchError(
+                "specification does not match its stored fingerprint (edited or "
+                "produced by an incompatible specification version)")
+        schema = state.get("schema")
+        if _canonical_hash(schema) != state.get("schema_fingerprint"):
+            raise SchemaMismatchError("feature schema does not match its stored fingerprint")
+        comp = cls(spec, **dict(state["options"]))
+        fitted = state["fitted"]
+        comp.vocabulary_ = {k: tuple(_untyped_level(x) for x in v)
+                            for k, v in fitted["vocabulary"].items()}
+        comp.impute_values_ = {k: float(v) for k, v in fitted["impute_values"].items()}
+        comp.scaling_ = {k: (float(v[0]), float(v[1])) for k, v in fitted["scaling"].items()}
+        comp.columns_ = tuple(fitted["columns"])
+        comp.dropped_columns_ = tuple(fitted["dropped_columns"])
+        comp.schema_ = dict(schema)
+        comp.schema_fingerprint_ = state["schema_fingerprint"]
+        comp.fit_diagnostics_ = MappingProxyType({})
+        if list(comp.columns_) != list(schema["columns"]):
+            raise SchemaMismatchError("fitted columns disagree with the stored schema")
+        expected = state.get("effective_spec_fingerprint")
+        if expected is not None and comp.effective_spec_fingerprint != expected:
+            raise SchemaMismatchError("effective-spec fingerprint mismatch after reload")
+        return comp
+
+    @classmethod
+    def from_json(cls, text: str) -> "SpatialTemporalCompiler":
+        return cls.from_dict(json.loads(text))
+
     def compile(self, frame: pd.DataFrame) -> CompiledDesign:
-        """``fit(frame).transform(frame)``."""
-        return self.fit(frame).transform(frame)
+        """``fit(frame).transform(frame)``, reporting the fit-time diagnostics."""
+        self.fit(frame)
+        return self.transform(frame, _diagnostics=self.fit_diagnostics_)
 
     # -- diagnostics ----------------------------------------------------------
     def _rank_diagnostics(self, X: np.ndarray, cols: Sequence[str]) -> dict:

@@ -310,11 +310,14 @@ def test_unseen_category_policy():
     comp = SpatialTemporalCompiler(spec).fit(train)
     with pytest.raises(UnseenCategoryError, match="motorway"):
         comp.transform(new)
-    lenient = SpatialTemporalCompiler(spec, unseen_policy="reference",
-                                      rank_policy="warn").fit(train)
-    # recoding seg2 (the only 'loc' unit) to the reference empties road[loc]
-    with pytest.warns(RuntimeWarning, match="spatial:road\\[loc\\]"):
-        d = lenient.transform(new)
+    lenient = SpatialTemporalCompiler(spec, unseen_policy="reference").fit(train)
+    # Recoding seg2 (the only 'loc' unit) to the reference empties road[loc]
+    # in these rows. That is reported, but the fit-time column set is kept:
+    # the rank policy is never re-applied to prediction rows.
+    d = lenient.transform(new)
+    assert d.columns == lenient.columns_
+    assert "spatial:road[loc]" in d.diagnostics["aliased_columns"]
+    assert d.diagnostics["rank_policy_applied"] is False
     X = d.to_frame()
     rows = d.keys["unit_id"].to_numpy() == "seg2"
     road_cols = [c for c in d.columns if c.startswith("spatial:road")]
