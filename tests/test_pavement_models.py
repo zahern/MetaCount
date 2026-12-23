@@ -265,3 +265,59 @@ def test_pavement_objective_uses_composite_bic():
     key = tuple(vector.tolist())
     assert mo._aux[key]["bic_composite"] == pytest.approx(100.0)
     assert mo._aux[key]["bic_regression"] == pytest.approx(60.0)
+
+def test_holdout_ols_and_temporal_use_same_response_scale():
+    train = pd.DataFrame({
+        "sample_id": [1, 1, 1],
+        "psi": [2.5, 3.0, 3.5],
+        "age": [1.0, 2.0, 3.0],
+        "aadt": [1.0, 2.0, 3.0],
+    })
+    test = pd.DataFrame({
+        "sample_id": [1, 1, 1],
+        "psi": [4.0, 4.5, 5.0],
+        "age": [4.0, 5.0, 6.0],
+        "aadt": [4.0, 5.0, 6.0],
+    })
+    membership = np.zeros(1, dtype=int)
+    mo = PavementMultiObjectiveEvaluator(
+        df=train, id_col="sample_id", psi_col="psi",
+        cont_vars=["aadt"], cat_vars=[], membership=membership,
+        constraints=Constraints(), test_df=test,
+        enable_temporal=True,
+    )
+    st = {
+        "K": 1, "membership": membership,
+        "var_mask": np.array([[True]]),
+        "form": np.array([1]), "lam": np.ones((1, 1)),
+        "shape": [None], "R": 4, "theta": [[2.5]],
+        "markov_on": [False], "hazard_on": [False],
+        "hazard_family": "weibull", "gp_tree": None,
+        "temporal_models": ["ols"],
+    }
+    res_ols = EvalResult(0.0, 0.0, 0.0, 0.0, fits={0: {}})
+    assert mo._holdout_logrmse(st, res_ols) == pytest.approx(0.0, abs=1e-10)
+
+    st_ar1 = dict(st, temporal_models=["ar1"])
+    fit = {"coefficients": np.array([2.0, 0.5]), "rho_ar1": 0.0}
+    res_ar1 = EvalResult(0.0, 0.0, 0.0, 0.0, fits={0: {}},
+                         temporal={0: {"fit": fit}})
+    assert mo._holdout_logrmse(st_ar1, res_ar1) == pytest.approx(0.0, abs=1e-10)
+
+
+def test_fit_hazard_accepts_gp_and_frailty():
+    rng = np.random.default_rng(4)
+    n = 80
+    Xc = np.column_stack([rng.uniform(1.0, 5.0, n),
+                          rng.uniform(1.0, 5.0, n)])
+    t = rng.uniform(1.0, 10.0, n)
+    event = rng.integers(0, 2, n)
+    groups = np.repeat(np.arange(8), 10)
+    fit = ph.fit_hazard(
+        Xc, ["aadt", "age"], 11, np.ones(2), t, event,
+        family="weibull",
+        gp_callable=lambda X, _names: X[:, :1],
+        group_ids=groups, frailty=True,
+    )
+    assert fit["beta"].shape == (1,)
+    assert fit["frailty_theta"] is not None
