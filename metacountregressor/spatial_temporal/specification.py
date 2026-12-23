@@ -54,6 +54,9 @@ __all__ = [
     "TEMPORAL_TREND",
     "TEMPORAL_CYCLIC",
     "TEMPORAL_HARMONICS",
+    "TEMPORAL_POLYNOMIAL",
+    "TEMPORAL_PIECEWISE",
+    "TEMPORAL_SPLINES",
     "EVENT_WINDOWS",
     "EVENT_RELATIVE_TIME",
     "EVENT_COVARIATES",
@@ -82,6 +85,9 @@ SPATIAL_FIXED_EFFECTS = "spatial_fixed_effects"
 TEMPORAL_TREND = "temporal_trend"
 TEMPORAL_CYCLIC = "temporal_cyclic"
 TEMPORAL_HARMONICS = "temporal_harmonics"
+TEMPORAL_POLYNOMIAL = "temporal_polynomial"
+TEMPORAL_PIECEWISE = "temporal_piecewise"
+TEMPORAL_SPLINES = "temporal_splines"
 EVENT_WINDOWS = "event_windows"
 EVENT_RELATIVE_TIME = "event_relative_time"
 EVENT_COVARIATES = "event_covariates"
@@ -569,6 +575,38 @@ def _normalise_harmonics(value: Any) -> tuple["HarmonicTerm", ...]:
     return tuple(sorted(result, key=lambda term: (term.period, term.order)))
 
 
+def _normalise_knots(value: Any, field_name: str) -> tuple[float, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)):
+        raise SpecificationError(
+            f"{field_name} must be a sequence of finite numeric knots"
+        )
+    try:
+        items = list(value)
+    except TypeError as exc:
+        raise SpecificationError(
+            f"{field_name} must be a sequence of finite numeric knots"
+        ) from exc
+    knots: list[float] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise SpecificationError(
+                f"{field_name} knots must be finite numbers; got {item!r}"
+            )
+        number = float(item)
+        if not math.isfinite(number):
+            raise SpecificationError(
+                f"{field_name} knots must be finite; got {item!r}"
+            )
+        knots.append(number)
+    if len(set(knots)) != len(knots):
+        raise SpecificationError(f"{field_name} contains duplicate knots")
+    if knots != sorted(knots):
+        raise SpecificationError(f"{field_name} must be sorted in ascending order")
+    return tuple(knots)
+
+
 def _normalise_bool(value: Any, field_name: str) -> bool:
     if not isinstance(value, bool):
         raise SpecificationError(f"{field_name} must be True or False; got {value!r}")
@@ -876,6 +914,11 @@ _TEMPORAL_CONFIG_FIELDS = (
     "cyclic",
     "harmonics",
     "reference_levels",
+    "hour_bins",
+    "polynomial_degree",
+    "piecewise_knots",
+    "spline_knots",
+    "spline_degree",
 )
 
 
@@ -901,6 +944,11 @@ class TemporalSpec(_SpecBase):
     reference_levels: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    hour_bins: int = 24
+    polynomial_degree: int = 0
+    piecewise_knots: tuple[float, ...] = ()
+    spline_knots: tuple[float, ...] = ()
+    spline_degree: int = 3
     _FIELDS: ClassVar[tuple[str, ...]] = _TEMPORAL_CONFIG_FIELDS
     _SCHEMA: ClassVar[str] = "temporal_configuration_spec_v1"
 
@@ -924,6 +972,70 @@ class TemporalSpec(_SpecBase):
             raise SpecificationError(
                 "incompatible time units: harmonic periods require a "
                 f"fixed-duration temporal frequency; got {frequency!r}"
+            )
+        if isinstance(self.hour_bins, bool) or not isinstance(
+            self.hour_bins, (int, float)
+        ):
+            raise SpecificationError(
+                f"hour_bins must be an integer in 1..24; got {self.hour_bins!r}"
+            )
+        if isinstance(self.hour_bins, float) and not self.hour_bins.is_integer():
+            raise SpecificationError(
+                f"hour_bins must be an integer in 1..24; got {self.hour_bins!r}"
+            )
+        hour_bins = int(self.hour_bins)
+        if not 1 <= hour_bins <= 24:
+            raise SpecificationError(
+                f"hour_bins must be an integer in 1..24; got {self.hour_bins!r}"
+            )
+        if isinstance(self.polynomial_degree, bool) or not isinstance(
+            self.polynomial_degree, int
+        ):
+            raise SpecificationError(
+                "polynomial_degree must be an integer in 0..6; "
+                f"got {self.polynomial_degree!r}"
+            )
+        polynomial_degree = int(self.polynomial_degree)
+        if not 0 <= polynomial_degree <= 6:
+            raise SpecificationError(
+                "polynomial_degree must be an integer in 0..6; "
+                f"got {self.polynomial_degree!r}"
+            )
+        if polynomial_degree > 0 and trend != "none":
+            raise SpecificationError(
+                "unsupported temporal combination: configure either trend or "
+                "polynomial_degree, not both"
+            )
+        piecewise_knots = _normalise_knots(
+            self.piecewise_knots, "piecewise_knots"
+        )
+        spline_knots = _normalise_knots(self.spline_knots, "spline_knots")
+        if isinstance(self.spline_degree, bool) or not isinstance(
+            self.spline_degree, int
+        ):
+            raise SpecificationError(
+                "spline_degree must be an integer in 1..3; "
+                f"got {self.spline_degree!r}"
+            )
+        spline_degree = int(self.spline_degree)
+        if not 1 <= spline_degree <= 3:
+            raise SpecificationError(
+                "spline_degree must be an integer in 1..3; "
+                f"got {self.spline_degree!r}"
+            )
+        if not spline_knots and spline_degree != 3:
+            raise SpecificationError(
+                "spline_degree requires spline_knots to be configured"
+            )
+        if polynomial_degree > 0 and (piecewise_knots or spline_knots):
+            raise SpecificationError(
+                "unsupported temporal combination: polynomial_degree cannot "
+                "be combined with piecewise or spline bases"
+            )
+        if trend != "none" and (polynomial_degree > 0):
+            raise SpecificationError(
+                "unsupported temporal combination: trend and polynomial_degree "
+                "cannot both be enabled"
             )
         raw_reference_levels = _normalise_reference_levels(
             self.reference_levels, "reference_levels"
@@ -953,6 +1065,11 @@ class TemporalSpec(_SpecBase):
         object.__setattr__(self, "cyclic", cyclic)
         object.__setattr__(self, "harmonics", harmonics)
         object.__setattr__(self, "reference_levels", reference_levels)
+        object.__setattr__(self, "hour_bins", hour_bins)
+        object.__setattr__(self, "polynomial_degree", polynomial_degree)
+        object.__setattr__(self, "piecewise_knots", piecewise_knots)
+        object.__setattr__(self, "spline_knots", spline_knots)
+        object.__setattr__(self, "spline_degree", spline_degree)
         self.validate()
 
     def validate(self) -> None:
@@ -971,6 +1088,44 @@ class TemporalSpec(_SpecBase):
             raise SpecificationError(
                 "incompatible time units: harmonic periods require a "
                 f"fixed-duration temporal frequency; got {self.frequency!r}"
+            )
+        if isinstance(self.hour_bins, bool) or not isinstance(
+            self.hour_bins, int
+        ) or not 1 <= self.hour_bins <= 24:
+            raise SpecificationError(
+                f"hour_bins must be an integer in 1..24; got {self.hour_bins!r}"
+            )
+        if isinstance(self.polynomial_degree, bool) or not isinstance(
+            self.polynomial_degree, int
+        ) or not 0 <= self.polynomial_degree <= 6:
+            raise SpecificationError(
+                "polynomial_degree must be an integer in 0..6; "
+                f"got {self.polynomial_degree!r}"
+            )
+        if self.polynomial_degree > 0 and self.trend != "none":
+            raise SpecificationError(
+                "unsupported temporal combination: configure either trend or "
+                "polynomial_degree, not both"
+            )
+        piecewise_knots = _normalise_knots(
+            self.piecewise_knots, "piecewise_knots"
+        )
+        spline_knots = _normalise_knots(self.spline_knots, "spline_knots")
+        if isinstance(self.spline_degree, bool) or not isinstance(
+            self.spline_degree, int
+        ) or not 1 <= self.spline_degree <= 3:
+            raise SpecificationError(
+                "spline_degree must be an integer in 1..3; "
+                f"got {self.spline_degree!r}"
+            )
+        if not spline_knots and self.spline_degree != 3:
+            raise SpecificationError(
+                "spline_degree requires spline_knots to be configured"
+            )
+        if self.polynomial_degree > 0 and (piecewise_knots or spline_knots):
+            raise SpecificationError(
+                "unsupported temporal combination: polynomial_degree cannot "
+                "be combined with piecewise or spline bases"
             )
         raw_reference_levels = _normalise_reference_levels(
             self.reference_levels, "reference_levels"
@@ -1352,6 +1507,9 @@ PR_A_CAPABILITIES = EstimatorCapabilities(
             TEMPORAL_TREND,
             TEMPORAL_CYCLIC,
             TEMPORAL_HARMONICS,
+            TEMPORAL_POLYNOMIAL,
+            TEMPORAL_PIECEWISE,
+            TEMPORAL_SPLINES,
             EVENT_WINDOWS,
             EVENT_RELATIVE_TIME,
             EVENT_COVARIATES,
@@ -1434,6 +1592,12 @@ def _validate_interactions(
         temporal_terms.add("trend")
     if temporal.harmonics:
         temporal_terms.add("harmonic")
+    if temporal.polynomial_degree:
+        temporal_terms.add("polynomial")
+    if temporal.piecewise_knots:
+        temporal_terms.add("piecewise")
+    if temporal.spline_knots:
+        temporal_terms.add("spline")
     event_terms: set[str] = set()
     if event is not None:
         event_terms.add("event")
@@ -1474,6 +1638,21 @@ def _validate_interactions(
                 raise SpecificationError(
                     f"unsupported interaction {interaction.name!r}: temporal "
                     "harmonics are not enabled"
+                )
+            if term == "polynomial" and not temporal.polynomial_degree:
+                raise SpecificationError(
+                    f"unsupported interaction {interaction.name!r}: temporal "
+                    "polynomial is not enabled"
+                )
+            if term == "piecewise" and not temporal.piecewise_knots:
+                raise SpecificationError(
+                    f"unsupported interaction {interaction.name!r}: temporal "
+                    "piecewise is not enabled"
+                )
+            if term == "spline" and not temporal.spline_knots:
+                raise SpecificationError(
+                    f"unsupported interaction {interaction.name!r}: temporal "
+                    "spline is not enabled"
                 )
             if (
                 term == "relative_time"
@@ -1681,6 +1860,12 @@ class SpatialTemporalSpec(_SpecBase):
             tokens.add(TEMPORAL_CYCLIC)
         if self.temporal.harmonics:
             tokens.add(TEMPORAL_HARMONICS)
+        if self.temporal.polynomial_degree:
+            tokens.add(TEMPORAL_POLYNOMIAL)
+        if self.temporal.piecewise_knots:
+            tokens.add(TEMPORAL_PIECEWISE)
+        if self.temporal.spline_knots:
+            tokens.add(TEMPORAL_SPLINES)
         if self.event is not None:
             tokens.add(EVENT_WINDOWS)
             if self.event.relative_time != "none":

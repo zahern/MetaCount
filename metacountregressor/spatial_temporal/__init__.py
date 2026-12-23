@@ -1,4 +1,11 @@
-"""Shared deterministic spatial-temporal specification package."""
+"""Shared deterministic spatial-temporal specification and estimation package.
+
+The package contains the canonical immutable specification API, deterministic
+family-neutral compiler, truthful capability declarations, shared/segment-
+varying candidate generation, production Poisson/NB/Gaussian estimators and
+capability-checked model discovery.  It does not import legacy temporal or CMF
+modules.
+"""
 
 from .specification import (
     CAPABILITY_CONTRACT,
@@ -16,6 +23,9 @@ from .specification import (
     SPATIAL_FIXED_EFFECTS,
     TEMPORAL_CYCLIC,
     TEMPORAL_HARMONICS,
+    TEMPORAL_PIECEWISE,
+    TEMPORAL_POLYNOMIAL,
+    TEMPORAL_SPLINES,
     TEMPORAL_TREND,
     EstimatorCapabilities,
     EventSpec,
@@ -30,34 +40,161 @@ from .specification import (
     UnsupportedCapabilityError,
     default_event_windows,
 )
+from .capabilities import (
+    CAPABILITY_MATRIX,
+    ESTIMATOR_CAPABILITIES,
+    EXTENDED_CAPABILITY_DESCRIPTIONS,
+    GROUPED_SIGNIFICANCE_PENALTIES,
+    OUT_OF_SAMPLE_PREDICTION,
+    PARTIAL_POOLING,
+    RANDOM_TEMPORAL_COEFFICIENTS,
+    SEGMENT_FIXED_EFFECTS,
+    SEGMENT_SPARSE_REGULARIZATION,
+    SEGMENT_TIME_PREDICTION,
+    SEGMENT_VARYING_TEMPORAL,
+    SUPPORTED_FAMILIES,
+    TEMPORAL_INFERENCE,
+    capability_matrix,
+    estimator_capabilities,
+    required_capabilities_for_spec,
+    validate_capabilities_for_family,
+)
+from .compiler import (
+    CompiledDesign,
+    RankDeficiencyError,
+    SpatialTemporalCompiler,
+    SpatialTemporalDesignError,
+    UnseenLevelError,
+    UnseenSegmentError,
+    compile_design,
+    compile_spatial_temporal_design,
+    feature_schema_fingerprint,
+    time_values,
+    transform_design,
+)
+from .candidates import (
+    TEMPORAL_BASIS_FAMILIES,
+    SpatialTemporalCandidate,
+    generate_candidate_specs,
+    generate_candidates,
+    generate_candidates_with_report,
+    segment_temporal_neighbours,
+)
+from .estimator import (
+    SpatialTemporalFit,
+    SpatialTemporalFitError,
+    SpatialTemporalFittedModel,
+    fit_segment_temporal_model,
+    fit_spatial_temporal_model,
+    validate_prediction_frame,
+)
+from .search import (
+    SpatialTemporalSearchResult,
+    fit_segment_temporal_search,
+    fit_spatial_temporal_search,
+    search_spatial_temporal_models,
+)
+from .prediction import (
+    export_segment_time_predictions,
+    predict,
+    predict_interval,
+    predict_segment_time,
+)
+
+# Backward- and ergonomically friendly aliases.  The canonical objects remain
+# the classes/functions defined above; legacy top-level temporal entry points
+# are untouched.
+SpatialTemporalDesign = CompiledDesign
+compile = compile_design
+build_spatial_temporal_design = compile_design
+fit_temporal_model = fit_spatial_temporal_model
+fit_temporal_search = fit_spatial_temporal_search
+SEGMENT_TEMPORAL_FAMILIES = TEMPORAL_BASIS_FAMILIES
 
 __all__ = [
     "CAPABILITY_CONTRACT",
     "CAPABILITY_DESCRIPTIONS",
+    "CAPABILITY_MATRIX",
     "DEPENDENCE_AR1",
     "DEPENDENCE_CAR",
+    "ESTIMATOR_CAPABILITIES",
     "EVENT_COVARIATES",
     "EVENT_RELATIVE_TIME",
     "EVENT_WINDOWS",
+    "EXTENDED_CAPABILITY_DESCRIPTIONS",
+    "GROUPED_SIGNIFICANCE_PENALTIES",
     "IDENTITY_EXPOSURE",
     "IDENTITY_OFFSET",
     "INTERACTIONS",
     "LOG_EXPOSURE",
+    "OUT_OF_SAMPLE_PREDICTION",
+    "PARTIAL_POOLING",
     "PR_A_CAPABILITIES",
+    "RANDOM_TEMPORAL_COEFFICIENTS",
+    "SEGMENT_FIXED_EFFECTS",
+    "SEGMENT_SPARSE_REGULARIZATION",
+    "SEGMENT_TEMPORAL_FAMILIES",
+    "SEGMENT_TIME_PREDICTION",
+    "SEGMENT_VARYING_TEMPORAL",
     "SPATIAL_FIXED_EFFECTS",
+    "SUPPORTED_FAMILIES",
+    "TEMPORAL_BASIS_FAMILIES",
     "TEMPORAL_CYCLIC",
     "TEMPORAL_HARMONICS",
+    "TEMPORAL_INFERENCE",
+    "TEMPORAL_PIECEWISE",
+    "TEMPORAL_POLYNOMIAL",
+    "TEMPORAL_SPLINES",
     "TEMPORAL_TREND",
+    "CompiledDesign",
     "EstimatorCapabilities",
     "EventSpec",
     "EventWindow",
     "HarmonicTerm",
     "InteractionTerm",
+    "RankDeficiencyError",
     "SpatialSpec",
+    "SpatialTemporalCandidate",
+    "SpatialTemporalCompiler",
+    "SpatialTemporalDesign",
+    "SpatialTemporalDesignError",
+    "SpatialTemporalFit",
+    "SpatialTemporalFitError",
+    "SpatialTemporalFittedModel",
+    "SpatialTemporalSearchResult",
     "SpatialTemporalSpec",
     "SpecificationError",
     "StochasticDependenceSpec",
     "TemporalSpec",
+    "UnseenLevelError",
+    "UnseenSegmentError",
     "UnsupportedCapabilityError",
+    "capability_matrix",
+    "compile",
+    "compile_design",
+    "compile_spatial_temporal_design",
+    "build_spatial_temporal_design",
     "default_event_windows",
+    "estimator_capabilities",
+    "export_segment_time_predictions",
+    "feature_schema_fingerprint",
+    "fit_segment_temporal_model",
+    "fit_segment_temporal_search",
+    "fit_spatial_temporal_model",
+    "fit_spatial_temporal_search",
+    "fit_temporal_model",
+    "fit_temporal_search",
+    "generate_candidate_specs",
+    "generate_candidates",
+    "generate_candidates_with_report",
+    "predict",
+    "predict_interval",
+    "predict_segment_time",
+    "required_capabilities_for_spec",
+    "search_spatial_temporal_models",
+    "segment_temporal_neighbours",
+    "time_values",
+    "transform_design",
+    "validate_capabilities_for_family",
+    "validate_prediction_frame",
 ]
