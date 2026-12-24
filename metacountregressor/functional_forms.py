@@ -46,6 +46,7 @@ use the same column-based contract, so the existing search can choose them.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -67,6 +68,8 @@ __all__ = [
     "TRANSFORMS",
     "apply_transform",
     "expand_forms",
+    "FrozenForms",
+    "fit_forms",
     "expand_interactions",
     "poisson_bic_screen",
     "discover_best_form",
@@ -258,6 +261,116 @@ def expand_interactions(df, variables, max_pairs=None, standardise=True) -> tupl
         out[col] = (x * y).astype(float)
         cols.append(col)
     return out, cols
+
+
+@dataclass(frozen=True)
+class FrozenForms:
+    """Transform columns whose constants were learned once, on training data.
+
+    :func:`expand_forms` centres and scales with the statistics of whatever
+    frame it is given.  That is right for fitting and wrong for prediction:
+    applied to a scenario in which every lane is 1 ft wider, it re-centres the
+    scenario, which can hide the change and give a CMF of 1.  ``fit_forms``
+    learns the constants and :meth:`transform` reuses them.
+    """
+
+    columns: tuple
+
+    @property
+    def names(self) -> list:
+        return [c["name"] for c in self.columns]
+
+    def transform(self, df) -> pd.DataFrame:
+        """Copy of ``df`` with the frozen columns added (or recomputed)."""
+        needed = {v for c in self.columns for v in c["variables"]}
+        missing = sorted(needed - set(map(str, df.columns)))
+        if missing:
+            raise ValueError(f"columns not in the dataframe: {missing}")
+        out = df.copy()
+        for c in self.columns:
+            value = 1.0
+            for var, part in zip(c["variables"], c["parts"]):
+                raw = apply_transform(
+                    df[var], part["form"], hinge_knot=part["knot"],
+                    center=0.0, scale=1.0, missing="nan")
+                scaled = (raw - part["center"]) / part["scale"]
+                value = value * np.where(
+                    np.isfinite(scaled), scaled, part["fill"])
+            out[c["name"]] = np.asarray(value, dtype=float)
+        return out
+
+    def to_dict(self) -> dict:
+        """JSON-serialisable state."""
+        return {"columns": [
+            {"name": c["name"], "variables": list(c["variables"]),
+             "parts": [dict(p) for p in c["parts"]]} for c in self.columns]}
+
+    @classmethod
+    def from_dict(cls, state) -> "FrozenForms":
+        return cls(tuple(
+            {"name": str(c["name"]), "variables": tuple(c["variables"]),
+             "parts": tuple(dict(p) for p in c["parts"])}
+            for c in state["columns"]))
+
+
+def _frozen_part(values, form, knot=None, standardise=True) -> dict:
+    raw = apply_transform(values, form, hinge_knot=knot, center=0.0,
+                          scale=1.0, missing="nan")
+    finite = raw[np.isfinite(raw)]
+    mean = float(finite.mean()) if finite.size else 0.0
+    sd = float(finite.std()) if finite.size else 0.0
+    if not standardise:
+        return {"form": form, "knot": knot, "center": 0.0, "scale": 1.0,
+                "fill": mean}
+    return {"form": form, "knot": knot, "center": mean,
+            "scale": sd if sd > _EPS else 1.0, "fill": 0.0}
+
+
+def fit_forms(df, variables, forms=DEFAULT_FORMS, include_hinge=False,
+              hinge_knots=(0.25, 0.5, 0.75), include_interactions=False,
+              max_pair_interactions=None, standardise=True) -> FrozenForms:
+    """Learn the columns :func:`expand_forms` would add, and freeze them.
+
+    Takes the same arguments.  On the training frame ``transform`` returns the
+    same values as ``expand_forms``; on any other frame it applies the training
+    constants, which is what predictions and CMFs need.
+    """
+    variables = [str(v) for v in variables]
+    missing = [v for v in variables if v not in df.columns]
+    if missing:
+        raise ValueError(f"columns not in the dataframe: {missing}")
+    columns, seen = [], set(map(str, df.columns))
+
+    def add(name, names, parts):
+        if name not in seen:
+            seen.add(name)
+            columns.append({"name": name, "variables": tuple(names),
+                            "parts": tuple(parts)})
+
+    for var in variables:
+        base = _as_float(df[var])
+        for form in forms:
+            form = str(form).lower()
+            if form not in ("no", "none", "identity", "id"):
+                add(f"{_clean(var)}__{_clean(form)}", [var],
+                    [_frozen_part(base, form, standardise=standardise)])
+        for q in (hinge_knots if include_hinge else ()):
+            add(f"{_clean(var)}__hinge{_clean(f'{q:g}')}", [var],
+                [_frozen_part(base, "hinge", float(np.nanquantile(base, q)),
+                              standardise)])
+    if include_interactions:
+        pairs = [(a, b) for i, a in enumerate(variables)
+                 for b in variables[i + 1:]]
+        if max_pair_interactions is not None:
+            pairs = pairs[: int(max_pair_interactions)]
+        for pair in pairs:
+            parts = [_frozen_part(df[v], "identity", standardise=standardise)
+                     for v in pair]
+            if not standardise:
+                # expand_interactions leaves a raw missing value missing.
+                parts = [{**p, "fill": float("nan")} for p in parts]
+            add(f"{_clean(pair[0])}__x__{_clean(pair[1])}", pair, parts)
+    return FrozenForms(tuple(columns))
 
 
 # =====================================================================

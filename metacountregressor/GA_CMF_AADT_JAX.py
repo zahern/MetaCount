@@ -46,9 +46,9 @@ from scipy.optimize import minimize
 from scipy.stats import norm
 from scipy.stats import qmc
 try:
-    from .search_errors import expected_failure
+    from .search_errors import InvalidSpecificationError, expected_failure
 except ImportError:  # flat import fallback
-    from search_errors import expected_failure
+    from search_errors import InvalidSpecificationError, expected_failure
 try:
     from .Solvers_METAJAX import MultiStartSA
 except ImportError:
@@ -790,7 +790,9 @@ def make_objective(y_jax, AADT_jax, baseline_jax, locals_jax,
 
     integration:
       'halton' -- maximum simulated likelihood (default)
-      'ghq'    -- fixed-node Gauss-Hermite quadrature
+      'ghq'    -- fixed-node Gauss-Hermite quadrature.  The nodes mean nothing
+                  without their weights, so both are rebuilt here when the
+                  caller passes no ``log_weights``.
       'aghq'   -- adaptive Gauss-Hermite quadrature (NLMIXED default):
                   nodes centred/scaled at each observation's conditional mode.
     """
@@ -802,6 +804,10 @@ def make_objective(y_jax, AADT_jax, baseline_jax, locals_jax,
         return lambda p: _aghq_loglik(
             p, y_jax, AADT_jax, baseline_jax, locals_jax,
             rand_baseline_t, rand_local_t, model, offset, aghq_points)
+
+    if integration == 'ghq' and simulate and log_weights is None:
+        draws, log_weights = _ghq_draws(
+            len(y_jax), sum(rand_baseline_t) + sum(rand_local_t), aghq_points)
 
     if not simulate:
         raw_fn = lambda p: _fixed_ll(
@@ -1273,6 +1279,36 @@ def group_rows(data, group_col):
     return np.asarray(codes, dtype=int), int(len(uniques))
 
 
+def check_quadrature(integration, n_rand, dists=None, rho=0.0, group_col=None):
+    """Refuse a specification the quadrature rules would not actually fit.
+
+    Both rules integrate over independent standard normals, one set per row.
+    They used to accept a mixing distribution, a correlation or a pooling group
+    and fit independent normals anyway.
+    """
+    if integration not in ('ghq', 'aghq') or not n_rand:
+        return
+    unsupported = []
+    if any(d and d != 'normal' for d in (dists or ())):
+        unsupported.append("non-normal mixing distributions")
+    if rho and n_rand > 1:
+        unsupported.append("correlated coefficients")
+    if group_col is not None:
+        unsupported.append("a pooling group")
+    if unsupported:
+        raise InvalidSpecificationError(
+            f"integration={integration!r} does not support "
+            f"{', '.join(unsupported)}; use integration='halton'")
+
+
+def check_correlation(rho, q):
+    """Raise unless ``q`` variables can all share the correlation ``rho``."""
+    if not -1.0 / (q - 1) < rho < 1.0:
+        raise InvalidSpecificationError(
+            f"a common correlation of {rho} between {q} random terms is not "
+            f"possible; it must lie between {-1.0 / (q - 1):.3g} and 1")
+
+
 def shape_draws(draws, dists=None, rho=0.0):
     """Impose a mixing distribution and an equicorrelation on standard draws.
 
@@ -1280,14 +1316,17 @@ def shape_draws(draws, dists=None, rho=0.0):
     still the standard deviation and exp(coefficient mean) is still the
     central CMF whatever the distribution.  ``rho`` is the common correlation
     between the random terms (a single extra parameter, profiled by the
-    search).  ``lognormal`` is right-skewed; ``uniform``/``triangular`` are
-    bounded, so effects cannot change sign far out in the tails.
+    search).  It may be negative, but ``q`` variables cannot all be correlated
+    at ``-1 / (q - 1)`` or below, and such a value raises.  ``lognormal`` is
+    right-skewed; ``uniform``/``triangular`` are bounded, so effects cannot
+    change sign far out in the tails.
     """
     if draws is None or draws.shape[-1] == 0:
         return draws
     q = draws.shape[-1]
     z = draws
     if rho and q > 1:
+        check_correlation(rho, q)
         R_ = (1.0 - rho) * np.eye(q) + rho * np.ones((q, q))
         L = np.linalg.cholesky(R_)
         z = jnp.einsum("rnq,pq->rnp", z, jnp.array(L))
@@ -1518,6 +1557,9 @@ def evaluate_model(solution,
     offset_jax   = jnp.array(offset_np) if offset_np is not None else None
 
     n_rand = sum(rand_baseline) + sum(rand_local)
+    dists = _draw_dist_names(dists_all, baseline_mask, local_mask,
+                             rand_baseline_all, rand_local_all)
+    check_quadrature(integration, n_rand, dists, rho, group_col)
     if integration == 'aghq':
         draws, log_w = None, None
     elif integration == 'ghq' and n_rand > 0:
@@ -1535,9 +1577,7 @@ def evaluate_model(solution,
         # None), and a pooling group then has nothing to expand over its rows.
         # Guarding here is what lets a grouped, fixed-effect search fit run.
         if draws is not None:
-            draws = shape_draws(draws, _draw_dist_names(
-                dists_all, baseline_mask, local_mask,
-                rand_baseline_all, rand_local_all), rho)
+            draws = shape_draws(draws, dists, rho)
             if gidx is not None:
                 draws = draws[:, jnp.asarray(gidx), :]
 
@@ -2100,6 +2140,7 @@ def fit_final_model(data,
     offset_jax   = jnp.array(offset_np) if offset_np is not None else None
 
     n_rand = sum(rand_baseline) + sum(rand_local)
+    check_quadrature(integration, n_rand, dists, rho, group_col)
     if integration == 'aghq':
         draws, log_w = None, None
     elif integration == 'ghq' and n_rand > 0:

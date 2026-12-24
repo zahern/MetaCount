@@ -72,7 +72,15 @@ import pandas as pd
 from dataclasses import dataclass, replace
 from functools import partial
 from scipy import stats as scipy_stats
+try:
+    from .parameter_report import align_gse_scores
+except ImportError:
+    from parameter_report import align_gse_scores
 
+try:
+    from .panel_means import panel_mean
+except ImportError:
+    from panel_means import panel_mean
 try:
     from .search_errors import expected_failure
 except ImportError:  # flat import fallback
@@ -403,6 +411,7 @@ def build_jax_data(
     hetro_var_cols=None,
     gse_cols=None,
     gse_scores=None,
+    gse_random_vars=None,
     offset_col=None,
     draws_ind=None,
     draws_cor=None,
@@ -564,7 +573,10 @@ def build_jax_data(
     # GSE gradient scores (N, P, Kgse): explicit array wins, else df columns.
     # Callers standardise via random_parameter_structure.standardise_scores.
     if gse_scores is not None:
-        _g = np.asarray(gse_scores, dtype=float)
+        _g = align_gse_scores(
+            gse_scores, list(random_cor_cols) + list(random_ind_cols),
+            np.sort(pd.unique(df[id_col])), declared=gse_random_vars,
+            input_order=pd.unique(df[id_col]))
         if _g.ndim == 2:
             _g = np.broadcast_to(_g[:, None, :], (N, P, _g.shape[1])).copy()
         _G = _g
@@ -784,6 +796,15 @@ def build_model_from_manual_spec(
         gse_cols, gse_scores,
     ) = parse_manual_spec(manual_spec)
 
+    try:
+        from .cmf_package import _validate_manual_spec_offset
+    except ImportError:
+        try:
+            from metacountregressor.cmf_package import _validate_manual_spec_offset
+        except ImportError:
+            from cmf_package import _validate_manual_spec_offset
+    _validate_manual_spec_offset(df, manual_spec, offset_col)
+
     data, spec = build_jax_data(
         df=df,
         id_col=id_col,
@@ -797,6 +818,7 @@ def build_model_from_manual_spec(
         hetro_var_cols=hetro_var_cols,
         gse_cols=gse_cols,
         gse_scores=gse_scores,
+        gse_random_vars=manual_spec.get("gse_random_vars"),
         zi_cols=zi_cols,
         membership_cols=membership_cols,
         class_membership_cols=class_membership,   # NEW: per-class membership lists
@@ -1126,7 +1148,8 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
             gamma_list.append(gamma_c)
             # Build Z_c for this class transition
             if Kc > 0:
-                Z_sub = jnp.mean(data["Xmem"][:, :, list(idx_tup)], axis=1)  # (N, Kc)
+                Z_sub = panel_mean(data["Xmem"][:, :, list(idx_tup)],
+                                   data.get("mask"))  # (N, Kc)
                 Z_c = jnp.concatenate([jnp.ones((N, 1)), Z_sub], axis=1)      # (N, Kc+1)
             else:
                 Z_c = jnp.ones((N, 1))  # intercept only
@@ -1443,13 +1466,13 @@ def fit_em(init_params, data, spec: ModelSpec,
             class_data.append(data)
 
     # Build per-class Z matrices (one per non-reference class) — fixed for all iters
-    Xmem_np = np.array(data["Xmem"])  # (N, P, K_mem)
+    Zmem = np.array(panel_mean(data["Xmem"], data.get("mask")))  # (N, K_mem)
     Z_mats = []   # list of (N, Kc+1) arrays, one per non-reference class
     for _c in range(C - 1):
         idx_tup = cm_idx[_c]
         Kc = len(idx_tup)
         if Kc > 0:
-            Z_sub = np.mean(Xmem_np[:, :, list(idx_tup)], axis=1)  # (N, Kc)
+            Z_sub = Zmem[:, list(idx_tup)]  # (N, Kc)
             Z_c = np.concatenate([np.ones((N, 1)), Z_sub], axis=1)  # (N, Kc+1)
         else:
             Z_c = np.ones((N, 1))  # intercept only
@@ -1748,13 +1771,13 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
             class_data.append(data)
 
     # Build per-class Z matrices (fixed for all SQUAREM iters)
-    Xmem_np = np.array(data["Xmem"])
+    Zmem = np.array(panel_mean(data["Xmem"], data.get("mask")))
     Z_mats = []
     for _c in range(C - 1):
         idx_tup = cm_idx[_c]
         Kc = len(idx_tup)
         if Kc > 0:
-            Z_sub = np.mean(Xmem_np[:, :, list(idx_tup)], axis=1)
+            Z_sub = Zmem[:, list(idx_tup)]
             Z_c = np.concatenate([np.ones((N, 1)), Z_sub], axis=1)
         else:
             Z_c = np.ones((N, 1))
@@ -2076,7 +2099,7 @@ def _seed_classes_from_clusters(
 # ═══════════════════════════════════════════════════════════════════════
 
 def print_summary(result, objective, data, spec: ModelSpec,
-                  param_index, se=None, return_df=None):
+                  param_index, se=None, return_df=None, cov=None):
     """
     Full model summary.  For LC models with membership variables the
     gamma matrix is printed as a proper table (one column per membership
@@ -2099,7 +2122,9 @@ def print_summary(result, objective, data, spec: ModelSpec,
                                else result.x)
 
         if se is None:
-            se_np = np.asarray(compute_standard_errors(params_np, objective))
+            se_np, cov = compute_standard_errors(params_np, objective,
+                                                 return_covariance=True)
+            se_np = np.asarray(se_np)
         else:
             se_np = np.asarray(se)
 
@@ -2127,13 +2152,13 @@ def print_summary(result, objective, data, spec: ModelSpec,
             g_off += (Kc + 1)
 
         # Compute marginal class probabilities with per-class Z mats
-        Xmem_np = np.array(data["Xmem"])
+        Zmem = np.array(panel_mean(data["Xmem"], data.get("mask")))
         N = int(data["y"].shape[0])
         logits_cols = []
         for _c in range(C - 1):
             idx_tup = cm_idx[_c]
             if len(idx_tup) > 0:
-                Z_sub = np.mean(Xmem_np[:, :, list(idx_tup)], axis=1)
+                Z_sub = Zmem[:, list(idx_tup)]
                 Z_c = np.concatenate([np.ones((N, 1)), Z_sub], axis=1)
             else:
                 Z_c = np.ones((N, 1))
@@ -2194,7 +2219,10 @@ def print_summary(result, objective, data, spec: ModelSpec,
                 print_summary(
                     result=dummy, objective=obj_c, data=_data_c,
                     spec=_spec_c,
-                    param_index=_base_idx_c, se=se_all[c]
+                    param_index=_base_idx_c, se=se_all[c],
+                    cov=(None if cov is None else
+                         cov[class_offsets[c]:class_offsets[c] + class_K_base[c],
+                             class_offsets[c]:class_offsets[c] + class_K_base[c]])
                 )
             except Exception as exc:
                 print(f"\n  [fitness error] {exc}")
@@ -2314,7 +2342,8 @@ def print_summary(result, objective, data, spec: ModelSpec,
         _named_df = None
         try:
             _named_df = _orig_print(
-                result, objective, data, spec, param_index, se=se, return_df=True
+                result, objective, data, spec, param_index, se=se,
+                return_df=True, cov=cov
             )
         except TypeError:
             _orig_print(result, objective, data, spec, param_index, se=se)
@@ -2429,12 +2458,12 @@ def compute_lc_posteriors(params, data, spec: ModelSpec):
     cm_idx = getattr(spec, 'class_membership_idx', ())
     if not cm_idx or len(cm_idx) != C - 1 or K_mem == 0:
         cm_idx = tuple(tuple(range(K_mem)) for _ in range(C - 1))
-    Xmem = _np.array(data["Xmem"])
+    Zmem = _np.array(panel_mean(data["Xmem"], data.get("mask")))
     logits_cols = []
     for _c in range(C - 1):
         idx_tup = cm_idx[_c]
         if len(idx_tup) > 0:
-            Z_sub = _np.mean(Xmem[:, :, list(idx_tup)], axis=1)
+            Z_sub = Zmem[:, list(idx_tup)]
             Z_c = _np.concatenate([_np.ones((N, 1)), Z_sub], axis=1)
         else:
             Z_c = _np.ones((N, 1))

@@ -30,6 +30,7 @@ try:
     from .significance import (
         Candidate,
         Term,
+        POST_SELECTION_NOTE,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
         inference_from_hessian,
@@ -42,6 +43,7 @@ except ImportError:  # flat import fallback
     from significance import (
         Candidate,
         Term,
+        POST_SELECTION_NOTE,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
         inference_from_hessian,
@@ -572,8 +574,18 @@ class CMFAGDSObjective:
                  min_shape_lower=0, min_elasticity_spread=0.0,
                  max_insig=None, pareto=False, offset_mode="log_length",
                  cmf_form="auto", allow_both=True, group=None,
-                 group_choices=(), genes="slots", ranking_policy=None):
+                 group_choices=(), genes="slots", ranking_policy=None,
+                 insignificance_penalty=5.0):
         self.ranking_policy = coerce_ranking_policy(ranking_policy)
+        # Points ``bic`` mode adds per insignificant term.  5.0 is the rule the
+        # archived searches used, so "bic" mode ranks by BIC + 5 * n_insig;
+        # pass 0.0 to rank by BIC alone.  The significance modes take their
+        # penalties from ``ranking_policy`` and never charge this one as well.
+        self.insignificance_penalty = float(insignificance_penalty)
+        if (not np.isfinite(self.insignificance_penalty)
+                or self.insignificance_penalty < 0):
+            raise ValueError(
+                "insignificance_penalty must be finite and non-negative")
         # The column the random coefficients are drawn over.  It travels with
         # the objective because it is part of the specification: without it a
         # random parameter is heterogeneity across rows, and the partial-pooling
@@ -1458,7 +1470,7 @@ class CMFAGDSObjective:
                tuple(sp["rand_upper"]), tuple(sp["rand_lower"]),
                tuple(d for d, r in zip(sp["dist_upper"], sp["rand_upper"]) if r),
                tuple(d for d, r in zip(sp["dist_lower"], sp["rand_lower"]) if r),
-               sp["model"], sp["rho"])
+               sp["model"], sp["rho"], sp["group"])
         spec_fp = spec_fingerprint(sp)
         if key in self.cache:
             out = dict(self.cache[key])
@@ -1513,6 +1525,10 @@ class CMFAGDSObjective:
                 n_insig = 1e12
             else:
                 n_insig = int(n_insig)
+                if self.insignificance_penalty != 5.0 and np.isfinite(raw_bic):
+                    # The engine's own return value always charges 5 per term.
+                    fit = raw_bic + self.insignificance_penalty * n_insig
+            legacy_score = fit
             if not np.isfinite(fit):
                 self.failure_tracker.record(
                     NumericalEstimationError(
@@ -1550,16 +1566,19 @@ class CMFAGDSObjective:
             failed = True
         ranking_summary = None
         if not failed:
-            ranking_bic = fit if self.ranking_policy.mode == "bic" else raw_bic
             candidate = _candidate_from_cmf_info(
                 info,
-                ranking_bic,
+                raw_bic,
                 ",".join(str(int(v)) for v in layout),
             )
+            if self.ranking_policy.mode == "bic" and np.isfinite(raw_bic):
+                candidate.legacy_penalty = legacy_score - raw_bic
             decision = evaluate_ranking(candidate, self.ranking_policy, final=False)
             ranking_summary = decision.as_dict()
             if gate_rejected:
                 fit = 1e12
+            elif self.ranking_policy.mode == "bic":
+                fit = min(legacy_score, 1e12)
             elif np.isfinite(decision.score) and decision.score < 1e12:
                 fit = float(decision.score)
             else:
@@ -1571,6 +1590,13 @@ class CMFAGDSObjective:
             "n_insig": n_insig,
         }
         if ranking_summary is not None:
+            # ``bic`` is the search objective, kept under its historical name;
+            # these report its parts: BIC (``bic_raw``), penalties, and the sum.
+            result["ranking_score"] = fit
+            result["significance_penalty"] = (
+                ranking_summary["significance_penalty"]
+                + ranking_summary["unavailable_penalty"]
+                + ranking_summary["hierarchy_penalty"])
             result["ranking_summary"] = ranking_summary
         if coefficients:
             result["coefficients"] = coefficients
@@ -1737,6 +1763,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "ranking_policy": policy.mode,
                         "ranking_eligible": ranking_eligible,
                         "ranking_score": ranking_score,
+                        "significance_penalty": (
+                            ranking_score - raw_bic
+                            if np.isfinite(raw_bic) else float("nan")),
+                        "inference_note": POST_SELECTION_NOTE,
                         "significance_ranking": ranking_payload,
                         "pareto_front": front,
                         "pareto_size": len(front),
@@ -1752,6 +1782,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
             fit = float(res[1])
             raw_bic = fit
             ranking_score = fit
+            if policy.mode == "bic" and fit < 1e12:
+                # The incumbent score includes the insignificance penalty; the
+                # cached evaluation holds the BIC on its own.
+                raw_bic = float(obj.get_fitness(layout).get("bic_raw", fit))
             # Single-objective AGDS returns the per-generation incumbent trace
             # as positions 4-6.  Persist it so a completed run can show
             # convergence, not just the final winner.
@@ -1820,6 +1854,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "ranking_policy": policy.mode,
                         "ranking_eligible": ranking_eligible,
                         "ranking_score": ranking_score,
+                        "significance_penalty": (
+                            ranking_score - raw_bic
+                            if np.isfinite(raw_bic) else float("nan")),
+                        "inference_note": POST_SELECTION_NOTE,
                         "significance_ranking": ranking_payload,
                         "failure_counts": dict(diag["failure_counts"]),
                         "failures": [dict(f) for f in diag["failures"]],
@@ -2132,6 +2170,23 @@ def aadt_variation_screen(data, variables, R=20, alpha=0.05, delta=2.0,
     return out
 
 
+def implied_correlation(params, labels, rho):
+    """Correlation matrix of the random coefficients, with the signs resolved.
+
+    ``rho`` is the correlation of the underlying draws.  A fitted sigma may be
+    negative, which reverses that coefficient, so two coefficients whose sigmas
+    differ in sign are correlated at ``-rho``.  Reading ``rho`` or the size of
+    the sigmas alone would report such a pair with the wrong sign.  Mixing
+    distributions other than the normal keep the sign but not the exact value.
+    """
+    names = [lab for lab in labels if lab.startswith("sigma_")]
+    signs = np.array([1.0 if params[labels.index(n)] >= 0 else -1.0
+                      for n in names])
+    matrix = float(rho or 0.0) * np.outer(signs, signs)
+    np.fill_diagonal(matrix, 1.0)
+    return pd.DataFrame(matrix, index=names, columns=names)
+
+
 def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                      forbid_together=None, upper_only=None, lower_only=None,
                      shape_vars=None, min_shape_lower=0,
@@ -2211,8 +2266,10 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
     # sigma: with draws u and -u the model is the same, though a *fixed* finite
     # draw set is not exactly symmetric, so the sign must NOT be flipped here —
     # that would move the parameters off the optimum of the very likelihood the
-    # draws define.  The sign is simply not identified; the catalogue reports the
-    # magnitude, and the reported fit stays exactly where the optimiser left it.
+    # draws define.  For independent terms the sign is simply not identified; the
+    # catalogue reports the magnitude, and the reported fit stays exactly where
+    # the optimiser left it.  With a correlation the relative signs do carry
+    # information, which ``implied_correlation`` reports.
     labels = G._param_labels(spec["upper"], spec["lower"], ru, rl,
                              spec["model"])
     se = np.sqrt(np.clip(np.diag(cov), 0, None))
@@ -2236,7 +2293,10 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
     ll = float("nan")
     bic = float("nan")
     hessian = None
-    n_params = int(G.count_params(ru, rl, spec["model"]))
+    # A non-zero correlation was chosen from the data, so it costs a parameter
+    # here exactly as it does in the search (``evaluate_model``).
+    correlated = bool(spec["rho"]) and sum(ru) + sum(rl) > 1
+    n_params = int(G.count_params(ru, rl, spec["model"])) + int(correlated)
     try:
         obj = G.make_objective(y, A, B, L, ru, rl, draws, R, spec["model"],
                                off, None, integration, 7)
@@ -2266,7 +2326,11 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                            catalogue=cat, attribution=attr, ll=ll, bic=bic,
                            lrt=lrt_tests, hessian=hessian,
                            n_params=n_params, n_obs=int(len(y)),
-                           labels=labels, mean_aadt_elasticity=elast,
+                           labels=labels,
+                           correlation=implied_correlation(
+                               np.asarray(res.params, dtype=float), labels,
+                               spec["rho"]),
+                           mean_aadt_elasticity=elast,
                            elasticity_spread=elast_spread,
                            elasticity_p05=float(elast_p05),
                            elasticity_p95=float(elast_p95),

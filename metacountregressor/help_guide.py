@@ -478,6 +478,7 @@ term.  The two-component model structure is:
 
 1. Build the CMF experiment
 ----------------------------
+  import numpy as np
   from metacountregressor import (
       load_example16_3_model_data,
       CMFExperimentBuilder,
@@ -485,6 +486,9 @@ term.  The two-component model structure is:
   )
 
   df = load_example16_3_model_data()
+
+  # CMF already estimates log(AADT); OFFSET also contains AADT, so use length.
+  df["LOG_LENGTH"] = np.log(df["LENGTH"].astype(float).clip(lower=1e-9))
 
   # AADT must be strictly positive (it is log-transformed internally)
   cmf = CMFExperimentBuilder(
@@ -506,7 +510,7 @@ term.  The two-component model structure is:
 
   builder, evaluator, metadata = cmf.build_jax_count_evaluator(
       id_col="ID",
-      offset_col="OFFSET",
+      offset_col="LOG_LENGTH",
       constraints=c,
       max_latent_classes=1,
       R=200,

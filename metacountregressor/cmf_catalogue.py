@@ -471,7 +471,8 @@ def derive_cmf(params, cov, selected_baseline, selected_local,
     ``changes`` maps variable -> change in its value (e.g. {"X": 1} for a unit
     increase, or {"Shoulder": 1} for dummy 0 -> 1).  Upper-tier terms scale
     crashes by exp(alpha * dx); lower-tier terms scale them by
-    AADT ** (beta * dz), so ``aadt`` is required if any are changed.
+    AADT ** (beta * dz), so ``aadt`` is required if any are changed.  A
+    variable in both tiers has both effects, exp(alpha * dx) * AADT ** (beta * dx).
     log CMF = g' theta, so se(log CMF) = sqrt(g' Cov g); the interval is
     exp(log CMF +/- z * se), which is asymmetric and always positive (this is
     the form HSM/Clearinghouse CMFs are reported in).  Several changes combine
@@ -488,14 +489,14 @@ def derive_cmf(params, cov, selected_baseline, selected_local,
     idx = {l: i for i, l in enumerate(labels)}
     g = np.zeros(len(labels))
     for v, dx in (changes or {}).items():
+        if v not in selected_baseline and v not in selected_local:
+            raise KeyError(f"{v} is not in the fitted model")
         if v in selected_baseline:
             g[idx[f"alpha[{v}]"]] += dx
-        elif v in selected_local:
+        if v in selected_local:
             if aadt is None:
                 raise ValueError("aadt is required for lower-tier changes")
             g[idx[f"beta[{v}]"]] += dx * np.log(aadt)
-        else:
-            raise KeyError(f"{v} is not in the fitted model")
     log_cmf = float(g @ params)
     se = float(np.sqrt(max(g @ cov @ g, 0.0)))
     cmf = float(np.exp(log_cmf))
@@ -564,8 +565,9 @@ class HelperConditionalCMF:
         self.sigma = abs(float(sigma))
         self.logsig = None if logsig is None else float(logsig)
         # Correlated random terms keep part of their variance off the diagonal of
-        # the Cholesky factor, where it does not scale with any helper.  It adds
-        # to sigma(w) in quadrature rather than through the log-scale shift.
+        # the Cholesky factor.  It adds in quadrature to the diagonal part to
+        # give the marginal SD.  Despite the name it is not a floor: a variance
+        # helper scales the whole row, so this part shrinks with the rest.
         self.sd_floor = abs(float(sd_floor))
         # SE of the fitted sigma, so the ``sigma_is_flat`` screen can be applied:
         # an SD judged to its own SE is no more evidence of heterogeneity than a
@@ -620,10 +622,11 @@ class HelperConditionalCMF:
     def sigma_at(self, w=None):
         """Site-to-site SD at ``w``; the log-scale shift makes it w-dependent.
 
-        ``sigma(w)^2 = sd_floor^2 + exp(2 (logsig + omega'w))``.  For an
-        independent random term ``sd_floor`` is 0 and this is the log-scale
-        shift alone; for a correlated one the off-diagonal Cholesky entries
-        contribute the SD that no helper can move.
+        ``sigma(w) = sqrt(sd_floor^2 + exp(2 logsig)) * exp(omega'w)``.  For an
+        independent random term ``sd_floor`` is 0.  For a correlated one the
+        engine multiplies the whole Cholesky row by ``exp(omega'w)``
+        (``main_hpc.random_correlated``), so the correlation is unchanged and
+        the off-diagonal part scales with the helper like the diagonal.
         """
         if not self.omega:
             return self.sigma
@@ -631,8 +634,7 @@ class HelperConditionalCMF:
         if base is None:
             base = np.log(self.sigma) if self.sigma > 0 else -np.inf
         shift = float(np.dot(self._w_vec(w, list(self.omega)), list(self.omega.values())))
-        diag = float(np.exp(base + shift))
-        return float(np.sqrt(self.sd_floor ** 2 + diag ** 2))
+        return float(np.hypot(self.sd_floor, np.exp(base)) * np.exp(shift))
 
     # -- the CMFunction --------------------------------------------------
 
@@ -711,18 +713,13 @@ class HelperConditionalCMF:
                     continue
                 o += f" {'+' if v >= 0 else '-'} {_num(abs(v))}*{k}"
             base = self.logsig if self.logsig is not None else np.log(self.sigma)
+            total = float(np.hypot(self.sd_floor, np.exp(base)))
             if not o:
-                flat = float(np.sqrt(self.sd_floor ** 2 + np.exp(2 * base)))
-                f += f"; sigma = {_num(flat)}"
+                f += f"; sigma = {_num(total)}"
                 return f
-            if self.sd_floor > 0:
-                f += (f"; sigma = sqrt({_num(self.sd_floor ** 2, 5)} + "
-                      f"exp({_num(base)}{o})^2)")
-            else:
-                f += f"; sigma = exp({_num(base)}{o})"
+            f += f"; sigma = exp({_num(np.log(total))}{o})"
         elif self.sd_floor > 0:
-            f += f"; sigma = sqrt({_num(self.sd_floor ** 2, 5)} + " \
-                 f"{_num(self.sigma ** 2, 5)})"
+            f += f"; sigma = {_num(self.sigma)}"
         return f
 
     def surface(self, aadt_values, w_cases, z=None):
@@ -893,8 +890,8 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     one carries it in the Cholesky factor instead: the diagonal is a log-SD and
     the entries below it are free, so the marginal SD of term ``k`` is
     ``sqrt(sum_{j<k} L_kj^2 + exp(ld_k)^2)`` — the row norm.  The off-diagonal
-    part is passed as ``sd_floor`` so that a variance helper, which shifts only
-    the diagonal, still gives ``sigma(w)^2 = sd_floor^2 + exp(2(ld_k + omega'w))``.
+    part is passed as ``sd_floor``.  A variance helper scales the whole row, so
+    ``sigma(w) = row norm * exp(omega'w)``.
     Correlated terms are translated under normal mixing only: the engine maps a
     non-normal correlated draw as ``exp(mean + L u)`` rather than ``mean + L u``,
     so its SD cannot be read as a shift on the coefficient.
@@ -916,8 +913,8 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     be read from the fit.  Grouped terms are also normal-mixing only, for the
     same reason as the correlated ones.
 
-    Helpers enter ``build_eta`` averaged over the panel (``jnp.mean(..., axis=1)``),
-    so ``w`` is the panel mean of the helper.  With one row per site — as in the
+    Helpers enter ``build_eta`` averaged over the site's observed years, so ``w``
+    is that mean of the helper.  With one row per site — as in the
     CMF deliverable — that is just the site's value.
     """
     params = np.asarray(params, dtype=float)

@@ -16,6 +16,7 @@ sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import time
 from pathlib import Path
+import numpy as np
 import pandas as pd
 from metacountregressor import (
     CMFExperimentBuilder,
@@ -32,6 +33,7 @@ print("=" * 70)
 
 t0 = time.time()
 df = pd.read_csv('Ex-16-3.csv')
+df['LOG_LENGTH'] = np.log(pd.to_numeric(df['LENGTH'], errors='coerce').clip(lower=1e-12))
 print(f"Loaded data: {df.shape[0]} rows x {df.shape[1]} cols")
 
 constraints = (
@@ -49,7 +51,7 @@ cmf = CMFExperimentBuilder(
 
 builder, evaluator, metadata = cmf.build_jax_count_evaluator(
     id_col='ID',
-    offset_col='OFFSET',
+    offset_col='LOG_LENGTH',
     variables=[],
     constraints=constraints,
     max_latent_classes=1,

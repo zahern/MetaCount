@@ -50,6 +50,10 @@ import numpy as np
 import pandas as pd
 
 try:
+    from .panel_means import panel_mean
+except ImportError:
+    from panel_means import panel_mean
+try:
     from .search_errors import (
         NumericalEstimationError,
         check_optimizer_convergence,
@@ -321,7 +325,8 @@ def survival_mixed_model_loglik(
         # covariates were silently ignored.
         if K_mem > 0 and "Xmem" in data:
             Z = jnp.concatenate(
-                [jnp.ones((N, 1)), jnp.mean(data["Xmem"], axis=1)], axis=1)
+                [jnp.ones((N, 1)), panel_mean(data["Xmem"], data.get("mask"))],
+                axis=1)
             G = params[C * K_base:].reshape(C - 1, K_mem + 1)
             logits_i = Z @ G.T                               # (N, C-1)
         else:
@@ -971,8 +976,9 @@ class AFTFitter:
                     i += 1
 
         if spec.Kh > 0 and spec.K_random_total > 0:
-            for rnd in list(spec.random_cor_names) + list(spec.random_ind_names):
-                for z in spec.hetro_names:
+            # The likelihood reshapes this block to (helpers, coefficients).
+            for z in spec.hetro_names:
+                for rnd in list(spec.random_cor_names) + list(spec.random_ind_names):
                     names.append(f"hetro({rnd}|{z})")
 
         names.append("sigma")

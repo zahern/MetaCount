@@ -167,6 +167,7 @@ def _scenario_frame(
     )
     if use_offset:
         scenario["OFFSET"] = _offset_from_aadt_length(aadt, profile["LENGTH"])
+    scenario["LOG_LENGTH"] = np.log(max(float(profile["LENGTH"]), 1e-12))
     scenario["__cmf_log_aadt"] = np.log(np.maximum(scenario["AADT"].to_numpy(dtype=float), 1e-12))
     for raw_name in ["CURVES", "WIDTH"]:
         mu, sd = scale_stats[raw_name]
@@ -182,7 +183,7 @@ def _predict_with_fit(
     fit: dict[str, Any],
     id_col: str = "ID",
     y_col: str = "FREQ",
-    offset_col: str | None = "OFFSET",
+    offset_col: str | None = None,
     R: int = 120,
 ) -> np.ndarray:
     data_scenario, spec_scenario = build_model_from_manual_spec(
@@ -398,9 +399,10 @@ def _cmf_change_payload(
                         scale_stats,
                         use_offset=use_offset,
                     )
-                    offset_col = "OFFSET" if use_offset else None
-                    trad_values.append(float(_predict_with_fit(scenario_df, fit_trad, offset_col=offset_col, R=R)[0]))
-                    cmf_values.append(float(_predict_with_fit(scenario_df, fit_cmf, offset_col=offset_col, R=R)[0]))
+                    trad_offset = "OFFSET" if use_offset else None
+                    cmf_offset = "LOG_LENGTH" if use_offset else None
+                    trad_values.append(float(_predict_with_fit(scenario_df, fit_trad, offset_col=trad_offset, R=R)[0]))
+                    cmf_values.append(float(_predict_with_fit(scenario_df, fit_cmf, offset_col=cmf_offset, R=R)[0]))
 
                 trad_base = trad_values[0]
                 cmf_base = cmf_values[0]
@@ -529,6 +531,7 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     df = load_example16_3_model_data().copy()
+    df["LOG_LENGTH"] = np.log(df["LENGTH"].astype(float).clip(lower=1e-12))
     df_scaled, scale_stats = _add_zscore_columns(df, ["CURVES", "WIDTH"])
 
     trad_builder = ExperimentBuilder(
@@ -591,7 +594,7 @@ def main() -> None:
     )
     fit_cmf = cmf_builder.fit_manual_cmf_model(
         id_col="ID",
-        offset_col="OFFSET",
+        offset_col="LOG_LENGTH",
         group_id_col="FC",
         manual_spec=cmf_spec,
         model="nb",
@@ -611,7 +614,7 @@ def main() -> None:
         used_scaled_fallback = True
         fit_cmf = cmf_builder_scaled.fit_manual_cmf_model(
             id_col="ID",
-            offset_col="OFFSET",
+            offset_col="LOG_LENGTH",
             group_id_col="FC",
             manual_spec=cmf_spec_scaled,
             model="nb",
@@ -725,8 +728,8 @@ def main() -> None:
     profile = _representative_profile(df)
     aadt_grid = np.linspace(float(df["AADT"].quantile(0.05)), float(df["AADT"].quantile(0.95)), 160)
     curve_df = _scenario_frame(aadt_grid, profile, scale_stats)
-    pred_trad = _predict_with_fit(curve_df, fit_trad, R=args.R)
-    pred_cmf = _predict_with_fit(curve_df, fit_cmf, R=args.R)
+    pred_trad = _predict_with_fit(curve_df, fit_trad, offset_col="OFFSET", R=args.R)
+    pred_cmf = _predict_with_fit(curve_df, fit_cmf, offset_col="LOG_LENGTH", R=args.R)
     pct_gap_curve = 100.0 * (pred_cmf - pred_trad) / np.maximum(pred_trad, 1e-9)
 
     curve_df_no_offset = _scenario_frame(aadt_grid, profile, scale_stats, use_offset=False)

@@ -293,6 +293,11 @@ def build_cmf_task(
 ) -> Task:
     patch_count_model_initialization()
     df = load_example16_3_model_data()
+    # CMF always estimates log(AADT).  The bundled OFFSET also contains
+    # AADT, so give the CMF path a segment-length offset instead.
+    df["__cmf_log_length__"] = np.log(
+        df["LENGTH"].astype(float).clip(lower=1e-12)
+    )
     baseline_vars = ["URB", "ACCESS", "GRADEBR", "CURVES"]
     local_vars = ["CURVES", "WIDTH"]
     cmf = CMFExperimentBuilder(
@@ -313,7 +318,7 @@ def build_cmf_task(
     def make_evaluator():
         builder, ev, _meta = cmf.build_jax_count_evaluator(
             id_col="ID",
-            offset_col="OFFSET",
+            offset_col="__cmf_log_length__",
             constraints=constraints,
             max_latent_classes=max_latent_classes,
             R=R,
@@ -322,7 +327,7 @@ def build_cmf_task(
 
     _, evaluator, meta = cmf.build_jax_count_evaluator(
         id_col="ID",
-        offset_col="OFFSET",
+        offset_col="__cmf_log_length__",
         constraints=constraints,
         max_latent_classes=max_latent_classes,
         R=R,

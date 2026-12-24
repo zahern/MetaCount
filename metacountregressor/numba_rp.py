@@ -41,6 +41,10 @@ from scipy.optimize import minimize
 from scipy.stats import norm, qmc
 
 try:
+    from .panel_means import panel_mean
+except ImportError:
+    from panel_means import panel_mean
+try:
     from .search_errors import expected_failure
 except ImportError:  # flat import fallback
     from search_errors import expected_failure
@@ -352,11 +356,11 @@ def _rp_nll(params, Xf, Xr, Xh, Xh_var, y, mask, offset,
     Kh = Xh.shape[2]
     Kv = Xh_var.shape[2]
     if Kh > 0:
-        Xh_mean = np.ascontiguousarray(Xh.mean(axis=1))
+        Xh_mean = np.ascontiguousarray(panel_mean(Xh, mask))
     else:
         Xh_mean = np.zeros((N, 0), dtype=np.float64)
     if Kv > 0:
-        Xhv_mean = np.ascontiguousarray(Xh_var.mean(axis=1))
+        Xhv_mean = np.ascontiguousarray(panel_mean(Xh_var, mask))
     else:
         Xhv_mean = np.zeros((N, 0), dtype=np.float64)
     return _rp_full_nll(params, Xf, Xr,
@@ -715,8 +719,8 @@ class NumbaRandomCountEvaluator:
                 y[n, p] = max(y_all[ridx], 0.0)
                 if o_all is not None:
                     offset[n, p] = o_all[ridx]
-        Xh_mean = np.ascontiguousarray(Xh.mean(axis=1)) if Kh and Ktot else np.zeros((N, 0))
-        Xhv_mean = np.ascontiguousarray(Xh_var.mean(axis=1)) if Kv and Ktot else np.zeros((N, 0))
+        Xh_mean = np.ascontiguousarray(panel_mean(Xh, mask)) if Kh and Ktot else np.zeros((N, 0))
+        Xhv_mean = np.ascontiguousarray(panel_mean(Xh_var, mask)) if Kv and Ktot else np.zeros((N, 0))
         # GSE scores (N, Ktot), rows follow df sorted by id_col
         if gse is not None:
             Gm = np.ascontiguousarray(np.asarray(gse, dtype=float))
@@ -734,7 +738,7 @@ class NumbaRandomCountEvaluator:
                     n = id_index[v]
                     for p, ridx in enumerate(rows):
                         Gp[n, p, j] = col[ridx]
-            Gm = np.ascontiguousarray(Gp.mean(axis=1))
+            Gm = np.ascontiguousarray(panel_mean(Gp, mask))
             spec = dict(spec)
             spec["_has_gse"] = True
         else:
@@ -926,7 +930,7 @@ class NumbaRandomCountEvaluator:
                 n = id_index[v]
                 for p, ridx in enumerate(rows):
                     Xmem[n, p, j] = col[ridx]
-        Xmem_m = np.ascontiguousarray(Xmem.mean(axis=1)) if mem else np.zeros((N, 0))
+        Xmem_m = np.ascontiguousarray(panel_mean(Xmem, mask)) if mem else np.zeros((N, 0))
         cm = lc_spec.get("class_membership", None)
         if cm is None:
             cm = [list(mem) for _ in range(C - 1)]

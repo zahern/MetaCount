@@ -298,6 +298,7 @@ def main() -> None:
     # before the CMF interaction with log(AADT). Apply on base df so both
     # the shared builder and CMF wrapper see the same derived columns.
     df = _add_zscore_columns(load_example16_3_model_data(), ["CURVES", "WIDTH"])
+    df["LOG_LENGTH"] = np.log(df["LENGTH"].astype(float).clip(lower=1e-12))
     df_cmf = df
 
     # Traditional count builder
@@ -354,7 +355,7 @@ def main() -> None:
     )
     fit_cmf_baseline = cmf_builder.fit_manual_cmf_model(
         id_col="ID",
-        offset_col="OFFSET",
+        offset_col="LOG_LENGTH",
         group_id_col="FC",
         manual_spec=cmf_baseline_spec,
         model="nb",
@@ -371,7 +372,7 @@ def main() -> None:
     )
     fit_cmf_random = cmf_builder.fit_manual_cmf_model(
         id_col="ID",
-        offset_col="OFFSET",
+        offset_col="LOG_LENGTH",
         group_id_col="FC",
         manual_spec=cmf_random_spec,
         model="nb",

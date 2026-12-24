@@ -66,11 +66,14 @@ pip install "metacountregressor[full]"       # all optional dependencies
 pip install -U "jax[cuda]"                   # GPU-enabled JAX
 ```
 
-Quick import check:
+Check the installation, including a small NB2 fit:
 
 ```bash
-python -c "from metacountregressor import __version__; print(__version__)"
+python -m metacountregressor.doctor --smoke
 ```
+
+[Installation guide](https://github.com/zahern/MetaCount/blob/main/docs/installation.md):
+setup scripts for Windows, Linux and HPC, and troubleshooting.
 
 To work on the package itself:
 

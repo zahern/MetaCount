@@ -22,6 +22,84 @@ class CMFSearchResult:
     fitness: float
 
 
+def _validate_cmf_offset(df: pd.DataFrame, aadt_col: str,
+                         offset_col: Optional[str]) -> None:
+    """Raise if an offset already contains AADT.
+
+    Models that estimate a log(AADT) term already include traffic volume.  If
+    the offset is log(AADT) or log(total exposure) with AADT inside it, AADT
+    enters the linear predictor twice.  Detect the common column forms and
+    raise.
+    """
+    if offset_col is None or offset_col not in df.columns:
+        return
+    aadt = pd.to_numeric(df[aadt_col], errors="coerce").to_numpy(dtype=float)
+    off = pd.to_numeric(df[offset_col], errors="coerce").to_numpy(dtype=float)
+    valid = np.isfinite(aadt) & (aadt > 0) & np.isfinite(off)
+    if not np.any(valid):
+        return
+    aadt = aadt[valid]
+    off = off[valid]
+    log_aadt = np.log(aadt)
+    candidates = [("log(AADT)", log_aadt)]
+    if "LENGTH" in df.columns:
+        length = pd.to_numeric(
+            df["LENGTH"], errors="coerce"
+        ).to_numpy(dtype=float)[valid]
+        if (np.isfinite(length) & (length > 0)).all():
+            candidates.append(("log(AADT * LENGTH)", log_aadt + np.log(length)))
+            candidates.append((
+                "log(AADT * LENGTH * 365 / 1e8)",
+                np.log(aadt * length * 365.0 / 1e8),
+            ))
+            candidates.append(("log(AADT) / LENGTH", log_aadt / length))
+    if "EXPOSE" in df.columns:
+        expose = pd.to_numeric(
+            df["EXPOSE"], errors="coerce"
+        ).to_numpy(dtype=float)[valid]
+        if (np.isfinite(expose) & (expose > 0)).all():
+            candidates.append(("log(EXPOSE)", np.log(expose)))
+    for label, candidate in candidates:
+        if np.ptp(off) <= 1e-12 and np.ptp(candidate) <= 1e-12:
+            continue
+        if np.allclose(off, candidate, rtol=1e-7, atol=1e-7):
+            raise ValueError(
+                f"offset_col={offset_col!r} matches {label}. This model "
+                f"already estimates log({aadt_col!r}) as a predictor, so AADT "
+                "would be counted twice. Use a log-length offset (for "
+                "example np.log(df['LENGTH'])) or offset_col=None."
+            )
+
+
+def _manual_spec_terms(value) -> list[str]:
+    """Flatten term lists in a manual specification."""
+    if isinstance(value, dict):
+        return [term for item in value.values() for term in _manual_spec_terms(item)]
+    if isinstance(value, (list, tuple, set)):
+        return [term for item in value for term in _manual_spec_terms(item)]
+    if isinstance(value, str):
+        return [value]
+    return []
+
+
+def _validate_manual_spec_offset(df: pd.DataFrame, manual_spec: dict,
+                                 offset_col: Optional[str]) -> None:
+    """Reject an AADT-containing offset when a manual spec estimates log(AADT)."""
+    if offset_col is None or offset_col not in df.columns:
+        return
+    fields = ("fixed_terms", "rdm_terms", "rdm_cor_terms", "grouped_terms",
+              "hetro_in_means", "hetro_in_variances", "class_fixed",
+              "class_rdm_ind", "class_rdm_cor")
+    terms = _manual_spec_terms({key: manual_spec.get(key) for key in fields})
+    if not any("log_aadt" in term.lower() or "logaadt" in term.lower()
+               for term in terms):
+        return
+    aadt_col = next((col for col in df.columns
+                     if str(col).lower() == "aadt"), None)
+    if aadt_col is not None:
+        _validate_cmf_offset(df, aadt_col, offset_col)
+
+
 class CMFExperimentBuilder:
     """
     Thin package-friendly wrapper around the GA CMF search code.
@@ -105,6 +183,7 @@ class CMFExperimentBuilder:
         initvals: Optional[dict[str, Any]] = None,
     ):
         """Compile a legacy CMF result into an optional PyMC model."""
+        _validate_cmf_offset(self.df, self.aadt_col, offset_col)
         try:
             from .bayesian_model import build_bayesian_model
         except ImportError:
@@ -381,6 +460,7 @@ class CMFExperimentBuilder:
         offset_col: Optional[str] = None,
         group_id_col: Optional[str] = None,
     ) -> "ExperimentBuilder":
+        _validate_cmf_offset(self.df, self.aadt_col, offset_col)
         try:
             from .experiment_package import ExperimentBuilder
         except ImportError:
@@ -480,6 +560,7 @@ class CMFExperimentBuilder:
             raise ValueError(
                 f"CMF search requires strictly positive values in aadt_col='{self.aadt_col}'."
             )
+        _validate_cmf_offset(self.df, self.aadt_col, offset_col)
 
         df = self.df.copy()
         term_map = self._cmf_term_map()
@@ -676,6 +757,7 @@ class CMFExperimentBuilder:
         except ImportError:
             from experiment_package import ExperimentBuilder
 
+        _validate_cmf_offset(self.df, self.aadt_col, offset_col)
         df = self.df.copy()
         term_map = self._cmf_term_map()
         log_aadt_col = term_map[self.aadt_col]

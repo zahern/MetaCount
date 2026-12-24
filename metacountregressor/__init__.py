@@ -47,6 +47,10 @@ __all__ = [
     "cmf_at",
     "cmf_grid",
     "HierarchicalCMFSpec",
+    "predict_cmf_mean",
+    "counterfactual_cmf",
+    "FrozenForms",
+    "fit_forms",
     "LegacyCMFCapability",
     "LEGACY_CMF_CAPABILITIES",
     "HierarchySpec",
@@ -74,6 +78,8 @@ __all__ = [
     # Constraints & config
     "ModelConstraints",
     "SearchOutputConfig",
+    "save_fit",
+    "load_fit",
     # Significance-aware ranking and Wald inference
     "Candidate",
     "Term",
@@ -386,6 +392,8 @@ _EXPORTS = {
     "structural_equation_latex": (
         "random_parameter_structure", "structural_equation_latex"),
     "SearchOutputConfig": ("output_config", "SearchOutputConfig"),
+    "save_fit": ("output_config", "save_fit"),
+    "load_fit": ("output_config", "load_fit"),
     # Significance-aware ranking and Wald inference
     "Candidate": ("significance", "Candidate"),
     "Term": ("significance", "Term"),
@@ -538,6 +546,11 @@ _EXPORTS = {
     "TRANSFORMS": ("functional_forms", "TRANSFORMS"),
     "apply_transform": ("functional_forms", "apply_transform"),
     "expand_forms": ("functional_forms", "expand_forms"),
+    "FrozenForms": ("functional_forms", "FrozenForms"),
+    "fit_forms": ("functional_forms", "fit_forms"),
+    # Expected crashes and CMFs of a fitted two-tier model on new data
+    "predict_cmf_mean": ("cmf_counterfactual", "predict_cmf_mean"),
+    "counterfactual_cmf": ("cmf_counterfactual", "counterfactual_cmf"),
     "expand_interactions": ("functional_forms", "expand_interactions"),
     "poisson_bic_screen": ("functional_forms", "poisson_bic_screen"),
     "discover_best_form": ("functional_forms", "discover_best_form"),
