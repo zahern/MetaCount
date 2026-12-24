@@ -2170,6 +2170,23 @@ def aadt_variation_screen(data, variables, R=20, alpha=0.05, delta=2.0,
     return out
 
 
+def implied_correlation(params, labels, rho):
+    """Correlation matrix of the random coefficients, with the signs resolved.
+
+    ``rho`` is the correlation of the underlying draws.  A fitted sigma may be
+    negative, which reverses that coefficient, so two coefficients whose sigmas
+    differ in sign are correlated at ``-rho``.  Reading ``rho`` or the size of
+    the sigmas alone would report such a pair with the wrong sign.  Mixing
+    distributions other than the normal keep the sign but not the exact value.
+    """
+    names = [lab for lab in labels if lab.startswith("sigma_")]
+    signs = np.array([1.0 if params[labels.index(n)] >= 0 else -1.0
+                      for n in names])
+    matrix = float(rho or 0.0) * np.outer(signs, signs)
+    np.fill_diagonal(matrix, 1.0)
+    return pd.DataFrame(matrix, index=names, columns=names)
+
+
 def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                      forbid_together=None, upper_only=None, lower_only=None,
                      shape_vars=None, min_shape_lower=0,
@@ -2249,8 +2266,10 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
     # sigma: with draws u and -u the model is the same, though a *fixed* finite
     # draw set is not exactly symmetric, so the sign must NOT be flipped here —
     # that would move the parameters off the optimum of the very likelihood the
-    # draws define.  The sign is simply not identified; the catalogue reports the
-    # magnitude, and the reported fit stays exactly where the optimiser left it.
+    # draws define.  For independent terms the sign is simply not identified; the
+    # catalogue reports the magnitude, and the reported fit stays exactly where
+    # the optimiser left it.  With a correlation the relative signs do carry
+    # information, which ``implied_correlation`` reports.
     labels = G._param_labels(spec["upper"], spec["lower"], ru, rl,
                              spec["model"])
     se = np.sqrt(np.clip(np.diag(cov), 0, None))
@@ -2274,7 +2293,10 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
     ll = float("nan")
     bic = float("nan")
     hessian = None
-    n_params = int(G.count_params(ru, rl, spec["model"]))
+    # A non-zero correlation was chosen from the data, so it costs a parameter
+    # here exactly as it does in the search (``evaluate_model``).
+    correlated = bool(spec["rho"]) and sum(ru) + sum(rl) > 1
+    n_params = int(G.count_params(ru, rl, spec["model"])) + int(correlated)
     try:
         obj = G.make_objective(y, A, B, L, ru, rl, draws, R, spec["model"],
                                off, None, integration, 7)
@@ -2304,7 +2326,11 @@ def refit_and_report(data, spec, R=300, integration="halton", lrt=False,
                            catalogue=cat, attribution=attr, ll=ll, bic=bic,
                            lrt=lrt_tests, hessian=hessian,
                            n_params=n_params, n_obs=int(len(y)),
-                           labels=labels, mean_aadt_elasticity=elast,
+                           labels=labels,
+                           correlation=implied_correlation(
+                               np.asarray(res.params, dtype=float), labels,
+                               spec["rho"]),
+                           mean_aadt_elasticity=elast,
                            elasticity_spread=elast_spread,
                            elasticity_p05=float(elast_p05),
                            elasticity_p95=float(elast_p95),

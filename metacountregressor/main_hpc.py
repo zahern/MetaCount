@@ -751,7 +751,10 @@ def random_correlated(mean, chol_params, draws, K, dist_codes,
     L = L.at[diag].set(_positive_scale(L[diag]))
 
     z_corr = jnp.einsum("ij,njr->nir", L, draws)
-    scale = jnp.diag(L)
+    # The marginal SD of coefficient k is the norm of row k of L.  The diagonal
+    # alone is that SD only for the first coefficient; using it made the
+    # triangular and uniform marginals depend on the order of the variables.
+    scale = jnp.sqrt(jnp.sum(L ** 2, axis=1))
     if row_log_scale is not None:
         row_scale = jnp.exp(jnp.clip(row_log_scale, -12.0, 6.0))
         z_corr = z_corr * row_scale[:, :, None]

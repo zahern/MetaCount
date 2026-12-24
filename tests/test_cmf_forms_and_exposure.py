@@ -406,9 +406,13 @@ def test_exp06_correlated_normal_coefficients_and_unsupported_cases():
     assert predict_cmf_mean(params, spec, frame)[2] == pytest.approx(
         typical[2] * factor, rel=1e-6)
 
-    spec["dist_upper"] = ["uniform"]
-    with pytest.raises(NotImplementedError, match="correlated non-normal"):
-        predict_cmf_mean(params, spec, frame)
+    # Correlated non-normal pairs: see test_cmf_random_and_correlated.py.  Three
+    # or more have no one-factor form when the correlation is negative.
+    three = _spec(upper=["x", "z", "x2"], rand_upper=[True] * 3,
+                  dist_upper=["uniform"] * 3, rho=-0.3)
+    with pytest.raises(NotImplementedError, match="negative correlation"):
+        predict_cmf_mean([-4, 0.1, 0.2, 0.1, 0.2, 0.1, 0.2, 0.6], three,
+                         frame.assign(x2=1.0))
     spec["dist_upper"] = ["lognormal"]
     with pytest.raises(ValueError, match="no finite expected"):
         predict_cmf_mean(params, spec, frame)
