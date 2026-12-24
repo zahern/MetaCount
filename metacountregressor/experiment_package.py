@@ -241,30 +241,38 @@ def _param_names_for_spec(spec):
             names.append(f"membership(const) [Class {c + 1}]")
             names += [f"membership({m}) [Class {c + 1}]" for m in mem]
         return names
-    names = list(getattr(spec, "fixed_names", ()) or ())
-    zi = list(getattr(spec, "zi_names", ()) or ())
-    cor = list(getattr(spec, "random_cor_names", ()) or ())
-    ind = list(getattr(spec, "random_ind_names", ()) or ())
-    grp = list(getattr(spec, "grouped_names", ()) or ())
-    het = list(getattr(spec, "hetro_names", ()) or ())
-    names += [f"zi({n})" for n in zi]
-    names += [f"cor_mean({n})" for n in cor]
-    names += [f"chol({cor[i]},{cor[j]})"
-              for i in range(len(cor)) for j in range(i + 1)]
-    names += [f"mean({n})" for n in ind]
-    names += [f"sd({n})" for n in ind]
-    names += [f"group_mean({n})" for n in grp]
-    names += [f"group_sd({n})" for n in grp]
-    rand_total = len(cor) + len(ind)
-    if rand_total and het:
-        names += [f"hetro({r}|{z})" for r in (cor + ind) for z in het]
-    if getattr(spec, "model", None) == "nb":
-        names.append("dispersion")
-    elif getattr(spec, "model", None) in {
-        "lognormal", "gaussian", "tobit", "weibull", "loglogistic", "weibull_ph"
-    }:
-        names.append("sigma")
-    return names
+    try:
+        from .parameter_report import parameter_names
+    except ImportError:
+        from parameter_report import parameter_names
+    return parameter_names(spec)
+
+
+def _final_refit(evaluator, decision, algo, seed, config_id) -> dict:
+    """Refit a search winner once; print it, write the text report, return it.
+
+    A refit that fails must not lose the search, nor leave a report that looks
+    like a result: it is recorded as failed, with a warning and no text file.
+    """
+    try:
+        from .output_config import failed_model_record
+    except ImportError:
+        from output_config import failed_model_record
+
+    try:
+        record = refit_and_print(evaluator, decision)
+        if record is None:
+            record = failed_model_record("the selected structure is not valid")
+    except Exception as exc:
+        record = failed_model_record(f"{type(exc).__name__}: {exc}")
+    if record["status"] != "ok":
+        detail = record["error"] or record.get("convergence")
+        warnings.warn(f"Final refit {record['status']}: {detail}",
+                      RuntimeWarning, stacklevel=3)
+    if record["status"] != "failed":
+        save_run_summary_to_txt(evaluator, decision, algo, seed, config_id,
+                                record=record)
+    return record
 
 
 def _fit_stats_from(objective, result, data) -> dict:
@@ -554,12 +562,14 @@ except ImportError:
     from genetic_algorithm import MultiStartGA
 try:
     from .output_config import (
+        final_model_record,
         SearchOutputConfig,
         save_search_checkpoint,
         save_search_result,
     )
 except ImportError:
     from output_config import (
+        final_model_record,
         SearchOutputConfig,
         save_search_checkpoint,
         save_search_result,
@@ -2658,7 +2668,7 @@ class ExperimentBuilder:
     def fit_manual_model(
         self,
         manual_spec: Dict[str, Any],
-        model: str = "poisson",
+        model: Optional[str] = None,
         df: Optional[pd.DataFrame] = None,
         R: int = 200,
         print_report: bool = False,
@@ -2678,6 +2688,14 @@ class ExperimentBuilder:
         _lc_fallback_applied: bool = False,
         _fallback_slsqp: bool = False,
     ) -> Dict[str, Any]:
+        """Fit one specification and return its named, reportable results.
+
+        ``model`` defaults to the family in ``manual_spec``: ``"nb"`` when its
+        ``dispersion`` is on, otherwise ``"poisson"``.  Save the result with
+        ``output_config.save_fit``.
+        """
+        if model is None:
+            model = "nb" if manual_spec.get("dispersion", 0) else "poisson"
         de_report: dict[str, Any] = {
             "enabled": bool(continuous_de_warm_start),
             "single_class": None,
@@ -3254,11 +3272,20 @@ class ExperimentBuilder:
             coefs = {"names": [], "params": {}, "bse": {},
                      "tvalues": {}, "pvalues": {}}
 
+        report = named_df.attrs.get("report") if named_df is not None else None
         return FitResult({
             "result": result,
             "data": data,
             "spec": spec,
             "manual_spec": manual_spec,
+            "random_effects": getattr(report, "random_effects", None),
+            "final_model": final_model_record(
+                params=result.params if hasattr(result, "params") else result.x,
+                objective=objective, data=data, spec=spec,
+                manual_spec=manual_spec,
+                table=named if hasattr(named, "columns") else summary,
+                summary_text=summary_text,
+                draws={"source": "builder default", "R": int(R)}),
             "summary": summary,
             "param_index": param_index,
             "predictions": (
@@ -5127,10 +5154,10 @@ class ExperimentBuilder:
             print(f"  Membership-only vars  : {n_mem_7}  (role 7)")
             print(f"  Membership+fixed vars : {n_mem_8}  (role 8)")
 
+            final_model = {"status": "not run"}
             if refit and not _evaluator_is_survival(evaluator):
-                refit_and_print(evaluator, best_solution)
-                save_run_summary_to_txt(evaluator, best_solution,
-                                        algo, seed, config_id)
+                final_model = _final_refit(evaluator, best_solution,
+                                           algo, seed, config_id)
             elif refit:
                 # The survival evaluator already fitted SurvivalModel; the
                 # count-model refit below would crash on model='weibull_ph'
@@ -5159,6 +5186,7 @@ class ExperimentBuilder:
                     getattr(solver, "no_distinct_neighbor", False)
                 ),
             }
+            result["final_model"] = final_model
             attach_failure_diagnostics(result, evaluator, summarize=True)
             metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:
@@ -5263,10 +5291,10 @@ class ExperimentBuilder:
             print(f"  Membership-only vars  : {n_mem_7}  (role 7)")
             print(f"  Membership+fixed vars : {n_mem_8}  (role 8)")
 
+            final_model = {"status": "not run"}
             if refit and not _evaluator_is_survival(evaluator):
-                refit_and_print(evaluator, best_solution)
-                save_run_summary_to_txt(evaluator, best_solution,
-                                        algo, seed, config_id)
+                final_model = _final_refit(evaluator, best_solution,
+                                           algo, seed, config_id)
             elif refit:
                 print("  [refit] survival/hazard model: using evaluator fit")
             else:
@@ -5288,6 +5316,7 @@ class ExperimentBuilder:
                     getattr(solver, "no_distinct_neighbor", False)
                 ),
             }
+            result["final_model"] = final_model
             attach_failure_diagnostics(result, evaluator, summarize=True)
             metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:
@@ -5345,6 +5374,7 @@ class ExperimentBuilder:
             # result was purely a missing-key bug, not a search failure.
             solutions = np.asarray(result.get("solutions"))
             scores    = np.asarray(result.get("scores"))
+            final_model = {"status": "not run"}
             if solutions.size and scores.size:
                 if solutions.ndim == 1:
                     # Single-objective: optimize() already reduced to one
@@ -5374,9 +5404,8 @@ class ExperimentBuilder:
                 print(f"  Best BIC              : {best_score:.4f}")
 
                 if refit and not _evaluator_is_survival(evaluator):
-                    refit_and_print(evaluator, best_solution)
-                    save_run_summary_to_txt(evaluator, best_solution,
-                                            algo, seed, config_id)
+                    final_model = _final_refit(evaluator, best_solution,
+                                               algo, seed, config_id)
                 elif refit:
                     print("  [refit] survival/hazard model: using evaluator fit")
                 else:
@@ -5386,6 +5415,7 @@ class ExperimentBuilder:
                       "best_solution/best_score left unset.")
 
             metadata["elapsed_seconds"] = _time.time() - _t0
+            result["final_model"] = final_model
             attach_failure_diagnostics(result, evaluator, summarize=True)
             metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:
@@ -5472,16 +5502,17 @@ class ExperimentBuilder:
                 ),
             }
 
+            final_model = {"status": "not run"}
             if refit and not _evaluator_is_survival(evaluator):
-                refit_and_print(evaluator, best_solution)
-                save_run_summary_to_txt(evaluator, best_solution,
-                                        algo, seed, config_id)
+                final_model = _final_refit(evaluator, best_solution,
+                                           algo, seed, config_id)
             elif refit:
                 print("  [refit] survival/hazard model: using survival evaluator fit")
             else:
                 print("  [refit] skipped (refit=False)")
 
             metadata["elapsed_seconds"] = _time.time() - _t0
+            result["final_model"] = final_model
             attach_failure_diagnostics(result, evaluator, trackers=[obj], summarize=True)
             metadata["failure_counts"] = dict(result.get("failure_counts", {}))
             if output_config is not None:

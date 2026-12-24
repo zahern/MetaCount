@@ -971,8 +971,9 @@ class AFTFitter:
                     i += 1
 
         if spec.Kh > 0 and spec.K_random_total > 0:
-            for rnd in list(spec.random_cor_names) + list(spec.random_ind_names):
-                for z in spec.hetro_names:
+            # The likelihood reshapes this block to (helpers, coefficients).
+            for z in spec.hetro_names:
+                for rnd in list(spec.random_cor_names) + list(spec.random_ind_names):
                     names.append(f"hetro({rnd}|{z})")
 
         names.append("sigma")

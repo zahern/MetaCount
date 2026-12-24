@@ -72,6 +72,10 @@ import pandas as pd
 from dataclasses import dataclass, replace
 from functools import partial
 from scipy import stats as scipy_stats
+try:
+    from .parameter_report import align_gse_scores
+except ImportError:
+    from parameter_report import align_gse_scores
 
 try:
     from .search_errors import expected_failure
@@ -403,6 +407,7 @@ def build_jax_data(
     hetro_var_cols=None,
     gse_cols=None,
     gse_scores=None,
+    gse_random_vars=None,
     offset_col=None,
     draws_ind=None,
     draws_cor=None,
@@ -564,7 +569,10 @@ def build_jax_data(
     # GSE gradient scores (N, P, Kgse): explicit array wins, else df columns.
     # Callers standardise via random_parameter_structure.standardise_scores.
     if gse_scores is not None:
-        _g = np.asarray(gse_scores, dtype=float)
+        _g = align_gse_scores(
+            gse_scores, list(random_cor_cols) + list(random_ind_cols),
+            np.sort(pd.unique(df[id_col])), declared=gse_random_vars,
+            input_order=pd.unique(df[id_col]))
         if _g.ndim == 2:
             _g = np.broadcast_to(_g[:, None, :], (N, P, _g.shape[1])).copy()
         _G = _g
@@ -806,6 +814,7 @@ def build_model_from_manual_spec(
         hetro_var_cols=hetro_var_cols,
         gse_cols=gse_cols,
         gse_scores=gse_scores,
+        gse_random_vars=manual_spec.get("gse_random_vars"),
         zi_cols=zi_cols,
         membership_cols=membership_cols,
         class_membership_cols=class_membership,   # NEW: per-class membership lists
@@ -2085,7 +2094,7 @@ def _seed_classes_from_clusters(
 # ═══════════════════════════════════════════════════════════════════════
 
 def print_summary(result, objective, data, spec: ModelSpec,
-                  param_index, se=None, return_df=None):
+                  param_index, se=None, return_df=None, cov=None):
     """
     Full model summary.  For LC models with membership variables the
     gamma matrix is printed as a proper table (one column per membership
@@ -2108,7 +2117,9 @@ def print_summary(result, objective, data, spec: ModelSpec,
                                else result.x)
 
         if se is None:
-            se_np = np.asarray(compute_standard_errors(params_np, objective))
+            se_np, cov = compute_standard_errors(params_np, objective,
+                                                 return_covariance=True)
+            se_np = np.asarray(se_np)
         else:
             se_np = np.asarray(se)
 
@@ -2203,7 +2214,10 @@ def print_summary(result, objective, data, spec: ModelSpec,
                 print_summary(
                     result=dummy, objective=obj_c, data=_data_c,
                     spec=_spec_c,
-                    param_index=_base_idx_c, se=se_all[c]
+                    param_index=_base_idx_c, se=se_all[c],
+                    cov=(None if cov is None else
+                         cov[class_offsets[c]:class_offsets[c] + class_K_base[c],
+                             class_offsets[c]:class_offsets[c] + class_K_base[c]])
                 )
             except Exception as exc:
                 print(f"\n  [fitness error] {exc}")
@@ -2323,7 +2337,8 @@ def print_summary(result, objective, data, spec: ModelSpec,
         _named_df = None
         try:
             _named_df = _orig_print(
-                result, objective, data, spec, param_index, se=se, return_df=True
+                result, objective, data, spec, param_index, se=se,
+                return_df=True, cov=cov
             )
         except TypeError:
             _orig_print(result, objective, data, spec, param_index, se=se)
