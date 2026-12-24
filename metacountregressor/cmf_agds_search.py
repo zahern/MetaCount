@@ -30,6 +30,7 @@ try:
     from .significance import (
         Candidate,
         Term,
+        POST_SELECTION_NOTE,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
         inference_from_hessian,
@@ -42,6 +43,7 @@ except ImportError:  # flat import fallback
     from significance import (
         Candidate,
         Term,
+        POST_SELECTION_NOTE,
         coerce_ranking_policy,
         evaluate as evaluate_ranking,
         inference_from_hessian,
@@ -572,8 +574,18 @@ class CMFAGDSObjective:
                  min_shape_lower=0, min_elasticity_spread=0.0,
                  max_insig=None, pareto=False, offset_mode="log_length",
                  cmf_form="auto", allow_both=True, group=None,
-                 group_choices=(), genes="slots", ranking_policy=None):
+                 group_choices=(), genes="slots", ranking_policy=None,
+                 insignificance_penalty=5.0):
         self.ranking_policy = coerce_ranking_policy(ranking_policy)
+        # Points ``bic`` mode adds per insignificant term.  5.0 is the rule the
+        # archived searches used, so "bic" mode ranks by BIC + 5 * n_insig;
+        # pass 0.0 to rank by BIC alone.  The significance modes take their
+        # penalties from ``ranking_policy`` and never charge this one as well.
+        self.insignificance_penalty = float(insignificance_penalty)
+        if (not np.isfinite(self.insignificance_penalty)
+                or self.insignificance_penalty < 0):
+            raise ValueError(
+                "insignificance_penalty must be finite and non-negative")
         # The column the random coefficients are drawn over.  It travels with
         # the objective because it is part of the specification: without it a
         # random parameter is heterogeneity across rows, and the partial-pooling
@@ -1458,7 +1470,7 @@ class CMFAGDSObjective:
                tuple(sp["rand_upper"]), tuple(sp["rand_lower"]),
                tuple(d for d, r in zip(sp["dist_upper"], sp["rand_upper"]) if r),
                tuple(d for d, r in zip(sp["dist_lower"], sp["rand_lower"]) if r),
-               sp["model"], sp["rho"])
+               sp["model"], sp["rho"], sp["group"])
         spec_fp = spec_fingerprint(sp)
         if key in self.cache:
             out = dict(self.cache[key])
@@ -1513,6 +1525,10 @@ class CMFAGDSObjective:
                 n_insig = 1e12
             else:
                 n_insig = int(n_insig)
+                if self.insignificance_penalty != 5.0 and np.isfinite(raw_bic):
+                    # The engine's own return value always charges 5 per term.
+                    fit = raw_bic + self.insignificance_penalty * n_insig
+            legacy_score = fit
             if not np.isfinite(fit):
                 self.failure_tracker.record(
                     NumericalEstimationError(
@@ -1550,16 +1566,19 @@ class CMFAGDSObjective:
             failed = True
         ranking_summary = None
         if not failed:
-            ranking_bic = fit if self.ranking_policy.mode == "bic" else raw_bic
             candidate = _candidate_from_cmf_info(
                 info,
-                ranking_bic,
+                raw_bic,
                 ",".join(str(int(v)) for v in layout),
             )
+            if self.ranking_policy.mode == "bic" and np.isfinite(raw_bic):
+                candidate.legacy_penalty = legacy_score - raw_bic
             decision = evaluate_ranking(candidate, self.ranking_policy, final=False)
             ranking_summary = decision.as_dict()
             if gate_rejected:
                 fit = 1e12
+            elif self.ranking_policy.mode == "bic":
+                fit = min(legacy_score, 1e12)
             elif np.isfinite(decision.score) and decision.score < 1e12:
                 fit = float(decision.score)
             else:
@@ -1571,6 +1590,13 @@ class CMFAGDSObjective:
             "n_insig": n_insig,
         }
         if ranking_summary is not None:
+            # ``bic`` is the search objective, kept under its historical name;
+            # these report its parts: BIC (``bic_raw``), penalties, and the sum.
+            result["ranking_score"] = fit
+            result["significance_penalty"] = (
+                ranking_summary["significance_penalty"]
+                + ranking_summary["unavailable_penalty"]
+                + ranking_summary["hierarchy_penalty"])
             result["ranking_summary"] = ranking_summary
         if coefficients:
             result["coefficients"] = coefficients
@@ -1737,6 +1763,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "ranking_policy": policy.mode,
                         "ranking_eligible": ranking_eligible,
                         "ranking_score": ranking_score,
+                        "significance_penalty": (
+                            ranking_score - raw_bic
+                            if np.isfinite(raw_bic) else float("nan")),
+                        "inference_note": POST_SELECTION_NOTE,
                         "significance_ranking": ranking_payload,
                         "pareto_front": front,
                         "pareto_size": len(front),
@@ -1752,6 +1782,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
             fit = float(res[1])
             raw_bic = fit
             ranking_score = fit
+            if policy.mode == "bic" and fit < 1e12:
+                # The incumbent score includes the insignificance penalty; the
+                # cached evaluation holds the BIC on its own.
+                raw_bic = float(obj.get_fitness(layout).get("bic_raw", fit))
             # Single-objective AGDS returns the per-generation incumbent trace
             # as positions 4-6.  Persist it so a completed run can show
             # convergence, not just the final winner.
@@ -1820,6 +1854,10 @@ def run_agds_search(data, variables, seeds=(0,), pop_size=12, generations=10,
                         "ranking_policy": policy.mode,
                         "ranking_eligible": ranking_eligible,
                         "ranking_score": ranking_score,
+                        "significance_penalty": (
+                            ranking_score - raw_bic
+                            if np.isfinite(raw_bic) else float("nan")),
+                        "inference_note": POST_SELECTION_NOTE,
                         "significance_ranking": ranking_payload,
                         "failure_counts": dict(diag["failure_counts"]),
                         "failures": [dict(f) for f in diag["failures"]],

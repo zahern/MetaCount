@@ -27,6 +27,12 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 import numpy as np
 from scipy.stats import chi2, norm
 
+POST_SELECTION_NOTE = (
+    "P-values come from the same data that selected the specification, so they "
+    "are exploratory: they ignore the search and are typically too small. "
+    "Confirm selected terms on data the search did not use."
+)
+
 RANKING_MODES = ("bic", "significance_constrained", "significance_penalized")
 
 _BOUNDARY_KINDS = frozenset(
@@ -150,9 +156,14 @@ class Candidate:
     parameter_names: tuple[str, ...] = ()
     inference_scope: str = "exploratory"
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Penalty a search already charges in ``bic`` mode (the CMF searches charge
+    # 5 per insignificant term).  Kept apart from ``bic`` so that ``bic`` is
+    # always the information criterion itself.
+    legacy_penalty: float = 0.0
 
     def __post_init__(self) -> None:
         self.id = str(self.id)
+        self.legacy_penalty = float(self.legacy_penalty)
         self.terms = tuple(self.terms or ())
         self.parameter_names = tuple(str(n) for n in (self.parameter_names or ()))
         self.inference_scope = str(self.inference_scope or "exploratory")
@@ -183,6 +194,12 @@ class RankingPolicy:
         ``penalty_per_term``.
     require_refit
         When true, final selection requires ``Candidate.refit_ok is True``.
+    exempt_terms
+        Names of terms that are never screened, for example
+        ``("alpha0", "beta0")``.  The p-value of an intercept depends on the
+        units of the covariates (AADT in vehicles or in thousands), so
+        screening it changes the ranking of statistically identical models.
+        Empty by default, which keeps the historical screen.
     """
 
     mode: str = "bic"
@@ -191,8 +208,12 @@ class RankingPolicy:
     penalty_unavailable: Optional[float] = None
     penalty_hierarchy: Optional[float] = None
     require_refit: bool = False
+    exempt_terms: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        exempt = self.exempt_terms
+        exempt = (exempt,) if isinstance(exempt, str) else tuple(exempt or ())
+        object.__setattr__(self, "exempt_terms", tuple(str(n) for n in exempt))
         mode = str(self.mode).strip().lower()
         if mode not in RANKING_MODES:
             raise ValueError(
@@ -772,7 +793,15 @@ def joint_wald_test(
 
 @dataclass(frozen=True)
 class RankingDecision:
-    """Outcome of applying a policy to one candidate."""
+    """Outcome of applying a policy to one candidate.
+
+    For an eligible candidate ``score`` is always ``bic`` plus the three
+    penalties, so no part of a ranking is hidden inside a single number.
+    ``insignificant_terms`` and ``unavailable_terms`` are reported in every
+    mode, including ``bic`` where they do not change the score.
+    ``unsupported_variance_terms`` lists random-effect scales without
+    boundary-valid evidence; a significant mean effect says nothing about them.
+    """
 
     candidate: Candidate
     mode: str
@@ -785,6 +814,10 @@ class RankingDecision:
     hierarchy_violations: tuple[str, ...] = ()
     terms: tuple[Term, ...] = ()
     refit_required: bool = False
+    significance_penalty: float = 0.0
+    unavailable_penalty: float = 0.0
+    hierarchy_penalty: float = 0.0
+    unsupported_variance_terms: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Serializable summary (without the Candidate object)."""
@@ -795,6 +828,11 @@ class RankingDecision:
             "eligible": bool(self.eligible),
             "score": self.score,
             "bic": self.bic,
+            "significance_penalty": self.significance_penalty,
+            "unavailable_penalty": self.unavailable_penalty,
+            "hierarchy_penalty": self.hierarchy_penalty,
+            "unsupported_variance_terms": list(self.unsupported_variance_terms),
+            "inference_note": POST_SELECTION_NOTE,
             "reason": self.reason,
             "insignificant_terms": list(self.insignificant_terms),
             "unavailable_terms": list(self.unavailable_terms),
@@ -977,30 +1015,11 @@ def evaluate(
         terms: tuple[Term, ...] = ()
     else:
         terms = tuple(_resolve_term(t, candidate) for t in candidate.terms)
-    hierarchy = _hierarchy_violations(terms)
-    require_refit = bool(policy.require_refit) or (
-        final and policy.mode != "bic"
-    )
-
-    if policy.mode == "bic":
-        eligible = bool(np.isfinite(bic))
-        return RankingDecision(
-            candidate=candidate,
-            mode=policy.mode,
-            eligible=eligible,
-            score=float(bic) if eligible else float("inf"),
-            bic=float(bic),
-            reason="" if eligible else "finite BIC unavailable",
-            terms=terms,
+    if policy.exempt_terms:
+        terms = tuple(
+            replace(t, required=False) if t.name in policy.exempt_terms else t
+            for t in terms
         )
-
-    reasons: list[str] = []
-    if not np.isfinite(bic):
-        reasons.append("finite BIC unavailable")
-    if candidate.refit_ok is False:
-        reasons.append("final refit failed")
-    if require_refit and candidate.refit_ok is not True:
-        reasons.append("final refit verification missing")
     required = [t for t in terms if t.active and t.required]
     unavailable_terms = tuple(
         t.name for t in required if not t.available or not np.isfinite(t.effective_p_value)
@@ -1012,6 +1031,43 @@ def evaluate(
         and np.isfinite(t.effective_p_value)
         and t.effective_p_value > policy.alpha
     )
+    unsupported_variance = tuple(
+        t.name
+        for t in terms
+        if t.active
+        and t.is_boundary
+        and not (t.available and t.effective_p_value <= policy.alpha)
+    )
+    hierarchy = _hierarchy_violations(terms)
+    require_refit = bool(policy.require_refit) or (
+        final and policy.mode != "bic"
+    )
+
+    if policy.mode == "bic":
+        eligible = bool(np.isfinite(bic))
+        return RankingDecision(
+            candidate=candidate,
+            mode=policy.mode,
+            eligible=eligible,
+            score=(
+                float(bic) + candidate.legacy_penalty if eligible else float("inf")
+            ),
+            bic=float(bic),
+            reason="" if eligible else "finite BIC unavailable",
+            insignificant_terms=insignificant_terms,
+            unavailable_terms=unavailable_terms,
+            terms=terms,
+            significance_penalty=candidate.legacy_penalty,
+            unsupported_variance_terms=unsupported_variance,
+        )
+
+    reasons: list[str] = []
+    if not np.isfinite(bic):
+        reasons.append("finite BIC unavailable")
+    if candidate.refit_ok is False:
+        reasons.append("final refit failed")
+    if require_refit and candidate.refit_ok is not True:
+        reasons.append("final refit verification missing")
     if policy.mode == "significance_constrained":
         if unavailable_terms:
             reasons.append("required inference unavailable")
@@ -1032,6 +1088,7 @@ def evaluate(
             hierarchy_violations=hierarchy,
             terms=terms,
             refit_required=require_refit,
+            unsupported_variance_terms=unsupported_variance,
         )
 
     # significance_penalized keeps candidates in the ranking but adds an
@@ -1040,13 +1097,13 @@ def evaluate(
     eligible = bool(np.isfinite(bic)) and not (
         candidate.refit_ok is False or (require_refit and candidate.refit_ok is not True)
     )
+    significance_penalty = float(policy.penalty_per_term) * len(insignificant_terms)
+    unavailable_penalty = float(policy.unavailable_penalty) * len(unavailable_terms)
+    hierarchy_penalty = float(policy.hierarchy_penalty) * len(hierarchy)
     score = float("inf")
     if eligible:
         score = (
-            float(bic)
-            + float(policy.penalty_per_term) * len(insignificant_terms)
-            + float(policy.unavailable_penalty) * len(unavailable_terms)
-            + float(policy.hierarchy_penalty) * len(hierarchy)
+            float(bic) + significance_penalty + unavailable_penalty + hierarchy_penalty
         )
     if not eligible:
         reasons = [r for r in reasons if r]
@@ -1062,6 +1119,10 @@ def evaluate(
         hierarchy_violations=hierarchy,
         terms=terms,
         refit_required=require_refit,
+        significance_penalty=significance_penalty,
+        unavailable_penalty=unavailable_penalty,
+        hierarchy_penalty=hierarchy_penalty,
+        unsupported_variance_terms=unsupported_variance,
     )
 
 
@@ -1110,6 +1171,7 @@ rank_candidates = rank
 select_winner = winner
 
 __all__ = [
+    "POST_SELECTION_NOTE",
     "RANKING_MODES",
     "Term",
     "Candidate",
