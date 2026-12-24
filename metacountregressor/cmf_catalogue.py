@@ -916,8 +916,8 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     be read from the fit.  Grouped terms are also normal-mixing only, for the
     same reason as the correlated ones.
 
-    Helpers enter ``build_eta`` averaged over the panel (``jnp.mean(..., axis=1)``),
-    so ``w`` is the panel mean of the helper.  With one row per site — as in the
+    Helpers enter ``build_eta`` averaged over the site's observed years, so ``w``
+    is that mean of the helper.  With one row per site — as in the
     CMF deliverable — that is just the site's value.
     """
     params = np.asarray(params, dtype=float)

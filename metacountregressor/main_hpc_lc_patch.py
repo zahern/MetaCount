@@ -74,6 +74,10 @@ from functools import partial
 from scipy import stats as scipy_stats
 
 try:
+    from .panel_means import panel_mean
+except ImportError:
+    from panel_means import panel_mean
+try:
     from .search_errors import expected_failure
 except ImportError:  # flat import fallback
     from search_errors import expected_failure
@@ -1126,7 +1130,8 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
             gamma_list.append(gamma_c)
             # Build Z_c for this class transition
             if Kc > 0:
-                Z_sub = jnp.mean(data["Xmem"][:, :, list(idx_tup)], axis=1)  # (N, Kc)
+                Z_sub = panel_mean(data["Xmem"][:, :, list(idx_tup)],
+                                   data.get("mask"))  # (N, Kc)
                 Z_c = jnp.concatenate([jnp.ones((N, 1)), Z_sub], axis=1)      # (N, Kc+1)
             else:
                 Z_c = jnp.ones((N, 1))  # intercept only
@@ -1443,13 +1448,13 @@ def fit_em(init_params, data, spec: ModelSpec,
             class_data.append(data)
 
     # Build per-class Z matrices (one per non-reference class) — fixed for all iters
-    Xmem_np = np.array(data["Xmem"])  # (N, P, K_mem)
+    Zmem = np.array(panel_mean(data["Xmem"], data.get("mask")))  # (N, K_mem)
     Z_mats = []   # list of (N, Kc+1) arrays, one per non-reference class
     for _c in range(C - 1):
         idx_tup = cm_idx[_c]
         Kc = len(idx_tup)
         if Kc > 0:
-            Z_sub = np.mean(Xmem_np[:, :, list(idx_tup)], axis=1)  # (N, Kc)
+            Z_sub = Zmem[:, list(idx_tup)]  # (N, Kc)
             Z_c = np.concatenate([np.ones((N, 1)), Z_sub], axis=1)  # (N, Kc+1)
         else:
             Z_c = np.ones((N, 1))  # intercept only
@@ -1748,13 +1753,13 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
             class_data.append(data)
 
     # Build per-class Z matrices (fixed for all SQUAREM iters)
-    Xmem_np = np.array(data["Xmem"])
+    Zmem = np.array(panel_mean(data["Xmem"], data.get("mask")))
     Z_mats = []
     for _c in range(C - 1):
         idx_tup = cm_idx[_c]
         Kc = len(idx_tup)
         if Kc > 0:
-            Z_sub = np.mean(Xmem_np[:, :, list(idx_tup)], axis=1)
+            Z_sub = Zmem[:, list(idx_tup)]
             Z_c = np.concatenate([np.ones((N, 1)), Z_sub], axis=1)
         else:
             Z_c = np.ones((N, 1))
@@ -2127,13 +2132,13 @@ def print_summary(result, objective, data, spec: ModelSpec,
             g_off += (Kc + 1)
 
         # Compute marginal class probabilities with per-class Z mats
-        Xmem_np = np.array(data["Xmem"])
+        Zmem = np.array(panel_mean(data["Xmem"], data.get("mask")))
         N = int(data["y"].shape[0])
         logits_cols = []
         for _c in range(C - 1):
             idx_tup = cm_idx[_c]
             if len(idx_tup) > 0:
-                Z_sub = np.mean(Xmem_np[:, :, list(idx_tup)], axis=1)
+                Z_sub = Zmem[:, list(idx_tup)]
                 Z_c = np.concatenate([np.ones((N, 1)), Z_sub], axis=1)
             else:
                 Z_c = np.ones((N, 1))
@@ -2429,12 +2434,12 @@ def compute_lc_posteriors(params, data, spec: ModelSpec):
     cm_idx = getattr(spec, 'class_membership_idx', ())
     if not cm_idx or len(cm_idx) != C - 1 or K_mem == 0:
         cm_idx = tuple(tuple(range(K_mem)) for _ in range(C - 1))
-    Xmem = _np.array(data["Xmem"])
+    Zmem = _np.array(panel_mean(data["Xmem"], data.get("mask")))
     logits_cols = []
     for _c in range(C - 1):
         idx_tup = cm_idx[_c]
         if len(idx_tup) > 0:
-            Z_sub = _np.mean(Xmem[:, :, list(idx_tup)], axis=1)
+            Z_sub = Zmem[:, list(idx_tup)]
             Z_c = _np.concatenate([_np.ones((N, 1)), Z_sub], axis=1)
         else:
             Z_c = _np.ones((N, 1))
