@@ -74,6 +74,8 @@ __all__ = [
     # Constraints & config
     "ModelConstraints",
     "SearchOutputConfig",
+    "save_fit",
+    "load_fit",
     # Significance-aware ranking and Wald inference
     "Candidate",
     "Term",
@@ -386,6 +388,8 @@ _EXPORTS = {
     "structural_equation_latex": (
         "random_parameter_structure", "structural_equation_latex"),
     "SearchOutputConfig": ("output_config", "SearchOutputConfig"),
+    "save_fit": ("output_config", "save_fit"),
+    "load_fit": ("output_config", "load_fit"),
     # Significance-aware ranking and Wald inference
     "Candidate": ("significance", "Candidate"),
     "Term": ("significance", "Term"),

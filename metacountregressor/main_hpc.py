@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 import os
 import gc
+import io
 import itertools
 from functools import partial
 from typing import NamedTuple as TypingNamedTuple
@@ -61,6 +62,10 @@ except ImportError:
         nb2_logpmf,
         nb2_logpmf_from_mean,
     )
+try:
+    from .parameter_report import align_gse_scores
+except ImportError:
+    from parameter_report import align_gse_scores
 try:
     from .search_fingerprint import spec_fingerprint
 except ImportError:
@@ -751,7 +756,10 @@ def random_correlated(mean, chol_params, draws, K, dist_codes,
     L = L.at[diag].set(_positive_scale(L[diag]))
 
     z_corr = jnp.einsum("ij,njr->nir", L, draws)
-    scale = jnp.diag(L)
+    # The marginal SD of coefficient k is the norm of row k of L.  The diagonal
+    # alone is that SD only for the first coefficient; using it made the
+    # triangular and uniform marginals depend on the order of the variables.
+    scale = jnp.sqrt(jnp.sum(L ** 2, axis=1))
     if row_log_scale is not None:
         row_scale = jnp.exp(jnp.clip(row_log_scale, -12.0, 6.0))
         z_corr = z_corr * row_scale[:, :, None]
@@ -1456,6 +1464,7 @@ def build_model_from_manual_spec(
         hetro_var_cols=hetro_var_cols,
         gse_cols=gse_cols,
         gse_scores=gse_scores,
+        gse_random_vars=manual_spec.get("gse_random_vars"),
         zi_cols=zi_cols,
         offset_col=offset_col,
         draws_ind=draws_ind,
@@ -1590,6 +1599,7 @@ def build_jax_data(
     hetro_var_cols=None,
     gse_cols=None,
     gse_scores=None,
+    gse_random_vars=None,
     offset_col=None,
     draws_ind=None,
     draws_cor=None,
@@ -1747,7 +1757,10 @@ def build_jax_data(
     # gse_scores with shape (N, Kgse) / (N, P, Kgse).  Callers standardise
     # via random_parameter_structure.standardise_scores first.
     if gse_scores is not None:
-        _g = np.asarray(gse_scores, dtype=float)
+        _g = align_gse_scores(
+            gse_scores, list(random_cor_cols) + list(random_ind_cols),
+            np.sort(pd.unique(df[id_col])), declared=gse_random_vars,
+            input_order=pd.unique(df[id_col]))
         if _g.ndim == 2:
             _g = np.broadcast_to(_g[:, None, :], (N, P, _g.shape[1])).copy()
         G = _g
@@ -2508,7 +2521,8 @@ def compute_predictions(params, data, spec):
     return predict_model(params, data, spec, level="draws")["draws"]
 
     
-def compute_standard_errors(params, objective, return_diagnostics=False):
+def compute_standard_errors(params, objective, return_diagnostics=False,
+                            hessian=None, return_covariance=False):
     """Compute Hessian SEs without hiding invalid curvature.
 
     The Hessian is normalised by its diagonal before eigendecomposition so
@@ -2518,7 +2532,10 @@ def compute_standard_errors(params, objective, return_diagnostics=False):
     ``NaN`` SEs and are listed in the optional diagnostics result.
 
     The default return value remains the historical SE array.  Set
-    ``return_diagnostics=True`` to receive ``(se, diagnostics)``.
+    ``return_diagnostics=True`` to receive ``(se, diagnostics)``, and
+    ``return_covariance=True`` to append the full covariance matrix, whose rows
+    are ``NaN`` for parameters without a valid SE.  ``hessian`` reuses one that
+    has already been computed.
     """
     params_np = np.asarray(params, dtype=float).reshape(-1)
     diagnostics = {
@@ -2531,13 +2548,20 @@ def compute_standard_errors(params, objective, return_diagnostics=False):
         "status": "failed",
     }
 
+    covariance_out = np.full((len(params_np), len(params_np)), np.nan)
+
     def _return(se):
-        se_jax = jnp.asarray(se, dtype=float)
-        return (se_jax, diagnostics) if return_diagnostics else se_jax
+        out = (jnp.asarray(se, dtype=float),)
+        if return_diagnostics:
+            out += (diagnostics,)
+        if return_covariance:
+            out += (covariance_out,)
+        return out if len(out) > 1 else out[0]
 
     try:
-        hess_fn = jax.jit(jax.hessian(objective))
-        hess_raw = np.asarray(hess_fn(jnp.asarray(params_np)), dtype=float)
+        if hessian is None:
+            hessian = jax.jit(jax.hessian(objective))(jnp.asarray(params_np))
+        hess_raw = np.asarray(hessian, dtype=float)
     except Exception as exc:
         diagnostics["status"] = f"hessian_failed: {exc}"
         return _return(np.full(len(params_np), np.nan))
@@ -2602,6 +2626,10 @@ def compute_standard_errors(params, objective, return_diagnostics=False):
         | (bad_leverage > 0.25)
     )
     se[unreliable] = np.nan
+    if positive.any():
+        covariance_out = covariance.copy()
+        covariance_out[unreliable, :] = np.nan
+        covariance_out[:, unreliable] = np.nan
     diagnostics["unreliable_indices"] = np.flatnonzero(unreliable).tolist()
 
     positive_eigenvalues = eigvals[positive]
@@ -2683,6 +2711,7 @@ def compute_regularized_estimates(
     param_index: dict,
     variant: str = "k3d3",
     check_multicollinearity: bool = True,
+    hessian=None,
 ):
     """
     Apply PARTE post-MLE shrinkage to the fixed-effect coefficients,
@@ -2743,7 +2772,8 @@ def compute_regularized_estimates(
     # so we can feed it directly into the JAX-native PARTE path without
     # any numpy round-trip.  Wrapped in jit so the forward-over-forward
     # helpers compile as one executable instead of many tiny ones.
-    hess_jax = jax.jit(jax.hessian(objective))(params_jax)
+    hess_jax = (jax.jit(jax.hessian(objective))(params_jax)
+                if hessian is None else jnp.asarray(hessian, dtype=float))
 
     # Identify fixed-effect block indices (static at JIT compile time)
     fixed_key = "fixed" if "fixed" in param_index else "beta_f"
@@ -4232,7 +4262,7 @@ def print_summary(result, objective, data, spec, param_index):
     print("================================================\n")
 
 
-def print_summary(result, objective, data, spec, param_index, se = None, return_df = None):
+def print_summary(result, objective, data, spec, param_index, se = None, return_df = None, cov = None):
 
     import numpy as np
     import pandas as pd
@@ -4252,7 +4282,8 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
 
         params = np.asarray(result.x)
         if se is None:
-            se = compute_standard_errors(params, objective)
+            se, cov = compute_standard_errors(params, objective,
+                                              return_covariance=True)
         se_all = se[:C * K_base].reshape(C, K_base)
         logit_se = se[C * K_base:]
 
@@ -4283,7 +4314,10 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
                 data=data,
                 spec=base_spec,
                 param_index=base_index,
-                se=se_all[c] 
+                se=se_all[c],
+                cov=(None if cov is None else
+                     cov[c * K_base:(c + 1) * K_base,
+                         c * K_base:(c + 1) * K_base]),
             )
 
         # ---------------------------------------------
@@ -4301,11 +4335,10 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
         return
     
 
-    def positive_scale(x):
-        return np.exp(np.clip(x, -12.0, 6.0))
-
-    def sigmoid(x):
-        return 1 / (1 + np.exp(-x))
+    try:
+        from . import parameter_report as _report
+    except ImportError:
+        import parameter_report as _report
 
     params_mle = np.asarray(result.params, dtype=np.float64)
 
@@ -4318,177 +4351,99 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
     params_raw    = params_mle      # default: show MLE params
     corrected_ll  = None
     se_diagnostics = None
+    raw_cov = None
 
-    if objective is not None and param_index is not None and se is None:
+    if se is None:
         try:
-            params_parte_j, se_parte_j, _pr = compute_regularized_estimates(
-                result.params, objective, param_index,
-                variant="k3d3", check_multicollinearity=True,
-            )
-            corrected_ll   = float(-objective(params_parte_j))
-            params_raw     = np.asarray(params_parte_j, dtype=np.float64)
-            se_raw         = np.asarray(se_parte_j,     dtype=np.float64)
-            parte_applied  = True
-            _parte_result  = _pr
+            hessian = jax.jit(jax.hessian(objective))(jnp.asarray(params_mle))
         except Exception:
-            pass                    # fall back to MLE
+            hessian = None          # compute_standard_errors records why
+        _, se_diagnostics, raw_cov = compute_standard_errors(
+            params_mle, objective, return_diagnostics=True,
+            hessian=hessian, return_covariance=True)
+        # Shrinking an effect that is not identified would only hide that.
+        if param_index is not None and np.isfinite(
+                np.diag(raw_cov)[slice(*param_index["fixed"])]).all():
+            try:
+                params_parte_j, _, _parte_result = compute_regularized_estimates(
+                    result.params, objective, param_index,
+                    variant="k3d3", check_multicollinearity=True,
+                    hessian=hessian,
+                )
+                if _parte_result is not None:
+                    corrected_ll  = float(-objective(params_parte_j))
+                    params_raw    = np.asarray(params_parte_j, dtype=np.float64)
+                    parte_applied = True
+            except Exception:
+                corrected_ll = None         # fall back to MLE
+    elif cov is not None:
+        raw_cov = np.asarray(cov, dtype=float)
+    else:
+        raw_cov = np.diag(np.asarray(se, dtype=float) ** 2)
 
-    if not parte_applied:
-        params_raw = params_mle
-        if se is None:
-            se_raw_j, se_diagnostics = compute_standard_errors(
-                result.params, objective, return_diagnostics=True
-            )
-            se_raw = np.asarray(se_raw_j, dtype=np.float64)
-        else:
-            se_raw = se
+    # PARTE is a linear map of the fixed effects given (k, d), so its
+    # covariance is M V M' with the full V: the uncertainty in the random and
+    # dispersion parameters stays in, and those keep their own SEs.
+    display_cov = raw_cov
+    unreliable = ~np.isfinite(np.diag(raw_cov))
+    if parte_applied:
+        i0, i1 = param_index["fixed"]
+        fisher = np.asarray(hessian, dtype=float)[i0:i1, i0:i1]
+        roots, vectors = np.linalg.eigh(0.5 * (fisher + fisher.T))
+        roots = np.maximum(roots, 1e-12)
+        k_, d_ = _parte_result.k, _parte_result.d
+        shrink = (vectors * ((roots + k_ * d_) / (roots + k_ * (1.0 + d_)))
+                  ) @ vectors.T
+        mapping = np.eye(len(params_mle))
+        mapping[i0:i1, i0:i1] = shrink
+        clean = np.where(unreliable[:, None] | unreliable[None, :], 0.0, raw_cov)
+        display_cov = mapping @ clean @ mapping.T
+        display_cov[unreliable, :] = np.nan
+        display_cov[:, unreliable] = np.nan
 
-    names = []
+    names = _report.parameter_names(spec)
+    if len(names) != len(params_mle):
+        raise ValueError(
+            f"{len(names)} parameter names for {len(params_mle)} parameters.")
+    index = param_index if param_index is not None else build_base_index(spec)
+    if "hetro_group" in index and "Xh_group" not in data:
+        # main_hpc_lc_patch.build_jax_data supplies no group-level helpers, so
+        # these loadings do not enter the likelihood: nothing to convert, and
+        # they are reported as not identified.
+        index = {k_: v for k_, v in index.items() if k_ != "hetro_group"}
+    _scaler = data.get("scaler", {}) if isinstance(data, dict) else {}
 
-    # ==============================
-    # BUILD PARAMETER NAME LIST
-    # ==============================
+    def _natural(theta):
+        return _report.natural_parameters(theta, spec, index, _scaler)
 
-    for name in spec.fixed_names:
-        names.append(name)
-
-    if spec.Kzi > 0:
-        for name in spec.zi_names:
-            names.append(f"zi({name})")
-
-    for name in spec.random_cor_names:
-        names.append(f"cor_mean({name})")
-
-    chol_names = []
-    if spec.Kr_cor > 0:
-        cols = spec.random_cor_names
-        K = spec.Kr_cor
-        for i in range(K):
-            for j in range(i + 1):
-                nm = f"chol({cols[i]},{cols[j]})"
-                names.append(nm)
-                chol_names.append(nm)
-
-    for name in spec.random_ind_names:
-        names.append(f"mean({name})")
-    for name in spec.random_ind_names:
-        names.append(f"sd({name})")
-
-    if spec.Kg > 0:
-        for name in spec.grouped_names:
-            names.append(f"group_mean({name})")
-        for name in spec.grouped_names:
-            names.append(f"group_sd({name})")
-
-    if spec.Kh > 0:
-        for rnd in spec.random_cor_names + spec.random_ind_names:
-            for z in spec.hetro_names:
-                names.append(f"hetro({rnd}|{z})")
-
-    if getattr(spec, "Kv", 0) > 0:
-        for rnd in spec.random_cor_names + spec.random_ind_names + spec.grouped_names:
-            for z in spec.hetro_var_names:
-                names.append(f"hetro_var({rnd}|{z})")
-
-    if spec.Kh > 0 and spec.Kg > 0:
-        for rnd in spec.grouped_names:
-            for z in spec.hetro_names:
-                names.append(f"hetro_group({rnd}|{z})")
-
-    if getattr(spec, "Kgse", 0) > 0:
-        for rnd in spec.random_cor_names + spec.random_ind_names:
-            names.append(f"gse({rnd})")
-
-    if spec.model in {"nb", "nb1"}:
-        names.append("dispersion")
-    elif spec.model in {"lognormal", "gaussian", "tobit", "weibull", "loglogistic", "weibull_ph"}:
-        names.append("sigma")
+    estimates, natural_cov = _report.delta_method(
+        _natural, params_raw, display_cov, unreliable)
+    std_err, z_values, p_values, status = _report.inference(
+        names, estimates, natural_cov)
 
     df = pd.DataFrame({
         "Parameter":    names,
         "Estimate_raw": params_raw,       # PARTE if applied, else MLE
         "MLE_raw":      params_mle,       # always the MLE (for shrinkage column)
-        "StdErr_raw":   se_raw,
+        "StdErr_raw":   np.sqrt(np.diag(display_cov)),
+        "Estimate":     estimates,
+        "Estimate_MLE": np.asarray(_natural(params_mle), dtype=float),
+        "Std.Err":      std_err,
+        "z-value":      z_values,
+        "p-value":      p_values,
+        "Inference":    status,
     })
+    chol_names = [n for n in names if n.startswith("chol(")]
+    random_effects = _report.random_effects_table(
+        params_raw, display_cov, data, spec, index, _scaler, unreliable)
+    zi_constant = _report.zero_inflation_constant(
+        params_raw, display_cov, spec, index, _scaler, unreliable)
+    df.attrs["report"] = _report.ReportDetails(
+        zero_inflation_constant=zi_constant,
+        random_effects=random_effects, covariance=natural_cov,
+        raw_covariance=raw_cov, raw_parameters=params_mle,
+        reported_raw_parameters=params_raw)
 
-    # ==========================================================
-    # ✅ APPLY DELTA METHOD WHERE NEEDED
-    # ==========================================================
-
-    df["Estimate"]     = df["Estimate_raw"]
-    df["Estimate_MLE"] = df["MLE_raw"]
-    df["Std.Err"]      = df["StdErr_raw"]
-
-    for i, row in df.iterrows():
-
-        name = row["Parameter"]
-        theta = row["Estimate_raw"]
-        se_theta = row["StdErr_raw"]
-
-        # Independent SD
-        if name.startswith("sd("):
-            phi = positive_scale(theta)
-            deriv = phi
-
-        # Grouped SD
-        elif name.startswith("group_sd"):
-            phi = positive_scale(theta)
-            deriv = phi
-
-        # NB dispersion
-        elif name == "dispersion":
-            phi = np.exp(np.clip(theta, -12.0, 12.0))
-            deriv = phi
-
-        # Cholesky diagonal
-        elif name.startswith("chol("):
-            # detect diagonal terms
-            inside = name[5:-1]
-            var1, var2 = inside.split(",")
-            if var1 == var2:
-                phi = positive_scale(theta)
-                deriv = phi
-            else:
-                phi = theta
-                deriv = 1.0
-
-        else:
-            phi = theta
-            deriv = 1.0
-
-        df.at[i, "Estimate"] = float(phi)
-        df.at[i, "Std.Err"] = float(se_theta * abs(deriv))
-
-    # ── Back-transform to original predictor scale ────────────────────────
-    # If build_jax_data standardised the predictors, undo the standardisation
-    # so that every coefficient is interpretable in the original data units.
-    _scaler = data.get("scaler", {}) if isinstance(data, dict) else {}
-    if _scaler:
-        df = unstandardize_summary_df(df, _scaler, spec)
-
-    # Recompute z and p (after possible back-transformation).  A NaN SE
-    # means the parameter is not identified in this fit; leave z and p as
-    # NaN instead of reporting the misleading p=1.0 produced by z=0.
-    _est = pd.to_numeric(df["Estimate"], errors="coerce").to_numpy(dtype=float)
-    _se = pd.to_numeric(df["Std.Err"], errors="coerce").to_numpy(dtype=float)
-    _z = np.full(_est.shape, np.nan, dtype=float)
-    _identified = np.isfinite(_se) & (_se > 1e-15)
-    _z[_identified] = _est[_identified] / _se[_identified]
-    df["z-value"] = _z
-    df["p-value"] = 2 * (1 - stats.norm.cdf(np.abs(_z)))
-    # Random-effect SDs (and diagonal Cholesky scale terms) live on the
-    # boundary sigma >= 0.  Do not report an ordinary Wald p-value for them;
-    # a likelihood-ratio boundary test is required instead.
-    _param_names = df["Parameter"].astype(str)
-    _boundary = _param_names.str.startswith("sd(") | _param_names.str.startswith("group_sd(")
-    for _i, _name in enumerate(_param_names):
-        if _name.startswith("chol(") and _name.endswith(")"):
-            _inside = _name[5:-1].split(",")
-            if len(_inside) == 2 and _inside[0].strip() == _inside[1].strip():
-                _boundary.iloc[_i] = True
-    if _boundary.any():
-        df.loc[_boundary, "z-value"] = np.nan
-        df.loc[_boundary, "p-value"] = np.nan
     # ==========================================================
     # CLEAN DISPLAY (remove raw columns)
     # ==========================================================
@@ -4511,6 +4466,18 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
 
     print("\n================ MODEL SUMMARY ================\n")
     print(main_df.to_string(index=False))
+    if any(s_ != _report.WALD for s_ in status):
+        print("\nNo p-value is given for SDs and dispersion (zero is on the "
+              "boundary;\nuse a likelihood-ratio test) or where the standard "
+              "error is not identified.")
+    if zi_constant is not None:
+        print("\nConstant of the zero equation in raw units: "
+              f"{zi_constant[0]:.6f} (SE {zi_constant[1]:.6f})")
+    if len(random_effects):
+        print("\n================ RANDOM COEFFICIENTS ================")
+        print("Mean and SD of each coefficient at average helper values, raw units."
+              "\nCorr is the correlation of the underlying normal draws.\n")
+        print(random_effects.drop(columns="Inference").to_string(index=False))
 
     # ==========================================================
     # ✅ TRUE VAR-COV MATRIX FROM TRANSFORMED CHOLESKY
@@ -4541,6 +4508,8 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
         cols = spec.random_cor_names
 
         print("\n================ CORRELATED RANDOM VAR-COV ================\n")
+        if getattr(spec, "Kv", 0) > 0:
+            print("(where the variance helpers are zero)")
 
         for i in range(K):
             print(f"Var({cols[i]}) = {Sigma[i,i]:.6f}")
@@ -5772,79 +5741,6 @@ def apply_scaler(df, scaler):
     return df
 
 
-def unstandardize_summary_df(df_params, scaler, spec):
-    """Back-transform summary estimates and SEs to original predictor units."""
-    if not scaler:
-        return df_params
-
-    df = df_params.copy()
-    fixed_set = set(getattr(spec, "fixed_names", ())) - {"__INTERCEPT__"}
-
-    # Every coefficient on a centred column shifts the intercept: fixed
-    # terms AND random-parameter means (independent / correlated / grouped).
-    # Only fixed terms were corrected before, so RP models reported a biased
-    # constant (e.g. Washington Ex 16-3 RPNB: 3.24 vs 2.88).
-    intercept_correction = 0.0
-    for _, row in df.iterrows():
-        name = row["Parameter"]
-        inner = None
-        if name in fixed_set:
-            inner = name
-        elif name.startswith(("cor_mean(", "mean(", "group_mean(")):
-            inner = name.split("(", 1)[1].rstrip(")")
-        if inner is not None and inner in scaler:
-            mu_k, sigma_k = scaler[inner]
-            intercept_correction += float(row["Estimate"]) * mu_k / sigma_k
-
-    for i, row in df.iterrows():
-        name = row["Parameter"]
-        est = float(row["Estimate"])
-        se = float(row["Std.Err"])
-        nan_se = np.isnan(se)
-
-        if name == "__INTERCEPT__":
-            df.at[i, "Estimate"] = est - intercept_correction
-
-        elif name in fixed_set and name in scaler:
-            _, s = scaler[name]
-            df.at[i, "Estimate"] = est / s
-            df.at[i, "Std.Err"] = (se / s) if not nan_se else se
-
-        elif name.startswith("zi("):
-            inner = name[3:-1]
-            if inner in scaler:
-                _, s = scaler[inner]
-                df.at[i, "Estimate"] = est / s
-                df.at[i, "Std.Err"] = (se / s) if not nan_se else se
-
-        elif name.startswith(("cor_mean(", "mean(", "group_mean(")):
-            inner = name.split("(", 1)[1].rstrip(")")
-            if inner in scaler:
-                _, s = scaler[inner]
-                df.at[i, "Estimate"] = est / s
-                df.at[i, "Std.Err"] = (se / s) if not nan_se else se
-
-        elif name.startswith(("sd(", "group_sd(")):
-            inner = name.split("(", 1)[1].rstrip(")")
-            if inner in scaler:
-                _, s = scaler[inner]
-                df.at[i, "Estimate"] = est / s
-                df.at[i, "Std.Err"] = (se / s) if not nan_se else se
-
-        elif name.startswith("chol(") and "," in name:
-            # beta_raw = beta_std / s_row, so every element of Cholesky row
-            # ``row`` (diagonal and below-diagonal alike) is divided by the
-            # scale of that row's variable. Previously chol(...) entries were
-            # left on the standardised scale.
-            row_var = name[5:-1].split(",")[0].strip()
-            if row_var in scaler:
-                _, s = scaler[row_var]
-                df.at[i, "Estimate"] = est / s
-                df.at[i, "Std.Err"] = (se / s) if not nan_se else se
-
-    return df
-
-
 def check_identification(df, id_col, variable_names, min_variance=1e-6, collinearity_tol=1e-4):
     """
     Pre-screen a set of candidate variables for identification problems.
@@ -6990,12 +6886,21 @@ def run_stepwise(evaluator, seed):
 
 
 def refit_and_print(evaluator, decision):
+    """Refit ``decision``, print its report and return the final-model record.
+
+    Returns ``None`` when the decision is not a valid structure.  See
+    ``output_config.final_model_record`` for the contents.
+    """
+    try:
+        from .output_config import final_model_record
+    except ImportError:
+        from output_config import final_model_record
 
     # Build spec dictionary
     spec_dict = evaluator.build_spec(decision)
     if spec_dict is None:
         print("Invalid structure.")
-        return
+        return None
 
     # Build training data
     data_train, spec = evaluator.build_data(
@@ -7012,14 +6917,23 @@ def refit_and_print(evaluator, decision):
     objective = partial(mixed_model_loglik, data=data_train, spec=spec)
     param_index = build_param_index(spec)
 
-    print_summary(
-        result=result,
-        objective=objective,
-        data=data_train,
-        spec=spec,
-        param_index=param_index
-    )
-    
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        table = print_summary(
+            result=result,
+            objective=objective,
+            data=data_train,
+            spec=spec,
+            param_index=param_index,
+            return_df=True,
+        )
+    print(buffer.getvalue(), end="")
+    return final_model_record(
+        params=result.params, objective=objective, data=data_train, spec=spec,
+        manual_spec=spec_dict, table=table, summary_text=buffer.getvalue(),
+        draws={"source": "search master draws", "R": int(evaluator.R),
+               "method": getattr(evaluator, "draw_method", None)})
+
 def print_from_sa_result(sa_result, evaluator):
 
     best_solution = sa_result["best_solution"]
@@ -7976,7 +7890,9 @@ def run_nlogit_ex16_model(df, R=800, seed=42):
     return result, spec, data
 
 
-def save_run_summary_to_txt(evaluator, decision, algo, seed, config_id, folder="results"):
+def save_run_summary_to_txt(evaluator, decision, algo, seed, config_id, folder="results",
+                            record=None):
+    """Write the final report.  ``record`` reuses a refit already made."""
 
     os.makedirs(folder, exist_ok=True)
 
@@ -8001,7 +7917,11 @@ def save_run_summary_to_txt(evaluator, decision, algo, seed, config_id, folder="
             decode_best_solution(decision, evaluator)
 
             # Refit and print full model summary
-            refit_and_print(evaluator, decision)
+            if record is None:
+                refit_and_print(evaluator, decision)
+            else:
+                print("Final refit status:", record["status"])
+                print(record["summary_text"], end="")
 
     print(f"✅ Summary saved to {filepath}")
 
