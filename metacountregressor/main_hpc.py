@@ -74,6 +74,10 @@ try:
     from .Solvers_METAJAX import *  # type: ignore[attr-defined]
 except ImportError:
     from Solvers_METAJAX import *
+try:
+    from .panel_means import panel_mean
+except ImportError:
+    from panel_means import panel_mean
 from scipy.stats import qmc
 from scipy.stats import norm
 import argparse
@@ -841,8 +845,8 @@ def build_eta(params, data, spec: ModelSpec):
             blocks["gamma"]
         )
 
-        # average across panel dimension
-        shift = jnp.mean(shift_full, axis=1)  # (N,K_random_total)
+        # average over the site's observed years
+        shift = panel_mean(shift_full, data.get("mask"))  # (N,K_random_total)
 
     # =====================================================
     # HETEROGENEITY SHIFT (VARIANCES)
@@ -858,8 +862,8 @@ def build_eta(params, data, spec: ModelSpec):
             blocks["gamma_var"]
         )
 
-        # average across panel dimension
-        shift_var = jnp.mean(shift_var_full, axis=1)  # (N,K_random_total)
+        # average over the site's observed years
+        shift_var = panel_mean(shift_var_full, data.get("mask"))  # (N,K_random_total)
 
     # =====================================================
     # GSE GRADIENT-SCORE SHIFT (structural equation)
@@ -878,7 +882,8 @@ def build_eta(params, data, spec: ModelSpec):
                     f"{spec.K_random_total} random coefficients — G must align "
                     f"with the random-coefficient order (cor, then ind)."
                 )
-            gse_shift = jnp.mean(_G * _gg[None, None, :], axis=1)
+            gse_shift = panel_mean(_G * _gg[None, None, :],
+                                   data.get("mask"))
 
     # =====================================================
     # CORRELATED RANDOM EFFECTS
@@ -2154,7 +2159,8 @@ def _prediction_class_weights(params, data, spec, class_probabilities=None):
                 else tuple(range(K_mem))
             )
             if K_mem > 0 and Xmem is not None and len(indices) > 0:
-                z_sub = jnp.mean(Xmem[:, :, list(indices)], axis=1)
+                z_sub = panel_mean(Xmem[:, :, list(indices)],
+                                   data.get("mask"))
             else:
                 z_sub = jnp.zeros((N, 0))
             z = jnp.concatenate([jnp.ones((N, 1)), z_sub], axis=1)

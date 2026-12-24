@@ -412,6 +412,10 @@ def _named_coefs_from_df(df) -> dict:
 import numpy as np
 import pandas as pd
 try:
+    from .panel_means import panel_mean
+except ImportError:
+    from panel_means import panel_mean
+try:
     from .search_fingerprint import score_is_failed, spec_fingerprint
 except ImportError:
     from search_fingerprint import score_is_failed, spec_fingerprint
@@ -3346,7 +3350,7 @@ class ExperimentBuilder:
 
         n = data["y"].shape[0]
         if K_mem > 0:
-            z = np.mean(np.asarray(data["Xmem"]), axis=1)
+            z = np.asarray(panel_mean(data["Xmem"], data.get("mask")))
             z_full = np.concatenate([np.ones((n, 1)), z], axis=1)
         else:
             z_full = np.ones((n, 1))
