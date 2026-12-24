@@ -757,17 +757,26 @@ class CMFMetaheuristicObjective:
             raw_bic = float(raw_bic)
         except (TypeError, ValueError):
             raw_bic = float("nan")
-        ranking_bic = score if self.ranking_policy.mode == "bic" else raw_bic
         candidate = candidate_from_cmf_info(
             info,
-            bic=ranking_bic,
+            bic=raw_bic,
             candidate_id=",".join(str(int(v)) for v in vec.tolist()),
             metadata={"vector": vec.tolist(), "legacy_fitness": score},
         )
+        if self.ranking_policy.mode == "bic":
+            # The engine's score is BIC + 5 per insignificant term.  Rank on
+            # it as before, but report the two parts separately.
+            if np.isfinite(raw_bic):
+                candidate.legacy_penalty = score - raw_bic
+            else:
+                candidate.bic = float(score)
         decision = evaluate_ranking(
             candidate, self.ranking_policy, final=False
         )
-        ranking_score = float(decision.score)
+        ranking_score = (
+            float(score) if self.ranking_policy.mode == "bic"
+            else float(decision.score)
+        )
         if not np.isfinite(ranking_score) or ranking_score >= 1e12:
             ranking_score = 1e12
         self._candidates[key] = candidate
@@ -783,6 +792,12 @@ class CMFMetaheuristicObjective:
             "rdm_cor_fit": None,
             "zi_fit": None,
             "family": "cmf",
+            "ranking_score": ranking_score,
+            "significance_penalty": (
+                decision.significance_penalty
+                + decision.unavailable_penalty
+                + decision.hierarchy_penalty
+            ),
             "ranking": decision,
             "ranking_summary": decision.as_dict(),
             **decoded,

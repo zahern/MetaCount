@@ -471,7 +471,8 @@ def derive_cmf(params, cov, selected_baseline, selected_local,
     ``changes`` maps variable -> change in its value (e.g. {"X": 1} for a unit
     increase, or {"Shoulder": 1} for dummy 0 -> 1).  Upper-tier terms scale
     crashes by exp(alpha * dx); lower-tier terms scale them by
-    AADT ** (beta * dz), so ``aadt`` is required if any are changed.
+    AADT ** (beta * dz), so ``aadt`` is required if any are changed.  A
+    variable in both tiers has both effects, exp(alpha * dx) * AADT ** (beta * dx).
     log CMF = g' theta, so se(log CMF) = sqrt(g' Cov g); the interval is
     exp(log CMF +/- z * se), which is asymmetric and always positive (this is
     the form HSM/Clearinghouse CMFs are reported in).  Several changes combine
@@ -488,14 +489,14 @@ def derive_cmf(params, cov, selected_baseline, selected_local,
     idx = {l: i for i, l in enumerate(labels)}
     g = np.zeros(len(labels))
     for v, dx in (changes or {}).items():
+        if v not in selected_baseline and v not in selected_local:
+            raise KeyError(f"{v} is not in the fitted model")
         if v in selected_baseline:
             g[idx[f"alpha[{v}]"]] += dx
-        elif v in selected_local:
+        if v in selected_local:
             if aadt is None:
                 raise ValueError("aadt is required for lower-tier changes")
             g[idx[f"beta[{v}]"]] += dx * np.log(aadt)
-        else:
-            raise KeyError(f"{v} is not in the fitted model")
     log_cmf = float(g @ params)
     se = float(np.sqrt(max(g @ cov @ g, 0.0)))
     cmf = float(np.exp(log_cmf))
