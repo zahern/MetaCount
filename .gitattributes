@@ -1,0 +1,2 @@
+# Bash rejects CRLF, which a Windows checkout would otherwise produce.
+scripts/*.sh text eol=lf

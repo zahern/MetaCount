@@ -1,0 +1,111 @@
+name: Install validation
+
+# Installs the built wheel in a fresh environment on each supported system and
+# checks it with the doctor from outside the checkout. One Python version per
+# system also runs the setup script for real, in a path with a space.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: install-validation-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  JAX_PLATFORMS: cpu
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  ubuntu:
+    name: install / ubuntu (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Build the wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir "$RUNNER_TEMP/dist"
+
+      - name: Install the wheel in a fresh environment
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel env"
+          "$RUNNER_TEMP/wheel env/bin/python" -m pip install "$RUNNER_TEMP"/dist/*.whl
+
+      - name: Check it from outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          python="$RUNNER_TEMP/wheel env/bin/python"
+          "$python" -c "import metacountregressor as m; print(m.__file__); assert 'site-packages' in m.__file__"
+          "$python" -m pip freeze > before.txt
+          "$python" -m metacountregressor.doctor --strict --smoke
+          "$python" -m pip freeze | diff before.txt -
+
+      - name: Run the setup script
+        if: matrix.python-version == '3.12'
+        run: PYTHON=python bash scripts/setup.sh --venv "$RUNNER_TEMP/script env" --smoke
+
+  windows:
+    name: install / windows (${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Build the wheel
+        run: |
+          python -m pip install --upgrade pip build pytest
+          python -m build --wheel --outdir "$env:RUNNER_TEMP\dist"
+
+      - name: Install the wheel in a fresh environment
+        run: |
+          python -m venv "$env:RUNNER_TEMP\wheel env"
+          $wheel = (Get-Item "$env:RUNNER_TEMP\dist\*.whl").FullName
+          & "$env:RUNNER_TEMP\wheel env\Scripts\python.exe" -m pip install $wheel
+
+      - name: Check it from outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          $python = "$env:RUNNER_TEMP\wheel env\Scripts\python.exe"
+          & $python -c "import metacountregressor as m; print(m.__file__); assert 'site-packages' in m.__file__"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m metacountregressor.doctor --strict --smoke
+          exit $LASTEXITCODE
+
+      # The Linux run of the full suite cannot cover the PowerShell script.
+      - name: Test the setup script
+        run: python -m pytest tests/test_setup_scripts.py -q
+
+      # Windows PowerShell 5.1, which is what Windows ships with.
+      - name: Run the setup script
+        if: matrix.python-version == '3.12'
+        shell: powershell
+        run: |
+          & .\scripts\setup.ps1 -VenvPath "$env:RUNNER_TEMP\script env" -Smoke
+          exit $LASTEXITCODE
