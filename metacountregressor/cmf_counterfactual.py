@@ -27,8 +27,11 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from scipy.special import logsumexp
 
-from .GA_CMF_AADT_JAX import _param_labels, check_exposure_terms, exposure_offset
+from .GA_CMF_AADT_JAX import (
+    _param_labels, check_correlation, check_exposure_terms, exposure_offset,
+    shape_draws)
 
 __all__ = ["predict_cmf_mean", "counterfactual_cmf"]
 
@@ -93,6 +96,37 @@ def _predictor(fit, spec, data, offset_mode):
     return log_mu, loadings, dists
 
 
+def _correlated_log_mgf(loadings, dists, rho, points=48):
+    """log E[exp(sum_k s_k U_k)] for equicorrelated, non-normal ``U``.
+
+    Equicorrelated normals share one factor, z_k = a_k F + sqrt(1 - |rho|) e_k,
+    so given F the terms are independent and two nested one-dimensional
+    Gauss-Hermite rules are enough for any number of terms.  A negative common
+    correlation has this form only for a pair (opposite signs of ``a``).
+    """
+    q = loadings.shape[1]
+    signs = np.ones(q)
+    if rho < 0:
+        if q > 2:
+            raise NotImplementedError(
+                "expected crashes with a negative correlation between more "
+                "than two non-normal random coefficients are not implemented")
+        signs[1] = -1.0
+    nodes, weights = np.polynomial.hermite.hermgauss(points)
+    nodes = np.sqrt(2.0) * nodes
+    log_weights = np.log(weights) - 0.5 * np.log(np.pi)
+    total = np.full(loadings.shape[0], -np.inf)
+    for factor, log_weight in zip(nodes, log_weights):
+        given = np.full(loadings.shape[0], log_weight)
+        for k, dist in enumerate(dists):
+            z = (signs[k] * np.sqrt(abs(rho)) * factor
+                 + np.sqrt(1.0 - abs(rho)) * nodes)
+            u = np.asarray(shape_draws(z[:, None], [dist]))[:, 0]
+            given += logsumexp(np.outer(loadings[:, k], u) + log_weights, axis=1)
+        total = np.logaddexp(total, given)
+    return total
+
+
 def _log_mgf(loadings, dists, rho):
     """log E[exp(sum_k s_k U_k)] for the mixing distributions of the search."""
     loadings = np.asarray(loadings, dtype=float)
@@ -103,10 +137,9 @@ def _log_mgf(loadings, dists, rho):
             "a lognormal random coefficient has no finite expected crash "
             "frequency; use predict_cmf_mean(..., level='typical')")
     if rho and loadings.shape[1] > 1:
+        check_correlation(rho, loadings.shape[1])
         if set(dists) != {"normal"}:
-            raise NotImplementedError(
-                "expected crashes with correlated non-normal random "
-                "coefficients are not implemented")
+            return _correlated_log_mgf(loadings, dists, rho)
         total = loadings.sum(axis=1)
         return 0.5 * ((1.0 - rho) * (loadings ** 2).sum(axis=1)
                       + rho * total ** 2)
@@ -134,7 +167,8 @@ def predict_cmf_mean(fit, spec, data, *, level="population", offset_mode=None):
 
     ``fit`` is a ``refit_and_report`` report (or its parameter vector, on the
     original covariate scale) and ``spec`` the specification it was given.
-    ``level="population"`` integrates over the random coefficients exactly;
+    ``level="population"`` integrates over the random coefficients, in closed
+    form except for correlated non-normal ones, which use quadrature;
     ``level="typical"`` sets them to their means.  The two agree when nothing
     is random.  Columns made by a transform must be built with
     ``fit_forms(...).transform``, so that they keep the training constants.

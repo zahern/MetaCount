@@ -270,7 +270,7 @@ def test_correlated_marginal_sd_is_the_cholesky_row_norm():
                                        -0.1 + np.hypot(0.3, 0.4)]))
 
 
-def test_correlated_variance_helper_shifts_only_the_diagonal():
+def test_correlated_variance_helper_scales_the_whole_row():
     spec = {
         "fixed_terms": ["X1"],
         "rdm_terms": [],
@@ -292,14 +292,12 @@ def test_correlated_variance_helper_shifts_only_the_diagonal():
     cond = conditional_cmf_from_fit(p, s, idx, "X3", "upper")
     assert cond.omega == {"W1": pytest.approx(-0.5)}
     assert cond.sd_floor == pytest.approx(0.3)
-    # sigma(w)^2 = sd_floor^2 + exp(2 (log 0.4 + omega w))
-    for w in (0.0, 1.5):
-        diag = 0.4 * np.exp(-0.5 * w)
+    # The engine multiplies the row (0.3, 0.4) by exp(omega w), so the marginal
+    # SD of 0.5 scales as a whole and has no floor.
+    for w in (0.0, 1.5, 50.0):
         assert cond.sigma_at({"W1": w}) == pytest.approx(
-            np.hypot(0.3, diag))
-    # the off-diagonal part does not decay, so sigma(w) has a floor
-    assert cond.sigma_at({"W1": 50.0}) == pytest.approx(0.3, abs=1e-6)
-    assert "sqrt(" in cond.expression()
+            0.5 * np.exp(-0.5 * w))
+    assert "sigma = exp(-0.6931 - 0.5*W1)" in cond.expression()
 
 
 def test_derived_sigma_matches_the_engine_draws():

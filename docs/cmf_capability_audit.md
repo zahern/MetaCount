@@ -73,9 +73,9 @@ predictions (`test_cmf_capability_audit.py::test_both_engines_fit_the_same_two_t
 | ID | Capability | Status | Evidence |
 |---|---|---|---|
 | RP01 | Zero variance reduces to the fixed model | TESTED | `test_cmf_numerical_verification.py::test_random_parameter_quadrature_zero_limit_and_gradient` |
-| RP02 | Recovery of known means and spreads | IMPLEMENTED | `cmf_agds_search.py::refit_and_report`. No recovery test in this repository; planned for PR 2 |
+| RP02 | Recovery of known means and spreads | TESTED | `test_cmf_random_and_correlated.py::test_independent_random_parameters_are_recovered`. Needs enough draws, see below |
 | RP03 | Boundary variance test | TESTED | `test_random_parameter_cmf.py::test_boundary_lrt_pvalue_is_the_mixture`, `test_cmf_selection_audit.py::test_sig06_boundary_test_detects_real_heterogeneity_only` |
-| RP04 | Simulated likelihood against quadrature | TESTED | `test_cmf_numerical_verification.py::test_random_parameter_quadrature_zero_limit_and_gradient` |
+| RP04 | Simulated likelihood against quadrature | TESTED | `test_cmf_numerical_verification.py::test_random_parameter_quadrature_zero_limit_and_gradient`, `test_cmf_random_and_correlated.py::test_two_term_likelihood_matches_quadrature`, `test_cmf_random_and_correlated.py::test_simulated_likelihood_converges_with_the_number_of_draws` |
 | RP05 | Conditional and marginal CMFs | TESTED | `test_cmf_forms_and_exposure.py::test_exp06_marginal_cmf_matches_quadrature` |
 | RP06 | Weak-identification diagnostics | TESTED | `test_structure_diagnostics.py::test_identification_report_flags_flat_sigma` |
 
@@ -83,17 +83,36 @@ predictions (`test_cmf_capability_audit.py::test_both_engines_fit_the_same_two_t
 
 | ID | Capability | Status | Evidence |
 |---|---|---|---|
-| CR01 | Independent random parameters | IMPLEMENTED | `GA_CMF_AADT_JAX.py::_mixed_ll`. The quadrature check above has one random term, not several |
-| CR02 | Positive correlation recovered | IMPLEMENTED | `main_hpc.py::random_correlated`. No recovery test |
-| CR03 | Negative correlation recovered | IMPLEMENTED | `main_hpc.py::random_correlated` only. The two-tier grid has no negative value, so a search cannot find one |
-| CR04 | Covariance is positive semi-definite | IMPLEMENTED | `main_hpc.py::build_cholesky`, by construction |
-| CR05 | Correlated likelihood | IMPLEMENTED | `main_hpc.py::mixed_model_loglik`. No quadrature check with correlated terms |
-| CR06 | Non-normal marginals | TESTED | `test_prediction_levels.py::test_correlated_transform_matches_independent_marginal` |
-| CR07 | Covariance parameters counted | IMPLEMENTED | `cmf_agds_search.py::refit_and_report`, inconsistently: the search charges one parameter for a non-zero correlation and the final report does not. Fix planned for PR 2 |
-| CR08 | CMFs under correlated heterogeneity | TESTED | Normal coefficients: `test_cmf_forms_and_exposure.py::test_exp06_correlated_normal_coefficients_and_unsupported_cases`. Correlated non-normal coefficients raise `NotImplementedError` |
+| CR01 | Independent random parameters | TESTED | `test_cmf_random_and_correlated.py::test_two_term_likelihood_matches_quadrature`, `test_cmf_random_and_correlated.py::test_independent_random_parameters_are_recovered` |
+| CR02 | Positive correlation recovered | TESTED | Mixed engine: `test_cmf_random_and_correlated.py::test_mixed_engine_recovers_the_correlation` |
+| CR03 | Negative correlation recovered | TESTED | Mixed engine: `test_cmf_random_and_correlated.py::test_mixed_engine_recovers_the_correlation`. Two-tier engine, sign only: `test_cmf_random_and_correlated.py::test_correlation_grid_finds_the_sign_and_charges_one_parameter` |
+| CR04 | Covariance is positive semi-definite | TESTED | `test_cmf_random_and_correlated.py::test_impossible_common_correlation_is_rejected`, `test_cmf_random_and_correlated.py::test_mixed_engine_recovers_the_correlation` |
+| CR05 | Correlated likelihood | TESTED | `test_cmf_random_and_correlated.py::test_two_term_likelihood_matches_quadrature`, `test_cmf_random_and_correlated.py::test_mixed_engine_correlated_likelihood_matches_quadrature` |
+| CR06 | Non-normal marginals | TESTED | `test_cmf_random_and_correlated.py::test_correlated_marginals_do_not_depend_on_variable_order`, `test_prediction_levels.py::test_correlated_transform_matches_independent_marginal` |
+| CR07 | Covariance parameters counted | TESTED | `test_cmf_random_and_correlated.py::test_correlation_grid_finds_the_sign_and_charges_one_parameter`, `test_cmf_random_and_correlated.py::test_mixed_engine_correlated_likelihood_matches_quadrature` |
+| CR08 | CMFs under correlated heterogeneity | TESTED | `test_cmf_forms_and_exposure.py::test_exp06_correlated_normal_coefficients_and_unsupported_cases`, `test_cmf_random_and_correlated.py::test_expected_crashes_with_correlated_non_normal_terms`, `test_cmf_random_and_correlated.py::test_reported_spread_under_a_variance_helper_is_the_engines` |
 
 Choosing a correlation from a grid is model selection. It gives no standard
-error for the correlation, and should not be described as estimating it.
+error for the correlation, and should not be described as estimating it. The
+mixed engine does estimate it.
+
+The default grid has no negative value, but a fitted sigma may be negative, and
+two sigmas of opposite sign turn `rho` into `-rho`. The CMF catalogue shows only
+the size of each sigma, so read the sign from `refit_and_report(...).correlation`.
+With three or more random terms the engine still allows only one common size of
+correlation.
+
+**Number of draws.** The simulated likelihood is right, but converges slowly
+when some counts are large. In the recovery data (2,500 rows, a maximum count
+of 65) the first sigma is 0.70 with 200 draws, 0.62 with 1,000 and 0.61 by exact
+integration; the truth is 0.60. Too few draws overstate heterogeneity and move
+the log-likelihood by more than the usual BIC differences. Refit any random
+parameter result with more draws until it stops moving. The archived Washington
+model is a useful guide: at its reported coefficients the log-likelihood is
+-897.08 with the 500 draws used and -897.57 with 10,000, about one BIC point. At
+the 60 draws used while searching, three seeds give -898.3, -904.5 and -913.4,
+so differences of a few BIC points between candidates there are noise. For independent normal
+terms without a pooling group, `integration="aghq"` avoids simulation.
 
 ### WP5: significance-aware selection
 
@@ -168,7 +187,7 @@ named for Maine and one for Queensland. Its origin needs confirming before E3.
 ## Defects found
 
 Each was reproduced on the audited commit. The tests named fail there and pass
-with this change.
+with the fixes.
 
 | Defect | Effect | Test |
 |---|---|---|
@@ -178,8 +197,21 @@ with this change.
 | `run_agds_search` reported the penalised score as `bic_raw`, and `CMFMetaheuristicObjective` reported it as `bic` in its ranking summary | A "BIC" 5 points too high per insignificant term | `test_cmf_selection_audit.py::test_sig09_search_output_reports_its_parts_and_its_limits`, `test_cmf_selection_audit.py::test_the_other_cmf_search_reports_the_same_parts` |
 | No function predicted expected crashes or a marginal CMF for the two-tier engine | Added as `predict_cmf_mean` and `counterfactual_cmf` | `test_cmf_forms_and_exposure.py::test_exp06_marginal_cmf_matches_quadrature` |
 
-Rankings and selected models are unchanged, except in a search with
-`group_choices`, where the cache defect could have altered them. No manuscript
+Random parameters and correlation:
+
+| Defect | Effect | Test |
+|---|---|---|
+| Correlated uniform and triangular coefficients in the mixed engine were scaled by the Cholesky diagonal, not the marginal SD | The fitted distribution depended on the order of the variables: SD 0.35 and range 0.6 where 0.41 and 1.0 were meant | `test_cmf_random_and_correlated.py::test_correlated_marginals_do_not_depend_on_variable_order` |
+| `conditional_cmf_from_fit` let a variance helper move only the diagonal, while the engine scales the whole row | A reported spread of 0.30 where the fitted model has 0.07, and a "floor" that does not exist | `test_cmf_random_and_correlated.py::test_reported_spread_under_a_variance_helper_is_the_engines` |
+| `refit_and_report` with `integration="ghq"` dropped the quadrature weights | A log-likelihood of -227.6 where simulation gives -210.2 | `test_cmf_random_and_correlated.py::test_quadrature_report_uses_its_weights` |
+| Quadrature ignored mixing distributions, correlation and pooling groups | Independent normals were fitted without a warning. These requests now raise | `test_cmf_random_and_correlated.py::test_quadrature_refuses_what_it_would_ignore` |
+| The final report left the correlation out of the parameter count | BIC lower than the search's by log(n) when the correlation is not zero | `test_cmf_random_and_correlated.py::test_correlation_grid_finds_the_sign_and_charges_one_parameter` |
+
+In the functional-form and selection part, rankings and selected models are
+unchanged, except in a search with
+`group_choices`, where the cache defect could have altered them. The archived
+manuscript runs in `results/mario_*_best_fixed` use simulation and a zero
+correlation, so the defects in the second table do not reach them. No manuscript
 number was changed. The archived pooling comparison was produced by separate
 refits, not by a grouped search.
 
@@ -194,5 +226,5 @@ Known and left as they are:
 
 ```
 pip install -e ".[dev]"
-python -m pytest tests/test_cmf_forms_and_exposure.py tests/test_cmf_selection_audit.py tests/test_cmf_capability_audit.py
+python -m pytest tests/test_cmf_forms_and_exposure.py tests/test_cmf_selection_audit.py tests/test_cmf_random_and_correlated.py tests/test_cmf_capability_audit.py
 ```

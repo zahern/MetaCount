@@ -203,8 +203,10 @@ def rp_draws_correlated(
     v = np.asarray(draws, dtype=float)
     K = L.shape[0]
     diag = np.diag_indices(K)
-    marginal_scale = np.exp(np.diag(L))
-    L[diag] = marginal_scale
+    L[diag] = np.exp(np.diag(L))
+    # Row norm, as in ``main_hpc.random_correlated``: the diagonal is the
+    # marginal SD of the first coefficient only.
+    marginal_scale = np.linalg.norm(L, axis=1)
     zcorr = np.einsum("ij,njr->nir", L, v)
     if mean.ndim == 1:
         mu = np.broadcast_to(mean.reshape(1, K, 1), zcorr.shape).copy()
