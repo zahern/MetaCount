@@ -1193,11 +1193,9 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
             return ll_ind
         return -jnp.sum(ll_ind)
 
-    # Hierarchical random coefficients (group level + nested site level)
-    # need nested simulation; see _nested_hierarchical_loglik.
-    _zm = tuple(getattr(spec, "ind_zero_mean", ()) or ())
-    if (_zm and any(_zm) and spec.Kg > 0 and "group_ids" in data
-            and spec.model in ("poisson", "nb") and not spec.zero_inflated):
+    # Group-level and site-level random coefficients in one model need nested
+    # simulation; see _nested_hierarchical_loglik.
+    if _needs_nested_simulation(spec, data):
         return _nested_hierarchical_loglik(params, data, spec, indivi)
 
     # ── SINGLE-CLASS BRANCH (unchanged from main_hpc) ───────────────
@@ -1213,9 +1211,28 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
     if eta.ndim == 2:
         eta = eta[..., None]
 
+    R        = eta.shape[-1]
+    ll_panel = _site_loglik(eta, data, spec, blocks)
+
+    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
+        ll_ind = _hpc._joint_group_loglik(ll_panel, data)
+    elif R > 1:
+        ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
+    else:
+        ll_ind = ll_panel.squeeze(-1)
+
+    if indivi:
+        # Per-individual marginal contributions (used by LC/EM/prediction).
+        # With grouped coefficients these are site-level marginals; the
+        # exact joint likelihood is the group-level total below.
+        return ll_ind
+    return -jnp.sum(ll_ind)
+
+
+def _site_loglik(eta, data, spec, blocks):
+    """Log-likelihood of each site at every draw in ``eta``: (N, P, D) -> (N, D)."""
     y    = ensure_3d(data["y"])
     mask = ensure_3d(data["mask"])
-    R    = eta.shape[-1]
 
     if spec.model == "poisson":
         mu       = jnp.exp(eta)
@@ -1290,90 +1307,63 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
         # total regularisation added to -LL equals vpen regardless of shape
         ll = ll - (vpen / n_elem)
 
-    ll       = ll * mask
-    ll_panel = jnp.sum(ll, axis=1)
-
-    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
-        ll_ind = _hpc._joint_group_loglik(ll_panel, data)
-    elif R > 1:
-        ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
-    else:
-        ll_ind = ll_panel.squeeze(-1)
-
-    if indivi:
-        # Per-individual marginal contributions (used by LC/EM/prediction).
-        # With grouped coefficients these are site-level marginals; the
-        # exact joint likelihood is the group-level total below.
-        return ll_ind
-
-    if spec.Kg > 0 and R > 1 and "group_ids" in data:
-        # Grouped (group-level) random coefficients are SHARED by every
-        # site in a group, so the simulated likelihood must integrate them
-        # at the group level:  L_j = (1/R) sum_r prod_{i in j} f_i(u_jr, v_ir).
-        # Averaging over draws per site (the old behaviour) integrated u
-        # separately for each site, i.e. it estimated an independent
-        # site-level effect, not a group effect. Site-level draws v_ir are
-        # independent per site, so this is an unbiased simulator of the
-        # two-level (hierarchical) integral as well.
-        n_groups = data["draws_g"].shape[0]
-        ll_group_r = jax.ops.segment_sum(ll_panel, data["group_ids"],
-                                         num_segments=n_groups)   # (G, R)
-        ll_group = jsp.special.logsumexp(ll_group_r, axis=-1) - jnp.log(R)
-        return -jnp.sum(ll_group)
-    return -jnp.sum(ll_ind)
-
+    return jnp.sum(ll * mask, axis=1)
 
 
 _NESTED_INNER_DRAWS = 64
 
 
+def _needs_nested_simulation(spec, data):
+    """True when a group-level and a site-level random coefficient coexist."""
+    return bool(spec.Kg > 0 and (spec.Kr_ind > 0 or spec.Kr_cor > 0)
+                and "group_ids" in data)
+
+
 def _nested_hierarchical_loglik(params, data, spec, indivi=False):
-    """Simulated LL for coefficients random at the group AND site level.
+    """Simulated LL with random coefficients at the group AND site level.
 
-        beta_ij = b + s_g u_j + s_s v_ij,    u_j, v_ij ~ N(0, 1)
-        L_j = (1/R) sum_r prod_{i in j} (1/S) sum_s f_i(u_jr, v_s)
+        L_j = (1/R) sum_r prod_{i in j} (1/S) sum_s f_i(u_jr, v_is)
 
-    The site deviation is integrated *inside* each site (S inner draws)
-    and the shared group effect *outside*, across the group's sites. A
-    joint-draw simulator (one v_ir per outer draw) is unbiased but its
-    variance explodes with the number of sites per group.
+    The site effect is integrated *inside* each site (S inner draws) and the
+    shared group effect *outside*, across the group's sites.
+
+    One joint draw (u_jr, v_ir) per site is unbiased for L_j, but the variance
+    of the product grows exponentially with the number of sites, so log L_j is
+    far too low and falls as the site SD rises: the fit shrinks real random
+    SDs towards zero. Averaging over r per site instead gives every site its
+    own group effect, which is a different model.
     """
     blocks = unpack_params(params, spec)
-    eta = build_eta(params, data, spec)
-    if eta.ndim == 2:
-        eta = eta[..., None]
-    R = eta.shape[-1]
-    zm = jnp.array([1.0 if z else 0.0 for z in spec.ind_zero_mean])
-    sd = _positive_scale(blocks["sd_ind"])                       # (Kr_ind,)
-    # site-level deviation part of eta, per draw: x * s_s * v
-    c_v = jnp.einsum("npk,nkr->npr", data["Xr_ind"] * zm[None, None, :],
-                     sd[None, :, None] * data["draws_ind"])      # (N,P,R)
-    eta_b = eta - c_v                                            # group part
-    S = min(R, _NESTED_INNER_DRAWS)
-    y = ensure_3d(data["y"])                                     # (N,P,1)
-    mask = ensure_3d(data["mask"])
-    c_in = c_v[..., :S]                                          # (N,P,S)
+    # Split the predictor into a part that varies with the group draws and one
+    # that varies with the site draws. Zeroing a design block removes only its
+    # own coefficients, so mixing distributions, correlation and heterogeneity
+    # terms are handled by build_eta as usual.
+    no_site = {**data, "Xr_ind": jnp.zeros_like(data["Xr_ind"]),
+               "Xr_cor": jnp.zeros_like(data["Xr_cor"])}
+    no_group = {**data, "Xg": jnp.zeros_like(data["Xg"])}
+    neither = {**no_site, "Xg": no_group["Xg"]}
+    eta_group = ensure_3d(build_eta(params, no_site, spec))       # (N,P,R)
+    eta_site = (ensure_3d(build_eta(params, no_group, spec))
+                - ensure_3d(build_eta(params, neither, spec)))    # (N,P,R)
+    R = eta_group.shape[-1]
+    S = min(eta_site.shape[-1], _NESTED_INNER_DRAWS)
+    eta_site = eta_site[..., :S]
+    clip = 500.0 if spec.model in {"gaussian", "tobit", "weibull",
+                                   "loglogistic"} else 25.0
 
     def _per_outer(r):
-        # one outer (group) draw at a time, checkpointed: memory is
-        # O(N*P*S) instead of O(N*P*R*S) (R=1000 previously ran out of RAM)
-        eta2 = jnp.clip(eta_b[..., r][..., None] + c_in, -25.0, 25.0)
-        if spec.model == "poisson":
-            ll = poisson_loglik(y, jnp.exp(eta2))
-        else:
-            ll = nb2_loglik(y, eta2, blocks["alpha"])
-        ll_site = jnp.sum(ll * mask, axis=1)                     # (N,S)
+        # One group draw at a time, checkpointed: memory is O(N*P*S), not
+        # O(N*P*R*S).
+        eta = jnp.clip(eta_group[..., r][..., None] + eta_site, -clip, clip)
+        ll_site = _site_loglik(eta, data, spec, blocks)           # (N,S)
         return jsp.special.logsumexp(ll_site, axis=-1) - jnp.log(S)
 
     ll_site_r = jax.lax.map(jax.checkpoint(_per_outer),
-                            jnp.arange(R)).T                     # (N,R)
+                            jnp.arange(R)).T                      # (N,R)
     if indivi:
+        # Site-level marginals (used by LC/EM/prediction).
         return jsp.special.logsumexp(ll_site_r, axis=-1) - jnp.log(R)
-    n_groups = data["draws_g"].shape[0]
-    ll_group_r = jax.ops.segment_sum(ll_site_r, data["group_ids"],
-                                     num_segments=n_groups)
-    ll_group = jsp.special.logsumexp(ll_group_r, axis=-1) - jnp.log(R)
-    return -jnp.sum(ll_group)
+    return -jnp.sum(_hpc._joint_group_loglik(ll_site_r, data))
 
 
 _hpc.mixed_model_loglik = mixed_model_loglik
