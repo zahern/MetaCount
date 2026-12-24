@@ -100,15 +100,22 @@ def _logaddexp(left, right):
     return right + math.log1p(math.exp(left - right))
 
 
+# Site draws used inside each group draw; the same cap as the JAX engine.
+_NESTED_INNER_DRAWS = 64
+
+
 @njit(cache=True, parallel=True)
 def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                     y, mask, offset, draws_i, draws_c, draws_g, gid,
                     dist_i, dist_c, dist_g, has_zi, is_nb, out):
-    """Per-individual log-likelihoods (parallel over N, streaming over R).
+    """Site log-likelihoods at each group draw (parallel over N).
 
     All float64 contiguous; ``gid`` int64 (N,); dist codes int64; ``out``
-    (N,) receives ``ll_ind`` (logsumexp over R minus log R). Caller sums
-    (possibly weighted) for the NLL. Shapes: Xf (N,P,Kf), Xi (N,P,Kr),
+    (N, D) receives the log-likelihood of each site given each group draw,
+    with the site's own random coefficients integrated out over S draws.
+    D and S come from ``_draw_counts``; D = 1 without grouped coefficients.
+    Sites in a group share the draw, so combine them with ``_total_loglik``,
+    not by averaging over draws for each site. Shapes: Xf (N,P,Kf), Xi (N,P,Kr),
     Xc (N,P,Kc), Xg (N,P,Kg), Xh_m (N,Kh), Xhv_m (N,Kv), Gm (N,Ktot-or-0),
     Xzi (N,P,Kzi), y/mask/offset (N,P), draws_* (N,K,R) / (G,Kg,R).
     """
@@ -123,14 +130,13 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
     Ks = Gm.shape[1]
     Kz = Xzi.shape[2]
     Ktot = Kc + Kr
-    if Ktot + Kg == 0:
-        R = 1
-    elif Kr > 0:
-        R = draws_i.shape[2]
-    elif Kc > 0:
-        R = draws_c.shape[2]
+    D = out.shape[1]
+    if Ktot == 0:
+        S = 1
     else:
-        R = draws_g.shape[2]
+        S = draws_i.shape[2] if Kr > 0 else draws_c.shape[2]
+        if Kg > 0:
+            S = min(S, _NESTED_INNER_DRAWS)
 
     idx = Kf
     zi_off = idx
@@ -176,24 +182,25 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
             s += inner
         diag_shift[k] = s / N if N > 0 else 0.0
 
-    logR = math.log(float(R)) if R > 1 else 0.0
+    logS = math.log(float(S)) if S > 1 else 0.0
     for n in prange(N):
-        run_max = -1e300
-        run_sum = 0.0
-        for r in range(R):
-            ll_sum = 0.0
-            for p in range(P):
-                if mask[n, p] == 0.0:
-                    continue
-                pi = 0.0
-                if has_zi:
-                    s = 0.0
-                    for k in range(Kz):
-                        s += Xzi[n, p, k] * params[zi_off + k]
-                    pi = _sigmoid(s)
-                eta = offset[n, p]
-                for k in range(Kf):
-                    eta += Xf[n, p, k] * params[k]
+        fixed = np.empty(P, dtype=np.float64)
+        zero = np.zeros(P, dtype=np.float64)
+        site = np.empty((P, S), dtype=np.float64)
+        for p in range(P):
+            if mask[n, p] == 0.0:
+                continue
+            if has_zi:
+                s = 0.0
+                for k in range(Kz):
+                    s += Xzi[n, p, k] * params[zi_off + k]
+                zero[p] = _sigmoid(s)
+            eta = offset[n, p]
+            for k in range(Kf):
+                eta += Xf[n, p, k] * params[k]
+            fixed[p] = eta
+            for q in range(S):
+                eta = 0.0
                 for k in range(Kc):
                     m = params[mean_cor_off + k]
                     for j in range(Kh):
@@ -204,9 +211,9 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                     for j in range(k + 1):
                         flat = k * (k + 1) // 2 + j
                         if j == k:
-                            z += math.exp(params[chol_off + flat] + diag_shift[k]) * draws_c[n, j, r]
+                            z += math.exp(params[chol_off + flat] + diag_shift[k]) * draws_c[n, j, q]
                         else:
-                            z += params[chol_off + flat] * draws_c[n, j, r]
+                            z += params[chol_off + flat] * draws_c[n, j, q]
                     code = dist_c[k]
                     if code == 1:
                         b = math.exp(m + _LN2 * z)
@@ -229,7 +236,7 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                     if Ks > 0:
                         m += Gm[n, kk] * params[gse_off + kk]
                     s = _softplus(s_raw)
-                    z = draws_i[n, k, r]
+                    z = draws_i[n, k, q]
                     code = dist_i[k]
                     if code == 1:
                         b = math.exp(m + s * z)
@@ -241,8 +248,13 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                     else:
                         b = m + s * z
                     eta += Xi[n, p, k] * b
-                if Kg > 0:
-                    g = gid[n]
+                site[p, q] = eta
+        for r in range(D):
+            shared = np.zeros(P, dtype=np.float64)
+            if Kg > 0:
+                g = gid[n]
+                for p in range(P):
+                    eta = 0.0
                     for k in range(Kg):
                         m = params[mean_g_off + k]
                         s = _softplus(params[sd_g_off + k])
@@ -258,54 +270,89 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                         else:
                             b = m + s * z
                         eta += Xg[n, p, k] * b
-                if eta > 25.0:
-                    eta = 25.0
-                elif eta < -25.0:
-                    eta = -25.0
-                ynp = y[n, p]
-                if is_nb:
-                    log_denom = _logaddexp(log_inv_alpha, eta)
-                    ll_c = (
-                        math.lgamma(ynp + inv_alpha)
-                        - math.lgamma(inv_alpha)
-                        - math.lgamma(ynp + 1.0)
-                        + inv_alpha * (log_inv_alpha - log_denom)
-                        + ynp * (eta - log_denom)
-                    )
+                    shared[p] = eta
+            run_max = -1e300
+            run_sum = 0.0
+            for q in range(S):
+                ll_sum = 0.0
+                for p in range(P):
+                    if mask[n, p] == 0.0:
+                        continue
+                    pi = zero[p]
+                    eta = fixed[p] + shared[p] + site[p, q]
+                    if eta > 25.0:
+                        eta = 25.0
+                    elif eta < -25.0:
+                        eta = -25.0
+                    ynp = y[n, p]
+                    if is_nb:
+                        log_denom = _logaddexp(log_inv_alpha, eta)
+                        ll_c = (
+                            math.lgamma(ynp + inv_alpha)
+                            - math.lgamma(inv_alpha)
+                            - math.lgamma(ynp + 1.0)
+                            + inv_alpha * (log_inv_alpha - log_denom)
+                            + ynp * (eta - log_denom)
+                        )
+                        if has_zi:
+                            f0 = math.exp(inv_alpha * (log_inv_alpha - log_denom))
+                        else:
+                            f0 = 0.0
+                    else:
+                        mu = math.exp(eta)
+                        ll_c = ynp * eta - mu - math.lgamma(ynp + 1.0)
+                        if has_zi:
+                            f0 = math.exp(-mu)
+                        else:
+                            f0 = 0.0
                     if has_zi:
-                        f0 = math.exp(inv_alpha * (log_inv_alpha - log_denom))
+                        if ynp == 0.0:
+                            ll_sum += math.log(pi + (1.0 - pi) * f0 + 1e-12)
+                        else:
+                            ll_sum += math.log(1.0 - pi + 1e-12) + ll_c
                     else:
-                        f0 = 0.0
-                else:
-                    mu = math.exp(eta)
-                    ll_c = ynp * eta - mu - math.lgamma(ynp + 1.0)
-                    if has_zi:
-                        f0 = math.exp(-mu)
-                    else:
-                        f0 = 0.0
-                if has_zi:
-                    if ynp == 0.0:
-                        ll_sum += math.log(pi + (1.0 - pi) * f0 + 1e-12)
-                    else:
-                        ll_sum += math.log(1.0 - pi + 1e-12) + ll_c
-                else:
-                    ll_sum += ll_c
-            if R > 1:
-                if r == 0:
-                    run_max = ll_sum
-                    run_sum = 1.0
-                elif ll_sum > run_max:
+                        ll_sum += ll_c
+                if ll_sum > run_max:
                     run_sum = run_sum * math.exp(run_max - ll_sum) + 1.0
                     run_max = ll_sum
                 else:
                     run_sum += math.exp(ll_sum - run_max)
-            else:
-                run_max = ll_sum
-                run_sum = 1.0
-        if R > 1:
-            out[n] = run_max + math.log(run_sum) - logR
-        else:
-            out[n] = run_max
+            out[n, r] = run_max + math.log(run_sum) - logS
+
+
+def _draw_counts(Xi, Xc, Xg, draws_g):
+    """(N, D) shape of the core's output; D is the number of group draws."""
+    return Xg.shape[0], (draws_g.shape[2] if Xg.shape[2] > 0 else 1)
+
+
+def _logsumexp(values, axis):
+    top = values.max(axis=axis, keepdims=True)
+    return np.squeeze(top, axis) + np.log(np.exp(values - top).sum(axis=axis))
+
+
+def _logmeanexp(values):
+    return _logsumexp(values, 1) - math.log(values.shape[1])
+
+
+def _group_sums(ll, gid, n_groups):
+    out = np.zeros((n_groups, ll.shape[1]), dtype=np.float64)
+    np.add.at(out, gid, ll)
+    return out
+
+
+def _total_loglik(ll, gid, n_groups, weights=None):
+    """Log-likelihood of the data from the core's (N, D) output.
+
+    ``weights`` gives the weighted sums of the EM steps instead: (N, D) weights
+    apply to each group draw, (N,) weights to each site's own marginal.
+    """
+    if weights is not None:
+        if weights.ndim == 1:
+            return float(np.dot(weights, _logmeanexp(ll)))
+        return float(np.sum(weights * ll))
+    if ll.shape[1] == 1:
+        return float(np.sum(ll))
+    return float(np.sum(_logmeanexp(_group_sums(ll, gid, n_groups))))
 
 
 def _core_sum(params, arr, is_nb, has_zi=False, weights=None, out=None):
@@ -314,13 +361,13 @@ def _core_sum(params, arr, is_nb, has_zi=False, weights=None, out=None):
      draws_i, draws_c, draws_g, gid, dist_i, dist_c, dist_g) = arr
     params = np.ascontiguousarray(params, dtype=np.float64)
     if out is None:
-        out = np.empty(Xf.shape[0], dtype=np.float64)
+        out = np.empty(_draw_counts(Xi, Xc, Xg, draws_g), dtype=np.float64)
     _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask,
                     offset, draws_i, draws_c, draws_g, gid,
                     dist_i, dist_c, dist_g, bool(has_zi), bool(is_nb), out)
     if weights is not None:
-        return float(-np.dot(np.asarray(weights, dtype=float), out))
-    return float(-np.sum(out))
+        weights = np.asarray(weights, dtype=float)
+    return -_total_loglik(out, gid, draws_g.shape[0], weights)
 
 
 def _rp_full_nll(params, Xf, Xr_ind, Xr_cor, Xh_mean, Xhv_mean, y, mask,
@@ -800,7 +847,7 @@ class NumbaRandomCountEvaluator:
          dist_i, dist_c, dist_g, _spec) = arr
         is_nb = spec.get("dispersion", 0) == 1
         has_zi = len(spec.get("zi_terms", [])) > 0
-        out = np.empty(Xf.shape[0], dtype=np.float64)
+        out = np.empty(_draw_counts(Xi, Xc, Xg, draws_g), dtype=np.float64)
         w = None if weights is None else np.asarray(weights, dtype=float)
 
         def objective(p):
@@ -808,9 +855,7 @@ class NumbaRandomCountEvaluator:
             _rp_ll_ind_core(p, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask,
                             offset, draws_i, draws_c, draws_g, gid,
                             dist_i, dist_c, dist_g, has_zi, is_nb, out)
-            if w is not None:
-                return float(-np.dot(w, out))
-            return float(-np.sum(out))
+            return -_total_loglik(out, gid, draws_g.shape[0], w)
 
         return objective
 
@@ -962,80 +1007,62 @@ class NumbaRandomCountEvaluator:
         return {"K_base": K_base, "offs": offs, "g_offs": g_offs,
                 "g_len": g_len, "total": idx}
 
-    def _lc_objective_fn(self, lc, spec, weights=None):
+    def _lc_joint(self, lc, spec, flat):
+        """``(log pi + log L, log pi)`` with shapes (N, C, D) and (N, C).
+
+        D runs over the group draws, which all classes share.
+        """
         C = lc["C"]
         lay = self._lc_layout(lc, spec)
-        Xf_c = lc["Xf_c"]
         (Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask, offset,
          draws_i, draws_c, draws_g, gid, dist_i, dist_c, dist_g) = lc["shared"]
-        Xmem_m = lc["Xmem_m"]
-        cm_idx = lc["cm_idx"]
-        N = y.shape[0]
         is_nb = spec.get("dispersion", 0) == 1
         has_zi = len(spec.get("zi_terms", [])) > 0
-        bufs = [np.empty(N, dtype=np.float64) for _ in range(C)]
-        llmat = np.empty((N, C), dtype=np.float64)
+        N, D = _draw_counts(Xi, Xc, Xg, draws_g)
+        joint = np.empty((N, C, D), dtype=np.float64)
+        buf = np.empty((N, D), dtype=np.float64)
+        for c in range(C):
+            th = np.ascontiguousarray(
+                flat[lay["offs"][c]:lay["offs"][c] + lay["K_base"][c]],
+                dtype=np.float64)
+            _rp_ll_ind_core(th, lc["Xf_c"][c], Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
+                            y, mask, offset, draws_i, draws_c, draws_g, gid,
+                            dist_i, dist_c, dist_g, has_zi, is_nb, buf)
+            joint[:, c] = buf
+        logits = np.zeros((N, C), dtype=np.float64)
+        for a in range(C - 1):
+            g = flat[lay["g_offs"][a]:lay["g_offs"][a] + lay["g_len"][a]]
+            logits[:, a + 1] = g[0]
+            for j, mcol in enumerate(lc["cm_idx"][a]):
+                logits[:, a + 1] += lc["Xmem_m"][:, mcol] * g[1 + j]
+        log_pi = _log_softmax_rows(logits)
+        return joint + log_pi[:, :, None], log_pi
+
+    def _lc_objective_fn(self, lc, spec, weights=None):
+        draws_g, gid = lc["shared"][12:14]
         w = None if weights is None else np.asarray(weights, dtype=float)
 
-        def sub_spec(c):
-            sub = dict(spec)
-            sub["fixed_terms"] = lc["class_fixed"][c]
-            return sub
-
         def objective(p):
-            p = np.ascontiguousarray(p, dtype=np.float64)
-            for c in range(C):
-                th = p[lay["offs"][c]:lay["offs"][c] + lay["K_base"][c]]
-                _rp_ll_ind_core(th, Xf_c[c], Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
-                                y, mask, offset, draws_i, draws_c, draws_g, gid,
-                                dist_i, dist_c, dist_g, has_zi, is_nb, bufs[c])
-                llmat[:, c] = bufs[c]
-            logits = np.zeros((N, C - 1), dtype=np.float64)
-            for a in range(C - 1):
-                g = p[lay["g_offs"][a]:lay["g_offs"][a] + lay["g_len"][a]]
-                logits[:, a] = g[0]
-                for j, mcol in enumerate(cm_idx[a]):
-                    logits[:, a] += Xmem_m[:, mcol] * g[1 + j]
-            full = np.concatenate([np.zeros((N, 1)), logits], axis=1)
-            log_pi = _log_softmax_rows(full)
-            stack = llmat + log_pi
-            m = stack.max(axis=1)
-            ll_ind = m + np.log(np.exp(stack - m[:, None]).sum(axis=1))
-            if w is not None:
-                return float(-np.dot(w, ll_ind))
-            return float(-np.sum(ll_ind))
+            joint, _ = self._lc_joint(lc, spec, np.asarray(p, dtype=np.float64))
+            return -_total_loglik(_logsumexp(joint, 1), gid,
+                                  draws_g.shape[0], w)
 
         return objective
 
     def _lc_responsibilities(self, lc, spec, flat):
-        C = lc["C"]
-        N = lc["shared"][7].shape[0]
-        lay = self._lc_layout(lc, spec)
-        llmat = np.empty((N, C), dtype=np.float64)
-        bufs = [np.empty(N, dtype=np.float64) for _ in range(C)]
-        (Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask, offset,
-         draws_i, draws_c, draws_g, gid, dist_i, dist_c, dist_g) = lc["shared"]
-        is_nb = spec.get("dispersion", 0) == 1
-        has_zi = len(spec.get("zi_terms", [])) > 0
-        for c in range(C):
-            th = flat[lay["offs"][c]:lay["offs"][c] + lay["K_base"][c]]
-            _rp_ll_ind_core(th, lc["Xf_c"][c], Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
-                            y, mask, offset, draws_i, draws_c, draws_g, gid,
-                            dist_i, dist_c, dist_g, has_zi, is_nb, bufs[c])
-            llmat[:, c] = bufs[c]
-        logits = np.zeros((N, C - 1), dtype=np.float64)
-        for a in range(C - 1):
-            g = flat[lay["g_offs"][a]:lay["g_offs"][a] + lay["g_len"][a]]
-            logits[:, a] = g[0]
-            for j, mcol in enumerate(lc["cm_idx"][a]):
-                logits[:, a] += lc["Xmem_m"][:, mcol] * g[1 + j]
-        full = np.concatenate([np.zeros((N, 1)), logits], axis=1)
-        log_pi = _log_softmax_rows(full)
-        stack = llmat + log_pi
-        m = stack.max(axis=1, keepdims=True)
-        resp = np.exp(stack - m - np.log(np.exp(stack - m).sum(axis=1, keepdims=True)))
-        ll_ind = (m[:, 0] + np.log(np.exp(stack - m).sum(axis=1)))
-        return resp, ll_ind, log_pi
+        """E-step: ``(weights (N, C, D), total log-likelihood, log pi)``.
+
+        The weights are the joint posterior of a site's class and its group's
+        draw, given every site in the group; they sum to one over C and D.
+        """
+        draws_g, gid = lc["shared"][12:14]
+        joint, log_pi = self._lc_joint(lc, spec, flat)
+        site = _logsumexp(joint, 1)                                  # (N, D)
+        log_w = joint - site[:, None, :]
+        if joint.shape[2] > 1:
+            group = _group_sums(site, gid, draws_g.shape[0])
+            log_w = log_w + _log_softmax_rows(group)[gid][:, None, :]
+        return np.exp(log_w), _total_loglik(site, gid, draws_g.shape[0]), log_pi
 
     def fit_lc(self, lc_spec, maxiter=1000, ftol=1e-9, init=None, verbose=False):
         """Joint MLE for a C-class model with membership covariates."""
@@ -1080,7 +1107,7 @@ class NumbaRandomCountEvaluator:
         res = {"flat": flat, "layout": lay, "lc": lc, "spec": spec,
                "nll": float(nll), "bic": float(bic) if np.isfinite(bic) else 1e12,
                "n_params": int(flat.size), "success": bool(success),
-               "message": message, "responsibilities": resp,
+               "message": message, "responsibilities": resp.sum(axis=2),
                "objective": objective}
         self._last_fit = res
         if verbose:
@@ -1113,8 +1140,8 @@ class NumbaRandomCountEvaluator:
         Xmem_m = lc["Xmem_m"]
         N = lc["shared"][7].shape[0]
         for it in range(int(max_iter)):
-            resp, ll_ind, _ = self._lc_responsibilities(lc, spec, flat)
-            nll = float(-np.sum(ll_ind))
+            resp, loglik, _ = self._lc_responsibilities(lc, spec, flat)
+            nll = -loglik
             trace.append(nll)
             if verbose:
                 print(f"  [em] it={it} nll={nll:.3f}")
@@ -1130,6 +1157,7 @@ class NumbaRandomCountEvaluator:
                 thetas[c] = r["params"]
             # M-step gamma (joint MNL cross-entropy)
             g0 = np.concatenate(gammas)
+            class_resp = resp.sum(axis=2)
 
             def mnl(g):
                 g = np.asarray(g, dtype=float)
@@ -1144,7 +1172,7 @@ class NumbaRandomCountEvaluator:
                         logits[:, a] += Xmem_m[:, mcol] * ga[1 + j]
                 full = np.concatenate([np.zeros((N, 1)), logits], axis=1)
                 lp = _log_softmax_rows(full)
-                return float(-np.sum(resp * lp))
+                return float(-np.sum(class_resp * lp))
 
             mr = minimize(mnl, g0, method="L-BFGS-B",
                           options={"maxiter": 500, "ftol": 1e-10})
@@ -1155,8 +1183,8 @@ class NumbaRandomCountEvaluator:
                 gammas[a] = g0[off:off + L]
                 off += L
             flat = np.concatenate(thetas + gammas)
-        resp, ll_ind, _ = self._lc_responsibilities(lc, spec, flat)
-        nll = float(-np.sum(ll_ind))
+        resp, loglik, _ = self._lc_responsibilities(lc, spec, flat)
+        nll = -loglik
         if polish:
             polished = self.fit_lc(lc_spec, init=flat, verbose=verbose)
             if polished["nll"] < nll:
@@ -1167,4 +1195,5 @@ class NumbaRandomCountEvaluator:
         return {"flat": flat, "layout": lay, "lc": lc, "spec": spec,
                 "nll": float(nll), "bic": float(bic),
                 "n_params": int(flat.size), "success": True,
-                "message": "em", "responsibilities": resp, "trace": trace}
+                "message": "em", "responsibilities": resp.sum(axis=2),
+                "trace": trace}

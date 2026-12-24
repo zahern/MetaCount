@@ -1006,11 +1006,11 @@ _LC_MSTEP_MAXITER = 300
 
 
 def _make_weighted_theta_objective(data_c, spec_c, l2_penalty):
-    """Stable per-class M-step objective; ``w_c`` is a dynamic argument."""
+    """Stable per-class M-step objective; ``w_c`` (N, D) is a dynamic argument."""
 
     def objective(theta_c, w_c):
-        ll_ind = mixed_model_loglik(theta_c, data_c, spec_c, indivi=True)
-        loss = -jnp.sum(w_c * ll_ind)
+        ll = _loglik_by_group_draw(theta_c, data_c, spec_c)
+        loss = -jnp.sum(w_c * ll)
         if l2_penalty > 0.0 and theta_c.shape[0] > 1:
             loss = loss + l2_penalty * jnp.sum(theta_c[1:] ** 2)
         return loss
@@ -1181,24 +1181,31 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
                                       data.get("_fixed_names_all", ())[i]
                                       for i in cfix if hasattr(data, '_fixed_names_all')
                                   ) or tuple(f"f{i}" for i in range(len(cfix))))
-            ll_c = mixed_model_loglik(
-                theta_all[c], _data_c, _spec_c, indivi=True
-            )                                               # (N,) log-likelihoods (negative)
-            ll_classes.append(ll_c + log_pi[:, c])
+            ll_c = _loglik_by_group_draw(theta_all[c], _data_c, _spec_c)
+            ll_classes.append(ll_c + log_pi[:, c, None])
 
-        ll_stack = jnp.stack(ll_classes, axis=1)            # (N, C)
-        ll_ind   = jsp.special.logsumexp(ll_stack, axis=1)  # (N,)
+        # Class membership is a property of the site, the group draw of all
+        # sites in the group, so classes are mixed within each group draw.
+        # The classes share the draw u_j; each has its own mean and SD for it.
+        ll = jsp.special.logsumexp(jnp.stack(ll_classes, axis=1), axis=1)
+        return _site_marginal(ll) if indivi else -_total_loglik(ll, data, spec)
 
-        if indivi:
-            return ll_ind
-        return -jnp.sum(ll_ind)
+    ll = _loglik_by_group_draw(params, data, spec)
+    return _site_marginal(ll) if indivi else -_total_loglik(ll, data, spec)
 
-    # Group-level and site-level random coefficients in one model need nested
-    # simulation; see _nested_hierarchical_loglik.
-    if _needs_nested_simulation(spec, data):
-        return _nested_hierarchical_loglik(params, data, spec, indivi)
 
-    # ── SINGLE-CLASS BRANCH (unchanged from main_hpc) ───────────────
+@partial(jax.jit, static_argnames=("spec",))
+def _loglik_by_group_draw(params, data, spec):
+    """Single-class log-likelihood of each site given each group draw: (N, D).
+
+    Everything a site has to itself (its years and its own random
+    coefficients) is already integrated out.  What remains is shared by the
+    group, so sites may only be combined draw by draw; see ``_total_loglik``.
+    Without grouped coefficients there is nothing to share and D = 1.
+    """
+    if spec.Kg > 0 and (spec.Kr_ind > 0 or spec.Kr_cor > 0):
+        return _nested_loglik_by_group_draw(params, data, spec)
+
     blocks = unpack_params(params, spec)
     eta    = build_eta(params, data, spec)
     # Linear-predictor models work in data scale — wider clip to preserve gradients.
@@ -1211,22 +1218,41 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
     if eta.ndim == 2:
         eta = eta[..., None]
 
-    R        = eta.shape[-1]
-    ll_panel = _site_loglik(eta, data, spec, blocks)
+    ll = _site_loglik(eta, data, spec, blocks)
+    return ll if spec.Kg > 0 else _site_marginal(ll)[:, None]
 
-    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
-        ll_ind = _hpc._joint_group_loglik(ll_panel, data)
-    elif R > 1:
-        ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
-    else:
-        ll_ind = ll_panel.squeeze(-1)
 
-    if indivi:
-        # Per-individual marginal contributions (used by LC/EM/prediction).
-        # With grouped coefficients these are site-level marginals; the
-        # exact joint likelihood is the group-level total below.
-        return ll_ind
-    return -jnp.sum(ll_ind)
+def _site_marginal(ll):
+    """Average (N, D) likelihoods over draws: each site on its own, (N,)."""
+    return jsp.special.logsumexp(ll, axis=-1) - jnp.log(ll.shape[-1])
+
+
+def _total_loglik(ll, data, spec):
+    """Log-likelihood of the data from ``_loglik_by_group_draw`` values."""
+    if spec.Kg > 0:
+        return jnp.sum(_hpc._joint_group_loglik(ll, data))
+    return jnp.sum(ll)
+
+
+def _class_weights(log_joint, data, spec, temperature=1.0):
+    """E-step weights (N, C, D) from ``log pi + log L`` of the same shape.
+
+    The weight of class c and group draw r for site i is
+
+        P(u_j = u_jr | all sites in the group) * P(class c | site i, u_jr)
+
+    and sums to one over c and r.  Without grouped coefficients D = 1 and it is
+    the usual posterior class probability.  ``temperature`` softens the class
+    part only.
+    """
+    log_class = jax.nn.log_softmax(log_joint / temperature, axis=1)
+    if spec.Kg == 0:
+        return jnp.exp(log_class)
+    site = jsp.special.logsumexp(log_joint, axis=1)                 # (N, D)
+    group = jax.ops.segment_sum(site, data["group_ids"],
+                                num_segments=data["draws_g"].shape[0])
+    log_draw = jax.nn.log_softmax(group, axis=-1)[data["group_ids"]]
+    return jnp.exp(log_class + log_draw[:, None, :])
 
 
 def _site_loglik(eta, data, spec, blocks):
@@ -1313,19 +1339,12 @@ def _site_loglik(eta, data, spec, blocks):
 _NESTED_INNER_DRAWS = 64
 
 
-def _needs_nested_simulation(spec, data):
-    """True when a group-level and a site-level random coefficient coexist."""
-    return bool(spec.Kg > 0 and (spec.Kr_ind > 0 or spec.Kr_cor > 0)
-                and "group_ids" in data)
-
-
-def _nested_hierarchical_loglik(params, data, spec, indivi=False):
-    """Simulated LL with random coefficients at the group AND site level.
+def _nested_loglik_by_group_draw(params, data, spec):
+    """Site log-likelihood at each group draw, with the site effects integrated.
 
         L_j = (1/R) sum_r prod_{i in j} (1/S) sum_s f_i(u_jr, v_is)
 
-    The site effect is integrated *inside* each site (S inner draws) and the
-    shared group effect *outside*, across the group's sites.
+    Returns log (1/S) sum_s f_i(u_jr, v_is) as (N, R).
 
     One joint draw (u_jr, v_ir) per site is unbiased for L_j, but the variance
     of the product grows exponentially with the number of sites, so log L_j is
@@ -1358,12 +1377,7 @@ def _nested_hierarchical_loglik(params, data, spec, indivi=False):
         ll_site = _site_loglik(eta, data, spec, blocks)           # (N,S)
         return jsp.special.logsumexp(ll_site, axis=-1) - jnp.log(S)
 
-    ll_site_r = jax.lax.map(jax.checkpoint(_per_outer),
-                            jnp.arange(R)).T                      # (N,R)
-    if indivi:
-        # Site-level marginals (used by LC/EM/prediction).
-        return jsp.special.logsumexp(ll_site_r, axis=-1) - jnp.log(R)
-    return -jnp.sum(_hpc._joint_group_loglik(ll_site_r, data))
+    return jax.lax.map(jax.checkpoint(_per_outer), jnp.arange(R)).T
 
 
 _hpc.mixed_model_loglik = mixed_model_loglik
@@ -1539,21 +1553,13 @@ def fit_em(init_params, data, spec: ModelSpec,
         )                                                      # (N, C)
         log_pi = np.array(_log_softmax(jnp.array(logits_full), axis=1))
 
-        # Per-class individual log-likelihoods  (N, C)
-        logL = np.zeros((N, C))
-        for c in range(C):
-            ll_ind = mixed_model_loglik(
-                jnp.array(theta_all[c]), class_data[c], class_base_specs[c], indivi=True
-            )
-            logL[:, c] = np.array(ll_ind)
-
-        # Tempered posteriors: divide log-joint by temperature T
-        log_num = (logL + log_pi) / T                           # (N, C)
-
-        # Posterior class membership weights
-        max_log = log_num.max(axis=1, keepdims=True)
-        w = np.exp(log_num - max_log)
-        w /= w.sum(axis=1, keepdims=True)
+        # Posterior weights of class and group draw (N, C, D), tempered by T
+        logL = jnp.stack([
+            _loglik_by_group_draw(
+                jnp.array(theta_all[c]), class_data[c], class_base_specs[c])
+            for c in range(C)], axis=1)
+        w_draw = _class_weights(logL + log_pi[:, :, None], data, spec, T)
+        w = np.array(w_draw.sum(axis=2))                        # (N, C)
 
         # Collapse guard: deferred past iter 3 so classes can separate first.
         mean_w = w.mean(axis=0)                                 # (C,)
@@ -1582,7 +1588,7 @@ def fit_em(init_params, data, spec: ModelSpec,
         # Update class-specific outcome parameters (progressive LBFGS budget)
         theta_new = []
         for c in range(C):
-            wc = jnp.asarray(w[:, c])
+            wc = w_draw[:, c]
             result = theta_runners[c](jnp.asarray(theta_all[c]), wc)
             theta_c_mle = jnp.array(result.params)
             if spec.parte_shrinkage_in_loop:
@@ -1819,23 +1825,18 @@ def fit_em_squarem(init_params, data, spec: ModelSpec,
         logits_full = np.concatenate([np.zeros((N, 1)), logits_i], axis=1)
         log_pi = np.array(_log_softmax(jnp.array(logits_full), axis=1))
 
-        logL = np.zeros((N, C))
-        for c in range(C):
-            ll_ind = mixed_model_loglik(
-                jnp.array(theta_all[c]), class_data[c], class_base_specs[c], indivi=True
-            )
-            logL[:, c] = np.array(ll_ind)
-
-        log_num = (logL + log_pi) / T
-        max_log = log_num.max(axis=1, keepdims=True)
-        w = np.exp(log_num - max_log)
-        w /= w.sum(axis=1, keepdims=True)
+        logL = jnp.stack([
+            _loglik_by_group_draw(
+                jnp.array(theta_all[c]), class_data[c], class_base_specs[c])
+            for c in range(C)], axis=1)
+        w_draw = _class_weights(logL + log_pi[:, :, None], data, spec, T)
+        w = np.array(w_draw.sum(axis=2))
         mean_w = w.mean(axis=0)
 
         # M-step: outcome params
         theta_new = []
         for c in range(C):
-            wc = jnp.asarray(w[:, c])
+            wc = w_draw[:, c]
             result = theta_runners[c](jnp.asarray(theta_all[c]), wc)
             theta_c_mle = jnp.array(result.params)
             if spec.parte_shrinkage_in_loop:
@@ -2429,9 +2430,11 @@ def compute_lc_posteriors(params, data, spec: ModelSpec):
 
     Returns
     -------
-    posterior  : np.ndarray  (N, C)  softmax(log_joint)
+    posterior  : np.ndarray  (N, C)  class probabilities given all the data;
+                 with grouped coefficients, the other sites in the group
+                 inform the group effect and so this site's class
     log_pi     : np.ndarray  (N, C)  prior log class probabilities
-    logL       : np.ndarray  (N, C)  per-class log-likelihoods
+    logL       : np.ndarray  (N, C)  per-class log-likelihoods of each site
     """
     import numpy as _np
 
@@ -2463,7 +2466,7 @@ def compute_lc_posteriors(params, data, spec: ModelSpec):
     log_pi = _np.array(jax.nn.log_softmax(jnp.array(logits_full), axis=1))
 
     # Per-class individual log-likelihoods
-    logL = _np.zeros((N, C))
+    by_draw = []
     for c in range(C):
         _data_c = data
         _base_spec_c = base_spec_nolc
@@ -2473,16 +2476,13 @@ def compute_lc_posteriors(params, data, spec: ModelSpec):
             _data_c["Xf"] = data["Xf"][:, :, list(cfix)]
             _base_spec_c = replace(_base_spec_c, Kf=len(cfix))
         base_spec_c = replace(_base_spec_c, model=models[c])
-        ll_ind = mixed_model_loglik(
-            jnp.array(theta_list[c]), _data_c, base_spec_c, indivi=True
-        )
-        logL[:, c] = _np.array(ll_ind)
+        by_draw.append(_loglik_by_group_draw(
+            jnp.array(theta_list[c]), _data_c, base_spec_c))
 
-    # Full posterior
-    log_joint = logL + log_pi
-    log_joint -= log_joint.max(axis=1, keepdims=True)
-    posterior = _np.exp(log_joint)
-    posterior /= posterior.sum(axis=1, keepdims=True)
+    by_draw = jnp.stack(by_draw, axis=1)                         # (N, C, D)
+    logL = _np.array(_site_marginal(by_draw))
+    posterior = _np.array(_class_weights(
+        by_draw + log_pi[:, :, None], data, spec).sum(axis=2))
 
     return posterior, log_pi, logL
 
