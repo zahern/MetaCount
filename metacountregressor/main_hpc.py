@@ -4918,6 +4918,19 @@ def run_lbfgs_with_trace(solver, init_params, *, label="LBFGS"):
 
 
 
+def _scales_at_variance_bound(params, spec, param_index):
+    """Return ``(index, label)`` for each random-effect scale at its bound."""
+    p = np.asarray(params, dtype=float).reshape(-1)
+    floor = max(float(getattr(spec, "variance_floor", 1e-3)), 1e-12)
+    cap = max(float(getattr(spec, "variance_cap", 50.0)), floor)
+    at_bound = []
+    for pair in _random_mean_scale_pairs(spec, param_index):
+        scale = float(np.exp(np.clip(p[pair["scale_index"]], -12.0, 6.0)))
+        if scale <= floor * 1.05 or scale >= cap * 0.95:
+            at_bound.append((int(pair["scale_index"]), pair["label"]))
+    return at_bound
+
+
 def _boundary_projected_gradient(result, params, objective, spec, param_index,
                                  maxiter, tol):
     """Projected-gradient check for fits that stop at the iteration limit.
@@ -4935,23 +4948,15 @@ def _boundary_projected_gradient(result, params, objective, spec, param_index,
     iter_num = getattr(state, "iter_num", None)
     if iter_num is None or int(iter_num) < int(maxiter):
         return None
+    p = np.asarray(params, dtype=float).reshape(-1)
     try:
-        pairs = _random_mean_scale_pairs(spec, param_index)
+        bounds = _scales_at_variance_bound(p, spec, param_index)
     except Exception:
         return None
-    if not pairs:
+    if not bounds:
         return None
-    p = np.asarray(params, dtype=float).reshape(-1)
-    floor = max(float(getattr(spec, "variance_floor", 1e-3)), 1e-12)
-    cap = max(float(getattr(spec, "variance_cap", 50.0)), floor)
-    at_bound, labels = [], []
-    for pair in pairs:
-        scale = float(np.exp(np.clip(p[pair["scale_index"]], -12.0, 6.0)))
-        if scale <= floor * 1.05 or scale >= cap * 0.95:
-            at_bound.append(int(pair["scale_index"]))
-            labels.append(pair["label"])
-    if not at_bound:
-        return None
+    at_bound = [index for index, _ in bounds]
+    labels = [label for _, label in bounds]
     try:
         g = np.asarray(jax.grad(objective)(jnp.asarray(p)), dtype=float)
     except Exception:
@@ -4969,6 +4974,55 @@ def _boundary_projected_gradient(result, params, objective, spec, param_index,
         "threshold": threshold,
         "accepted": bool(proj_norm <= threshold),
     }
+
+
+# Log-likelihood units. Far below any difference that matters for AIC/BIC, and
+# far above the ~1e-8 objective-change tolerance SLSQP is run with.
+SLSQP_OPTIMALITY_TOL = 1e-3
+
+
+def _reachable_objective_gain(params, objective, *, relative_gradient_tol=1e-5):
+    """Return how much one safeguarded Newton step lowers ``objective``.
+
+    An optimiser can report ``success=True`` away from an optimum, for example
+    when its objective-change test is met on the first iteration. A raw
+    gradient norm cannot settle this because it depends on covariate scaling,
+    so this looks for a better point instead: a positive return value is a
+    demonstrated decrease of the negative log-likelihood. The step assumes a
+    smooth objective, so it is not informative at a variance bound.
+
+    Returns ``0.0`` when the relative gradient is already negligible or no
+    better point is found, and ``None`` when the check cannot be evaluated.
+    """
+    p = np.asarray(params, dtype=float).reshape(-1)
+    try:
+        value = float(objective(jnp.asarray(p)))
+        gradient = np.asarray(jax.grad(objective)(jnp.asarray(p)), dtype=float)
+        if not np.isfinite(value) or not np.isfinite(gradient).all():
+            return None
+        if np.max(np.abs(gradient), initial=0.0) <= (
+            relative_gradient_tol * max(1.0, abs(value))
+        ):
+            return 0.0
+        hessian = np.asarray(
+            jax.jit(jax.hessian(objective))(jnp.asarray(p)), dtype=float
+        )
+        if not np.isfinite(hessian).all():
+            return None
+        # |eigenvalue| scaling keeps this a descent direction at a saddle.
+        eigenvalues, vectors = np.linalg.eigh(0.5 * (hessian + hessian.T))
+        curvature = np.maximum(
+            np.abs(eigenvalues), 1e-8 * max(1.0, np.max(np.abs(eigenvalues)))
+        )
+        step = -vectors @ ((vectors.T @ gradient) / curvature)
+        best = value
+        for scale in 0.5 ** np.arange(12):
+            trial = float(objective(jnp.asarray(p + scale * step)))
+            if np.isfinite(trial):
+                best = min(best, trial)
+    except Exception:
+        return None
+    return value - best
 
 
 def random_parameter_convergence_diagnostics(
@@ -5502,6 +5556,17 @@ class CountModel:
             subject="optimizer",
             check_maxiter=check_maxiter,
         )
+        # A scale at its variance bound is a boundary estimate, reported by the
+        # random-parameter diagnostics as not identified, not a failed fit.
+        if getattr(self, "_verify_slsqp_optimality", False) and not (
+            _scales_at_variance_bound(params, self.spec, self.param_index)
+        ):
+            gain = _reachable_objective_gain(params, self.objective)
+            if gain is not None and gain > SLSQP_OPTIMALITY_TOL:
+                raise NumericalEstimationError(
+                    "SLSQP reported success without convergence: a Newton "
+                    f"step improves the log-likelihood by {gain:.3g}"
+                )
 
         try:
             self.last_de_report["final_obj"] = final_obj

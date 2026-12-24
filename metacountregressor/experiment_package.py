@@ -3120,6 +3120,9 @@ class ExperimentBuilder:
             else:
                 if _fallback_slsqp:
                     fitted._use_slsqp = True
+                    # Last attempt: its result is reported as the final fit, so
+                    # the optimiser's own success flag is not enough evidence.
+                    fitted._verify_slsqp_optimality = True
                 result = fitted.fit(
                     use_prefit=use_prefit_start,
                     use_continuous_de=continuous_de_warm_start,
