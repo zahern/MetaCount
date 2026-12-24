@@ -139,6 +139,14 @@ def fit_fixed_cmf(
     work = df.dropna(subset=needed).copy()
     if work.empty:
         raise ValueError("no complete rows for the fixed CMF")
+    try:
+        from .cmf_package import _validate_cmf_offset
+    except ImportError:
+        try:
+            from metacountregressor.cmf_package import _validate_cmf_offset
+        except ImportError:
+            from cmf_package import _validate_cmf_offset
+    _validate_cmf_offset(work, aadt_col, offset_col)
     y = work[y_col].astype(float)
     aadt = work[aadt_col].astype(float)
     if (aadt <= 0).any():
