@@ -773,10 +773,7 @@ class CMFMetaheuristicObjective:
         decision = evaluate_ranking(
             candidate, self.ranking_policy, final=False
         )
-        ranking_score = (
-            float(score) if self.ranking_policy.mode == "bic"
-            else float(decision.score)
-        )
+        ranking_score = float(decision.score)
         if not np.isfinite(ranking_score) or ranking_score >= 1e12:
             ranking_score = 1e12
         self._candidates[key] = candidate
@@ -794,9 +791,7 @@ class CMFMetaheuristicObjective:
             "family": "cmf",
             "ranking_score": ranking_score,
             "significance_penalty": (
-                decision.significance_penalty
-                + decision.unavailable_penalty
-                + decision.hierarchy_penalty
+                ranking_score - raw_bic if ranking_score < 1e12 else float("nan")
             ),
             "ranking": decision,
             "ranking_summary": decision.as_dict(),
