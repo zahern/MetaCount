@@ -73,8 +73,10 @@ from dataclasses import dataclass, replace
 from functools import partial
 from scipy import stats as scipy_stats
 try:
+    from . import parameter_report as _report
     from .parameter_report import align_gse_scores
 except ImportError:
+    import parameter_report as _report
     from parameter_report import align_gse_scores
 
 try:
@@ -766,9 +768,9 @@ def parse_manual_spec(manual_spec: dict):
     gse_cols         = list(manual_spec.get("gse_cols", []))
     gse_scores       = manual_spec.get("gse_scores", None)
 
-    random_ind_dists  = [t.split(":")[1] for t in rdm_terms]
-    random_cor_dists  = [t.split(":")[1] for t in rdm_cor_terms]
-    grouped_dists     = [t.split(":")[1] for t in grouped_terms]
+    random_ind_dists  = [_hpc.split_term(t)[1] for t in rdm_terms]
+    random_cor_dists  = [_hpc.split_term(t)[1] for t in rdm_cor_terms]
+    grouped_dists     = [_hpc.split_term(t)[1] for t in grouped_terms]
 
     return (
         fixed_cols, random_ind, random_cor, grouped_cols, hetro_cols, hetro_var_cols,
@@ -2149,8 +2151,17 @@ def print_summary(result, objective, data, spec: ModelSpec,
                 else:
                     col_names = []
                 col_names_full = ["(intercept)"] + col_names
-                gamma_c = np.ravel(gamma_list[_c])
-                se_c    = np.ravel(se_gamma_list[_c])
+                # Back to the units of the membership variables, which the
+                # optimiser standardises.
+                g_at = total_theta + sum(len(g) for g in gamma_list[:_c])
+                g_at = slice(g_at, g_at + Kc + 1)
+                g_cov = (np.diag(se_np ** 2) if cov is None
+                         else np.asarray(cov, dtype=float))[g_at, g_at]
+                gamma_c, g_cov = _report.delta_method(
+                    lambda g, cols=col_names: _report.membership_parameters(
+                        g, cols, data.get("scaler")),
+                    np.ravel(gamma_list[_c]), g_cov)
+                se_c = np.sqrt(np.diag(g_cov))
 
                 print(f"\n  --- Class {class_num} vs Class 1 ---")
                 print(f"  {'Parameter':>18}  {'Estimate':>10}  {'SE':>8}  {'z':>7}  {'p':>8}")

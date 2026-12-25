@@ -127,8 +127,11 @@ Distribution options (for roles 2, 3, 4)
 -----------------------------------------
   "normal"      Symmetric, unbounded           (default)
   "lognormal"   Strictly positive effect
-  "triangular"  Bounded, symmetric
-  "uniform"     Flat / no prior shape
+  "neglognormal"      Strictly negative effect ("negative_lognormal" too)
+  "triangular"        Bounded, symmetric
+  "uniform"           Flat / no prior shape
+  "truncated_normal"  Normal restricted to positive values; ask for it with
+                      allow_random(..., distributions=["truncated_normal"])
 
 Controlling which roles each variable may take
 -----------------------------------------------

@@ -15,6 +15,11 @@ from typing import Any, Dict, Optional
 import numpy as np
 import pandas as pd
 
+try:
+    from .random_distributions import canonical_distribution
+except ImportError:
+    from random_distributions import canonical_distribution
+
 
 class BayesianModelError(ValueError):
     """Raised when a search result cannot be represented faithfully."""
@@ -74,7 +79,12 @@ def _as_term_name(term: Any) -> str:
 
 def _as_term_dist(term: Any) -> tuple[str, str]:
     name, separator, distribution = str(term).partition(":")
-    return name, distribution.lower() if separator else "normal"
+    if not separator:
+        return name, "normal"
+    try:
+        return name, canonical_distribution(distribution)
+    except ValueError as exc:
+        raise BayesianModelError(str(exc)) from exc
 
 
 def _canonical_model_name(value: Any) -> str:
@@ -328,17 +338,24 @@ def _group_means(matrix: np.ndarray, codes: np.ndarray, n_groups: int) -> np.nda
 
 
 def _random_draw(pm, pt, name, mean, sd, distribution, size):
-    distribution = distribution.lower()
+    distribution = canonical_distribution(distribution)
     if distribution == "normal":
         return pm.Normal(name, mu=mean, sigma=sd, shape=size)
+    if distribution == "truncated_normal":
+        return pm.TruncatedNormal(name, mu=mean, sigma=sd, lower=0.0, shape=size)
     latent = pm.Normal(f"{name}_latent", mu=0.0, sigma=1.0, shape=size)
     if distribution == "lognormal":
         return pm.Deterministic(name, pt.exp(mean + sd * latent))
-    if distribution in {"negative_lognormal", "neglognormal"}:
+    if distribution == "neglognormal":
         return pm.Deterministic(name, -pt.exp(mean + sd * latent))
-    if distribution in {"triangular", "uniform"}:
+    if distribution == "uniform":
         return pm.Deterministic(name, mean + sd * (2.0 * pm.math.invprobit(latent) - 1.0))
-    raise BayesianModelError(
+    if distribution == "triangular":
+        # The smaller tail keeps sqrt away from zero, where it has no gradient.
+        tail = pt.sqrt(2.0 * pm.math.invprobit(-pt.abs(latent)))
+        return pm.Deterministic(
+            name, mean + sd * pt.sgn(latent) * (1.0 - tail))
+    raise BayesianModelError(  # a name added without its transform here
         f"Random-parameter distribution '{distribution}' is not supported by the Bayesian compiler."
     )
 

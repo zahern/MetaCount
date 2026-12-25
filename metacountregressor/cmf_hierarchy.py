@@ -447,8 +447,18 @@ def _package_record(hyp: CMFHypothesis, builder, df: pd.DataFrame, *,
                 random_sd = params.get(f"sd({candidate})",
                                        params.get(f"group_sd({candidate})",
                                                   0.0))
-            cmf_mean = float(np.mean(np.exp(
-                log_cmf + 0.5 * random_sd ** 2)))
+            try:
+                from .random_distributions import mean_exponential, split_term
+            except ImportError:  # loaded by path
+                from metacountregressor.random_distributions import (
+                    mean_exponential, split_term)
+            # E[exp(b)] over the sites or groups, under the fitted distribution.
+            dist = next((split_term(t)[1] for t in
+                         list(hyp.spec.grouped) + list(hyp.spec.random)
+                         if _term_name(t) == candidate), "normal")
+            typical = mean_exponential(dist, float(coefficient), random_sd)
+            cmf_mean = float(np.mean(
+                np.exp(log_cmf - float(coefficient)) * typical))
     sigma = {name: value for name, value in params.items()
              if "sd(" in name}
     return {

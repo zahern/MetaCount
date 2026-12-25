@@ -317,10 +317,14 @@ class CMFExperimentBuilder:
             param_index = fit_result.get("param_index", {})
             params = np.asarray(getattr(result, "params", []), dtype=float)
             if spec is not None and result is not None and spec.latent_classes == 1:
-                fixed_start, fixed_end = param_index.get("fixed", (0, 0))
+                try:
+                    from .experiment_package import _natural_fixed_effects
+                except ImportError:
+                    from experiment_package import _natural_fixed_effects
                 summary_df = pd.DataFrame({
                     "Parameter": list(spec.fixed_names),
-                    "Estimate": params[fixed_start:fixed_end],
+                    "Estimate": _natural_fixed_effects(
+                        params, spec, param_index, fit_result.get("data")),
                 })
 
         # summary_df is the DataFrame produced by build_summary_table(): columns
@@ -555,6 +559,8 @@ class CMFExperimentBuilder:
             }
             _c_ex = _ckw.get("exclude", [])
             exclude = list(dict.fromkeys(list(_c_ex) + list(exclude or [])))
+        dist_override = (_ckw.get("dist_override", {})
+                         if constraints is not None else {})
 
         if (self.df[self.aadt_col] <= 0).any():
             raise ValueError(
@@ -609,6 +615,9 @@ class CMFExperimentBuilder:
             if max_latent_classes > 1:
                 default_roles.extend([7, 8])
 
+        translated_dists = {term_map.get(name, name): dists
+                            for name, dists in dist_override.items()}
+
         builder = ExperimentBuilder(
             df=df,
             id_col=id_col,
@@ -617,6 +626,7 @@ class CMFExperimentBuilder:
             group_id_col=group_id_col,
         )
         evaluator = builder.build_count_evaluator(
+            dist_override=translated_dists,
             variables=search_vars,
             fixed_override=translated_fixed,
             membership_override=translated_membership,

@@ -109,13 +109,27 @@ def _maybe_clear_jax_caches():
         gc.collect()
         _speccache_counter = 0
 
-DIST_MAP = {
-    "normal": 0,
-    "lognormal": 1,
-    "triangular": 2,
-    'uniform':3,
-    'neglognormal': 4,
-}
+try:
+    from .random_distributions import (
+        DIST_CODES as DIST_MAP, TRUNCATED_NORMAL, canonical_distribution,
+        split_term, truncated_normal)
+except ImportError:
+    from random_distributions import (
+        DIST_CODES as DIST_MAP, TRUNCATED_NORMAL, canonical_distribution,
+        split_term, truncated_normal)
+
+
+def _dist_codes(names):
+    """Distribution codes as a constant, so only the ones in use are traced."""
+    return np.array([DIST_MAP[canonical_distribution(d)] for d in names], dtype=int)
+
+
+def _uses_truncated_normal(dist_codes):
+    try:
+        return bool(np.any(np.asarray(dist_codes) == TRUNCATED_NORMAL))
+    except jax.errors.TracerArrayConversionError:
+        return True
+
 
 def lognormal_loglik(y, eta, sigma):
 
@@ -740,7 +754,19 @@ def _transform_correlated_draws(z_corr, mean, scale, dist_codes):
         axis=-1,
     )
     selector = jax.nn.one_hot(dist_codes, 5)[None, :, None, :]
-    return jnp.sum(betas * selector, axis=-1)
+    beta = jnp.sum(betas * selector, axis=-1)
+    if _uses_truncated_normal(dist_codes):
+        beta = _with_truncated_normal(beta, mean, scale, z_std, dist_codes)
+    return beta
+
+
+def _with_truncated_normal(beta, mean, scale, z, dist_codes):
+    """Fill in the truncated-normal coefficients (code 5) of ``beta``."""
+    chosen = (jnp.asarray(dist_codes) == TRUNCATED_NORMAL)[None, :, None]
+    # Harmless values elsewhere keep the unused gradients finite.
+    draws = truncated_normal(jnp.where(chosen, mean, 0.0),
+                             jnp.where(chosen, scale, 1.0), z, xp=jnp)
+    return jnp.where(chosen, draws, beta)
 
 
 def random_correlated(mean, chol_params, draws, K, dist_codes,
@@ -913,7 +939,7 @@ def build_eta(params, data, spec: ModelSpec):
             chol,
             data["draws_cor"],
             spec.Kr_cor,
-            jnp.array([DIST_MAP[d] for d in spec.random_cor_dists]),
+            _dist_codes(spec.random_cor_dists),
             row_log_scale=row_log_scale,
         )
 
@@ -946,7 +972,7 @@ def build_eta(params, data, spec: ModelSpec):
             mean_ind,
             sd_ind,
             data["draws_ind"],
-            jnp.array([DIST_MAP[d] for d in spec.random_ind_dists])
+            _dist_codes(spec.random_ind_dists)
         )
 
         eta += jnp.einsum("npk,nkr->npr", data["Xr_ind"], beta_ind)
@@ -985,7 +1011,7 @@ def build_eta(params, data, spec: ModelSpec):
             data["draws_g"],
             mean_g,
             sd_g,
-            jnp.array([DIST_MAP[d] for d in spec.grouped_dists])
+            _dist_codes(spec.grouped_dists)
         )
 
         beta_g = beta_g_all[data["group_ids"]]
@@ -1029,6 +1055,7 @@ def transform_draws(draws, mean, scale, dist_codes):
         2 = triangular
         3 = uniform
         4 = neglognormal (strictly negative site effects)
+        5 = normal truncated to positive values
     """
 
     scale = _positive_scale(scale)
@@ -1073,6 +1100,8 @@ def transform_draws(draws, mean, scale, dist_codes):
     selector = selector[None, :, None, :]  # (1,K,1,5)
 
     beta = jnp.sum(betas * selector, axis=-1)
+    if _uses_truncated_normal(dist_codes):
+        beta = _with_truncated_normal(beta, mean, scale, z, dist_codes)
 
     return beta  # (N,K,R)
 
@@ -1497,9 +1526,9 @@ def parse_manual_spec(manual_spec):
     hetro_var_cols = [term.split(":")[0].strip() for term in hetro_var_terms]
     gse_cols = list(manual_spec.get("gse_cols", []))
     gse_scores = manual_spec.get("gse_scores", None)
-    random_ind_dists = [term.split(":")[1] for term in rdm_terms]
-    random_cor_dists = [term.split(":")[1] for term in rdm_cor_terms]
-    grouped_dists = [term.split(":")[1] for term in grouped_terms]
+    random_ind_dists = [split_term(term)[1] for term in rdm_terms]
+    random_cor_dists = [split_term(term)[1] for term in rdm_cor_terms]
+    grouped_dists = [split_term(term)[1] for term in grouped_terms]
     zi_cols = manual_spec.get("zi_terms", [])
 
     return fixed_cols, random_ind, random_cor, grouped_cols, hetro_cols, hetro_var_cols, gse_cols, gse_scores, random_ind_dists, random_cor_dists, grouped_dists, zi_cols
@@ -2253,8 +2282,7 @@ def _prediction_has_one_sided_mixing(spec):
         + list(getattr(spec, "grouped_dists", ()) or ())
     )
     return any(
-        str(distribution).lower()
-        in {"lognormal", "neglognormal", "negative_lognormal"}
+        canonical_distribution(distribution) in {"lognormal", "neglognormal"}
         for distribution in distributions
     )
 
@@ -2287,13 +2315,11 @@ def _prediction_unstable_mean_terms(spec, data):
         ):
             if k >= values.shape[-1]:
                 break
-            distribution = str(distribution).lower()
+            distribution = canonical_distribution(distribution)
             column = values[..., k]
             if distribution == "lognormal" and np.any(column > 0):
                 problems.append((kind, name, distribution))
-            elif distribution in {"neglognormal", "negative_lognormal"} and np.any(
-                column < 0
-            ):
+            elif distribution == "neglognormal" and np.any(column < 0):
                 problems.append((kind, name, distribution))
 
     _check(
@@ -6516,13 +6542,14 @@ class StructureEvaluator:
 
 def generate_draws(dist_name, shape):
 
+    dist_name = canonical_distribution(dist_name)
     if dist_name == "normal":
         return np.random.normal(size=shape)
 
     elif dist_name == "lognormal":
         return np.random.lognormal(mean=0, sigma=1, size=shape)
 
-    elif dist_name == "negative_lognormal":
+    elif dist_name == "neglognormal":
         return -np.random.lognormal(mean=0, sigma=1, size=shape)
 
     elif dist_name == "triangular":
@@ -6531,8 +6558,7 @@ def generate_draws(dist_name, shape):
     elif dist_name == "uniform":
         return np.random.uniform(-1, 1, size=shape)
 
-    else:
-        raise ValueError("Unknown distribution")
+    return truncated_normal(0.0, 1.0, np.random.normal(size=shape))
 
 def unpack_params(params, spec: ModelSpec, model=None):
 
@@ -6851,19 +6877,12 @@ def populate_allowed_distributions(all_variables,
     if default_dist is None:
         default_dist = ["normal", 'uniform', 'lognormal', 'triangular', 'neglognormal']
 
-    full = {}
-
-    for var in all_variables:
-        if allowed_dist_partial is None:
-            full[var] = default_dist
-        else:    
-        
-            full[var] = allowed_dist_partial.get(
-                var,
-                default_dist
-            )
-
-    return full
+    # An unknown name stops here instead of failing every model that uses it.
+    return {
+        var: [canonical_distribution(d)
+              for d in (allowed_dist_partial or {}).get(var, default_dist)]
+        for var in all_variables
+    }
 
 
 def print_from_nsga_result(nsga_result, evaluator):

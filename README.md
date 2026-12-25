@@ -730,8 +730,16 @@ final standard errors.
 | `7` | Membership only | Drives latent-class probability only |
 | `8` | Membership plus fixed | Drives membership and has a class-specific outcome effect |
 
-Random-parameter distributions: `normal`, `lognormal`, `negative_lognormal`,
-`triangular`, `uniform`.
+Random-parameter distributions: `normal`, `lognormal` (always positive),
+`negative_lognormal` (always negative, also spelled `neglognormal`),
+`triangular`, `uniform`, and `truncated_normal` (a normal restricted to positive
+values; searched only when you name it in `allow_random(..., distributions=[...])`).
+
+The fitted `mean(x)` and `sd(x)` are the location and scale of the distribution.
+Unless it is normal they are not the mean and SD of the coefficient, which the
+report lists separately as `E(x)` and `SD(x)`. Every reported value is in the
+units of your data: log SDs, dispersion, Cholesky terms and standardised
+predictors are converted back, together with their standard errors.
 
 ```python
 get_help('variables')   # full role and distribution reference

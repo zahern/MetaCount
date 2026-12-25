@@ -143,7 +143,7 @@ def test_scaling_durations_shifts_only_the_intercept():
     df = _sim()
     base = _fit(df)
     a0 = float(base.summary_.loc["__INTERCEPT__", "coef"])
-    k0 = float(np.log1p(np.exp(base.summary_.loc["sigma", "coef"])))
+    k0 = float(base.summary_.loc["sigma", "coef"])
     b0 = base.summary_.loc[["x1", "x2"], "coef"].to_numpy()
 
     c = 10.0
@@ -151,7 +151,7 @@ def test_scaling_durations_shifts_only_the_intercept():
     scl["dur"] = scl["dur"] * c
     sfit = _fit(scl)
     a1 = float(sfit.summary_.loc["__INTERCEPT__", "coef"])
-    k1 = float(np.log1p(np.exp(sfit.summary_.loc["sigma", "coef"])))
+    k1 = float(sfit.summary_.loc["sigma", "coef"])
     b1 = sfit.summary_.loc[["x1", "x2"], "coef"].to_numpy()
 
     print(f"\n  k {k0:.4f} -> {k1:.4f} (want equal)")

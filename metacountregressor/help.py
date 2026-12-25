@@ -38,8 +38,10 @@ _ROLE_TABLE = [
 _DIST_TABLE = [
     ("normal",     "Symmetric, unbounded. Default for unrestricted effects."),
     ("lognormal",  "Positive-only. Good for effects that must be positive."),
+    ("neglognormal", "Negative-only. Good for effects that must be negative. Also spelled negative_lognormal."),
     ("triangular", "Bounded, symmetric. Useful when sign is constrained."),
     ("uniform",    "Flat prior over a range. Rarely used; try normal first."),
+    ("truncated_normal", "Normal restricted to positive values. Not searched unless asked for."),
 ]
 
 _ALGO_TABLE = [
@@ -84,6 +86,9 @@ RANDOM-PARAMETER DISTRIBUTIONS
   lognormal     Positive-only. Good for effects that must be positive (e.g. AADT).
   triangular    Bounded, symmetric. Useful when sign is constrained.
   uniform       Flat prior over a range. Rarely used; try normal first.
+  neglognormal  Negative-only (also spelled negative_lognormal).
+  truncated_normal  Normal restricted to positive values. Searched only when
+                named in allow_random(..., distributions=[...]).
 
 QUICK EXAMPLES
 ==============
