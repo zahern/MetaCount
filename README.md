@@ -741,6 +741,12 @@ report lists separately as `E(x)` and `SD(x)`. Every reported value is in the
 units of your data: log SDs, dispersion, Cholesky terms and standardised
 predictors are converted back, together with their standard errors.
 
+Variables in `hetro_in_means` shift the mean of every random coefficient. For a
+site-level coefficient the shift, `hetro(x|z)`, uses the site's average of `z`;
+for one in `grouped_terms` it is `hetro_group(x|z)` and uses the group's average.
+Variables in `hetro_in_variances` act on site-level coefficients only, except in
+the Bayesian compiler, where they also act on grouped ones.
+
 ```python
 get_help('variables')   # full role and distribution reference
 ```

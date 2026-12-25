@@ -463,11 +463,21 @@ def _build_random_eta(
             )
         group_codes, group_values = _id_codes(frame, group_id_col)
         n_groups = len(group_values)
+        # Constant within a group, so the group's averages shift them.
+        group_mean = pt.ones((n_groups, 1)) @ base_mean[None, :]
+        group_sd = pt.ones((n_groups, 1)) @ base_sd[None, :]
+        if hetero_gamma is not None:
+            group_mean = group_mean + pt.dot(
+                _group_means(hetero_rows, group_codes, n_groups), hetero_gamma)
+        if hetero_var_gamma is not None:
+            group_sd = group_sd * pt.exp(pt.dot(
+                _group_means(hetero_var_rows, group_codes, n_groups),
+                hetero_var_gamma))
         for index, (term, distribution) in enumerate(grouped_terms):
             coefficients = _random_draw(
                 pm, pt, f"{name_prefix}random_group_{_safe_name(term)}",
-                base_mean[position + index],
-                id_sds[:, position + index] if hasattr(id_sds, 'ndim') and id_sds.ndim > 1 else base_sd[position + index], distribution, n_groups,
+                group_mean[:, position + index], group_sd[:, position + index],
+                distribution, n_groups,
             )
             values = _matrix(frame, [term]).ravel()
             eta = eta + values * coefficients[group_codes]

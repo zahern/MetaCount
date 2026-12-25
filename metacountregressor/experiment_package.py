@@ -299,12 +299,13 @@ def _var_of_param(param_name: str) -> str:
     """Recover the raw variable name from a printed parameter name.
 
     ``mean(is_rsp)`` -> ``is_rsp``;  ``group_sd(dist_log)`` -> ``dist_log``;
-    ``hetro(a|b)`` -> ``a``;  ``chol(a,b)`` -> ``a``;  ``speed_log`` -> ``speed_log``.
+    ``hetro(a|b)`` and ``hetro_group(a|b)`` -> ``a``;  ``chol(a,b)`` -> ``a``;  ``speed_log`` -> ``speed_log``.
     Scalars (dispersion, sigma, __INTERCEPT__) map to themselves.
     """
     name = str(param_name).strip()
-    if name.startswith("hetro(") and name.endswith(")"):
-        return name[6:-1].split("|")[0].strip()
+    if (name.startswith(("hetro(", "hetro_var(", "hetro_group("))
+            and name.endswith(")")):
+        return name.partition("(")[2][:-1].split("|")[0].strip()
     if name.startswith("chol(") and name.endswith(")"):
         return name[5:-1].split(",")[0].strip()
     for prefix in ("cor_mean", "group_mean", "group_sd", "mean", "sd", "zi"):
@@ -340,8 +341,10 @@ def _variable_coefs(coefs: dict) -> dict:
             role = "grouped_sd"
         elif pname.startswith("zi("):
             role = "zero_inflated"
-        elif pname.startswith("hetro("):
+        elif pname.startswith(("hetro(", "hetro_group(")):
             role = "heterogeneity"
+        elif pname.startswith("hetro_var("):
+            role = "heterogeneity_variance"
         else:
             role = "scalar"
         out.setdefault(var, {})[pname] = {

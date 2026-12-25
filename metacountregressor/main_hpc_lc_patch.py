@@ -80,9 +80,9 @@ except ImportError:
     from parameter_report import align_gse_scores
 
 try:
-    from .panel_means import panel_mean
+    from .panel_means import group_mean, panel_mean
 except ImportError:
-    from panel_means import panel_mean
+    from panel_means import group_mean, panel_mean
 try:
     from .search_errors import expected_failure
 except ImportError:  # flat import fallback
@@ -564,19 +564,11 @@ def build_jax_data(
         n_groups = len(np.unique(group_codes)) if group_codes is not None else 1
         draws_g   = _draw_fn(n_groups, len(grouped_cols),    R, seed=44)
 
-    # Pre-compute group-level variance heterogeneity shifts if grouped effects and hetro_var exist
-    Xh_var_group = None
-    if group_codes is not None and len(grouped_cols) > 0 and len(hetro_var_cols) > 0:
-        n_groups = len(np.unique(group_codes))
-        df_sorted = df.sort_values(id_col)
-        # Average hetro_var_cols within each group
-        for col in hetro_var_cols:
-            if col in df_sorted.columns:
-                grp_mean = df_sorted.groupby(group_id_col)[col].mean().values
-                if Xh_var_group is None:
-                    Xh_var_group = grp_mean.reshape(-1, 1)
-                else:
-                    Xh_var_group = np.hstack([Xh_var_group, grp_mean.reshape(-1, 1)])
+    # A grouped coefficient is constant within a group, so its mean is shifted
+    # by the group's average helper values, not by each site's.
+    Xh_group = group_mean(
+        Xh, mask, np.zeros(N, dtype=int) if group_codes is None else group_codes,
+        0 if draws_g is None else int(draws_g.shape[0]))
 
     # GSE gradient scores (N, P, Kgse): explicit array wins, else df columns.
     # Callers standardise via random_parameter_structure.standardise_scores.
@@ -601,7 +593,7 @@ def build_jax_data(
         "Xh":       jnp.array(Xh),
         "Xh_var":   jnp.array(Xh_var),
         "G":        jnp.array(_G),
-        "Xh_var_group": jnp.array(Xh_var_group) if Xh_var_group is not None else jnp.zeros((0, 0)),
+        "Xh_group": jnp.array(Xh_group),
         "Xzi":      jnp.array(Xzi),
         "Xmem":     jnp.array(Xmem),    # NEW
         "y":        jnp.array(y),

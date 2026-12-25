@@ -47,9 +47,9 @@ from scipy.optimize import minimize
 from scipy.stats import norm, qmc
 
 try:
-    from .panel_means import panel_mean
+    from .panel_means import group_mean, panel_mean
 except ImportError:
-    from panel_means import panel_mean
+    from panel_means import group_mean, panel_mean
 try:
     from .random_distributions import DIST_CODES, split_term
 except ImportError:  # flat import fallback
@@ -208,7 +208,7 @@ _NESTED_INNER_DRAWS = 64
 @njit(cache=True, parallel=True)
 def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                     y, mask, offset, draws_i, draws_c, draws_g, gid,
-                    dist_i, dist_c, dist_g, has_zi, is_nb, out):
+                    Xhg_m, dist_i, dist_c, dist_g, has_zi, is_nb, out):
     """Site log-likelihoods at each group draw (parallel over N).
 
     All float64 contiguous; ``gid`` int64 (N,); dist codes int64; ``out``
@@ -218,6 +218,7 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
     Sites in a group share the draw, so combine them with ``_total_loglik``,
     not by averaging over draws for each site. Shapes: Xf (N,P,Kf), Xi (N,P,Kr),
     Xc (N,P,Kc), Xg (N,P,Kg), Xh_m (N,Kh), Xhv_m (N,Kv), Gm (N,Ktot-or-0),
+    Xhg_m (N,Kh-or-0) the helpers averaged over the site's group, for Xg,
     Xzi (N,P,Kzi), y/mask/offset (N,P), draws_* (N,K,R) / (G,Kg,R).
     """
     N = Xf.shape[0]
@@ -228,6 +229,7 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
     Kg = Xg.shape[2]
     Kh = Xh_m.shape[1]
     Kv = Xhv_m.shape[1]
+    Khg = Xhg_m.shape[1]
     Ks = Gm.shape[1]
     Kz = Xzi.shape[2]
     Ktot = Kc + Kr
@@ -258,6 +260,8 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
     idx += Kh * Ktot
     gamma_var_off = idx
     idx += Kv * Ktot
+    gamma_g_off = idx
+    idx += Khg * Kg
     gse_off = idx
     idx += Ktot if Ks > 0 else 0
     log_alpha = 0.0
@@ -286,10 +290,10 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
         fixed = np.empty(P, dtype=np.float64)
         zero = np.zeros(P, dtype=np.float64)
         site = np.empty((P, S), dtype=np.float64)
-        # Variance heterogeneity rescales each correlated coefficient of this
-        # site, exp(omega' w_n); the correlations stay common to all sites.
-        het = np.empty(Kc, dtype=np.float64)
-        for k in range(Kc):
+        # Variance heterogeneity rescales each coefficient of this site by
+        # exp(omega' w_n); the correlations stay common to all sites.
+        het = np.empty(Ktot, dtype=np.float64)
+        for k in range(Ktot):
             s = 0.0
             for j in range(Kv):
                 s += Xhv_m[n, j] * params[gamma_var_off + j * Ktot + k]
@@ -327,18 +331,21 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                 for k in range(Kr):
                     kk = Kc + k
                     m = params[mean_ind_off + k]
-                    s_raw = params[sd_off + k]
                     for j in range(Kh):
                         m += Xh_m[n, j] * params[gamma_off + j * Ktot + kk]
-                    for j in range(Kv):
-                        s_raw += Xhv_m[n, j] * params[gamma_var_off + j * Ktot + kk]
                     if Ks > 0:
                         m += Gm[n, kk] * params[gse_off + kk]
-                    s = _softplus(s_raw)
+                    s = _softplus(params[sd_off + k]) * het[kk]
                     z = draws_i[n, k, q]
                     eta += Xi[n, p, k] * _coefficient(
                         dist_i[k], m + s * z, m, s, z)
                 site[p, q] = eta
+        mean_g = np.empty(Kg, dtype=np.float64)
+        for k in range(Kg):
+            m = params[mean_g_off + k]
+            for j in range(Khg):
+                m += Xhg_m[n, j] * params[gamma_g_off + j * Kg + k]
+            mean_g[k] = m
         for r in range(D):
             shared = np.zeros(P, dtype=np.float64)
             if Kg > 0:
@@ -346,7 +353,7 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                 for p in range(P):
                     eta = 0.0
                     for k in range(Kg):
-                        m = params[mean_g_off + k]
+                        m = mean_g[k]
                         s = _softplus(params[sd_g_off + k])
                         z = draws_g[g, k, r]
                         eta += Xg[n, p, k] * _coefficient(
@@ -439,12 +446,12 @@ def _total_loglik(ll, gid, n_groups, weights=None):
 def _core_sum(params, arr, is_nb, has_zi=False, weights=None, out=None):
     """NLL from the parallel core (sums, optionally weighted, ``out``)."""
     (Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask, offset,
-     draws_i, draws_c, draws_g, gid, dist_i, dist_c, dist_g) = arr
+     draws_i, draws_c, draws_g, gid, Xhg_m, dist_i, dist_c, dist_g) = arr
     params = np.ascontiguousarray(params, dtype=np.float64)
     if out is None:
         out = np.empty(_draw_counts(Xi, Xc, Xg, draws_g), dtype=np.float64)
     _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask,
-                    offset, draws_i, draws_c, draws_g, gid,
+                    offset, draws_i, draws_c, draws_g, gid, Xhg_m,
                     dist_i, dist_c, dist_g, bool(has_zi), bool(is_nb), out)
     if weights is not None:
         weights = np.asarray(weights, dtype=float)
@@ -470,7 +477,7 @@ def _rp_full_nll(params, Xf, Xr_ind, Xr_cor, Xh_mean, Xhv_mean, y, mask,
            np.ascontiguousarray(draws_cor),
            np.zeros((1, 0, draws_ind.shape[2] if Xr_ind.shape[2] > 0 else 1),
                     dtype=np.float64),
-           np.zeros(N, dtype=np.int64),
+           np.zeros(N, dtype=np.int64), np.zeros((N, 0), dtype=np.float64),
            np.ascontiguousarray(dist_ind, dtype=np.int64),
            np.ascontiguousarray(dist_cor, dtype=np.int64),
            np.zeros((0,), dtype=np.int64))
@@ -707,6 +714,7 @@ class NumbaRandomCountEvaluator:
         Ktot = Kc + Kr
         Kh = len(spec.get("hetro_in_means", [])) if Ktot else 0
         Kv = len(spec.get("hetro_in_variances", [])) if Ktot else 0
+        Khg = len(spec.get("hetro_in_means", [])) if Kg else 0
         Kz = len(spec.get("zi_terms", []))
         has_g = bool(spec.get("_has_gse", False)) and Ktot > 0
         Nchol = Kc * (Kc + 1) // 2
@@ -732,12 +740,14 @@ class NumbaRandomCountEvaluator:
         idx += Kh * Ktot
         offs["gamma_var"] = (idx, idx + Kv * Ktot)
         idx += Kv * Ktot
+        offs["gamma_g"] = (idx, idx + Khg * Kg)
+        idx += Khg * Kg
         offs["gse"] = (idx, idx + Ktot) if has_g else (idx, idx)
         idx += Ktot if has_g else 0
         offs["alpha"] = (idx, idx + 1) if spec.get("dispersion", 0) == 1 else (idx, idx)
         idx += int(spec.get("dispersion", 0) == 1)
         return {"Kf": Kf, "Kc": Kc, "Kr": Kr, "Kg": Kg, "Ktot": Ktot,
-                "Kh": Kh, "Kv": Kv, "Kz": Kz, "has_g": has_g,
+                "Kh": Kh, "Kv": Kv, "Khg": Khg, "Kz": Kz, "has_g": has_g,
                 "Nchol": Nchol, "offs": offs, "total": idx}
 
     def _n_params(self, spec):
@@ -771,6 +781,9 @@ class NumbaRandomCountEvaluator:
         for j, h in enumerate(spec.get("hetro_in_variances", [])[:lay["Kv"]]):
             for k, c in enumerate(rdm_all):
                 names[offs["gamma_var"][0] + j * lay["Ktot"] + k] = f"gamma_var_{h}x{c}"
+        for j, h in enumerate(spec.get("hetro_in_means", [])[:lay["Khg"]]):
+            for k, c in enumerate(grp):
+                names[offs["gamma_g"][0] + j * lay["Kg"] + k] = f"gamma_g_{h}x{c}"
         if lay["has_g"]:
             for k, c in enumerate(rdm_all):
                 names[offs["gse"][0] + k] = f"gse_{c}"
@@ -853,7 +866,7 @@ class NumbaRandomCountEvaluator:
                 y[n, p] = max(y_all[ridx], 0.0)
                 if o_all is not None:
                     offset[n, p] = o_all[ridx]
-        Xh_mean = np.ascontiguousarray(panel_mean(Xh, mask)) if Kh and Ktot else np.zeros((N, 0))
+        Xh_mean = np.ascontiguousarray(panel_mean(Xh, mask)) if Kh else np.zeros((N, 0))
         Xhv_mean = np.ascontiguousarray(panel_mean(Xh_var, mask)) if Kv and Ktot else np.zeros((N, 0))
         # GSE scores (N, Ktot), rows follow df sorted by id_col
         if gse is not None:
@@ -897,6 +910,8 @@ class NumbaRandomCountEvaluator:
         else:
             gid = np.zeros(N, dtype=np.int64)
             draws_g = np.zeros((1, 0, 1), dtype=np.float64)
+        Xh_group = (group_mean(Xh, mask, gid, len(draws_g))[gid]
+                    if Kh and Kg else np.zeros((N, 0)))
         draws_ind = generate_normal_draws(N, Kr, self.R, seed=self.seed, method=self.draw_method)
         draws_cor = generate_normal_draws(N, Kc, self.R, seed=self.seed + 1, method=self.draw_method)
         dist_ind, dist_cor, dist_g = (
@@ -910,7 +925,7 @@ class NumbaRandomCountEvaluator:
                np.ascontiguousarray(y), np.ascontiguousarray(mask),
                np.ascontiguousarray(offset), np.ascontiguousarray(draws_ind),
                np.ascontiguousarray(draws_cor), np.ascontiguousarray(draws_g),
-               np.ascontiguousarray(gid),
+               np.ascontiguousarray(gid), np.ascontiguousarray(Xh_group),
                dist_ind, dist_cor, dist_g, spec)
         self._array_cache[key] = out
         if len(self._array_cache) > self._array_cache_max:
@@ -931,7 +946,7 @@ class NumbaRandomCountEvaluator:
 
     def _objective_fn(self, arr, spec, weights=None):
         (Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask, offset,
-         draws_i, draws_c, draws_g, gid,
+         draws_i, draws_c, draws_g, gid, Xhg_m,
          dist_i, dist_c, dist_g, _spec) = arr
         is_nb = spec.get("dispersion", 0) == 1
         has_zi = len(spec.get("zi_terms", [])) > 0
@@ -941,7 +956,7 @@ class NumbaRandomCountEvaluator:
         def objective(p):
             p = np.ascontiguousarray(p, dtype=np.float64)
             _rp_ll_ind_core(p, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask,
-                            offset, draws_i, draws_c, draws_g, gid,
+                            offset, draws_i, draws_c, draws_g, gid, Xhg_m,
                             dist_i, dist_c, dist_g, has_zi, is_nb, out)
             return -_total_loglik(out, gid, draws_g.shape[0], w)
 
@@ -1045,7 +1060,8 @@ class NumbaRandomCountEvaluator:
         ind, ind_dists = split("rdm_terms")
         grouped, grouped_dists = split("grouped_terms")
         random = bool(cor or ind)
-        helpers = tuple(spec.get("hetro_in_means", []) or []) if random else ()
+        helpers = (tuple(spec.get("hetro_in_means", []) or [])
+                   if random or grouped else ())
         scales = tuple(spec.get("hetro_in_variances", []) or []) if random else ()
         return SimpleNamespace(
             fixed_names=("__INTERCEPT__", *spec["fixed_terms"]),
@@ -1061,9 +1077,7 @@ class NumbaRandomCountEvaluator:
 
     def _natural_names(self, spec):
         """The main engine's parameter names, in this engine's order."""
-        # Helpers do not act on grouped coefficients here, so no hetro_group.
-        return [n for n in _report().parameter_names(self._report_spec(spec))
-                if not n.startswith("hetro_group(")]
+        return _report().parameter_names(self._report_spec(spec))
 
     def _report_index(self, spec):
         """Where ``parameter_report`` finds each block of the vector."""
@@ -1071,7 +1085,8 @@ class NumbaRandomCountEvaluator:
         keys = {"beta": "fixed", "zi": "zi_beta", "mean_cor": "cor_mean",
                 "chol": "chol", "mean_ind": "ind_mean", "sd": "ind_sd",
                 "mean_g": "group_mean", "sd_g": "group_sd", "gamma": "hetro",
-                "gamma_var": "hetro_var", "gse": "gse_gamma"}
+                "gamma_var": "hetro_var", "gamma_g": "hetro_group",
+                "gse": "gse_gamma"}
         index = {new: offs[old] for old, new in keys.items()
                  if offs[old][1] > offs[old][0]}
         if offs["alpha"][1] > offs["alpha"][0]:
@@ -1136,9 +1151,12 @@ class NumbaRandomCountEvaluator:
         covariance = np.asarray(fit_res["cov"], dtype=float)
         if "flat" in fit_res:
             Xh, Xhv, Gm = fit_res["lc"]["shared"][3:6]
+            years = fit_res["lc"]["shared"][8]
         else:
             Xh, Xhv, Gm = fit_res["arrays"][4:7]
-        helpers = {"Xh": Xh, "Xh_var": Xhv, "G": Gm}
+            years = fit_res["arrays"][9]
+        # Site means, weighted by the number of years behind each.
+        helpers = {"Xh": Xh, "Xh_var": Xhv, "G": Gm, "mask": years.sum(axis=1)}
         rows, random = [], []
 
         def add(names, values, cov, label):
@@ -1236,13 +1254,7 @@ class NumbaRandomCountEvaluator:
         raw = np.asarray(fit_res["flat"] if latent else fit_res["params"], float)
         parts = []
         for _, own, at in self._blocks(fit_res):
-            theta, _ = self._natural(raw[at], own, log_scales=True)
-            # The main engine also has loadings of the helpers on grouped
-            # coefficients, which its data do not use; they come before the
-            # GSE loadings.
-            extra = spec.Kh * spec.Kg
-            where = self._layout(own)["offs"]["gse"][0]
-            parts.append(np.insert(theta, [where] * extra, 0.0))
+            parts.append(self._natural(raw[at], own, log_scales=True)[0])
             stop = at.stop
         params = np.concatenate([*parts, raw[stop:]])
         return params, data, spec
@@ -1288,7 +1300,7 @@ class NumbaRandomCountEvaluator:
         base["latent_classes"] = 1
         arr = self._build_arrays(base)
         (Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask, offset,
-         draws_i, draws_c, draws_g, gid,
+         draws_i, draws_c, draws_g, gid, Xhg_m,
          dist_i, dist_c, dist_g, spec) = arr
         fixed_all = list(spec["fixed_terms"])
         class_fixed = lc_spec.get("class_fixed", None)
@@ -1323,7 +1335,7 @@ class NumbaRandomCountEvaluator:
         cm_idx = [tuple(midx[v] for v in lst) for lst in cm]
         return {"C": C, "Xf_c": Xf_c, "Kf_c": Kf_c, "class_fixed": class_fixed,
                 "shared": (Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask, offset,
-                           draws_i, draws_c, draws_g, gid,
+                           draws_i, draws_c, draws_g, gid, Xhg_m,
                            dist_i, dist_c, dist_g),
                 "Xmem_m": Xmem_m, "cm_idx": cm_idx, "mem": mem, "spec": spec}
 
@@ -1355,7 +1367,8 @@ class NumbaRandomCountEvaluator:
         C = lc["C"]
         lay = self._lc_layout(lc, spec)
         (Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi, y, mask, offset,
-         draws_i, draws_c, draws_g, gid, dist_i, dist_c, dist_g) = lc["shared"]
+         draws_i, draws_c, draws_g, gid, Xhg_m,
+         dist_i, dist_c, dist_g) = lc["shared"]
         is_nb = spec.get("dispersion", 0) == 1
         has_zi = len(spec.get("zi_terms", [])) > 0
         N, D = _draw_counts(Xi, Xc, Xg, draws_g)
@@ -1367,7 +1380,7 @@ class NumbaRandomCountEvaluator:
                 dtype=np.float64)
             _rp_ll_ind_core(th, lc["Xf_c"][c], Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                             y, mask, offset, draws_i, draws_c, draws_g, gid,
-                            dist_i, dist_c, dist_g, has_zi, is_nb, buf)
+                            Xhg_m, dist_i, dist_c, dist_g, has_zi, is_nb, buf)
             joint[:, c] = buf
         logits = np.zeros((N, C), dtype=np.float64)
         for a in range(C - 1):

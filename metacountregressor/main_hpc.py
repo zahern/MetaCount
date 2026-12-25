@@ -75,9 +75,9 @@ try:
 except ImportError:
     from Solvers_METAJAX import *
 try:
-    from .panel_means import panel_mean
+    from .panel_means import group_mean, panel_mean
 except ImportError:
-    from panel_means import panel_mean
+    from panel_means import group_mean, panel_mean
 from scipy.stats import qmc
 from scipy.stats import norm
 import argparse
@@ -992,20 +992,21 @@ def build_eta(params, data, spec: ModelSpec):
         # functional form depend on its game-day attributes (crowd,
         # kickoff, competition codes) instead of being a draw around a
         # common mean whose expectation is identical for every fixture.
-        if spec.Kh > 0 and spec.Kg > 0:
-            _Xh_group = data.get("Xh_group")
-            _gamma_g = blocks.get("gamma_g")
-            if (_Xh_group is not None and _gamma_g is not None
-                    and getattr(_Xh_group, "shape", (0, 0))[1] > 0):
-                _shift_g = jnp.einsum("gk,km->gm", _Xh_group, _gamma_g)
-                mean_g = mean_g[None, :] + _shift_g
+        if spec.Kh > 0:
+            # Required: without it the loadings would be parameters that do
+            # nothing but still count in AIC and BIC.
+            if "Xh_group" not in data:
+                raise ValueError(
+                    "Grouped coefficients with hetro_in_means need the group "
+                    "averages data['Xh_group'] (G, Kh); build the data with "
+                    "build_jax_data.")
+            mean_g = mean_g[None, :] + jnp.einsum(
+                "gk,km->gm", data["Xh_group"], blocks["gamma_g"])
 
         # NOTE: there is no estimated parameter for heterogeneity in the
         # variances of GROUPED coefficients (gamma_var spans only the
-        # correlated + independent coefficients). The previous code added the
-        # raw covariate values in Xh_var_group straight onto the grouped
-        # log-SDs with no coefficient, which distorted the likelihood; that
-        # term is intentionally not applied.
+        # correlated + independent coefficients), so hetro_in_variances
+        # leaves them unchanged.
 
         beta_g_all = transform_draws(
             data["draws_g"],
@@ -1815,27 +1816,6 @@ def build_jax_data(
     Xgse = extract(gse_cols)
     Xzi = extract(zi_cols)
 
-    # Group-level means of the heterogeneity-in-means covariates. A grouped
-    # random coefficient is constant WITHIN a group, so its mean must be
-    # shifted by that group's attributes, not by each row's. Without this,
-    # the coefficient for an unseen group (e.g. a future fixture) is a fresh
-    # draw around a common mean, and averaging over draws erases the very
-    # between-group signal the hierarchical term is meant to carry. With it,
-    # E[gamma_g] = Gamma a_g and a future fixture's coefficients are
-    # predicted from its own game-day attributes.
-    if group_codes is not None and G > 0 and len(hetro_cols) > 0:
-        # Build from df_sorted with the SAME category codes used for
-        # group_ids, so the rows cannot drift out of alignment if
-        # balance_panel_dataframe drops an id.
-        _tmp = df_sorted[list(hetro_cols)].copy()
-        _tmp["__group_code__"] = pd.Categorical(
-            df_sorted[group_id_col]).codes
-        _Xh_group = (_tmp.groupby("__group_code__", observed=True)
-                     [list(hetro_cols)].mean()
-                     .reindex(range(G)).fillna(0.0).to_numpy(dtype=float))
-    else:
-        _Xh_group = np.zeros((max(G, 0), Xh.shape[2]), dtype=float)
-
     # Auto-generate simulation draws when random blocks are present but no
     # draws were supplied (mirrors main_hpc_lc_patch; without draws the
     # random blocks are silently dead weight).
@@ -1857,6 +1837,12 @@ def build_jax_data(
         draws_g = generate_halton_normal(_g_draws, Xg.shape[2], R, seed=44)
 
     N, P = y.shape[0], y.shape[1]
+
+    # A grouped coefficient is constant within a group, so its mean is shifted
+    # by the group's average helper values, not by each site's.
+    _codes = np.zeros(N, dtype=int) if group_codes is None else group_codes
+    _Xh_group = group_mean(
+        Xh, mask, _codes, 0 if draws_g is None else int(draws_g.shape[0]))
 
     # -----------------------------
     # GSE gradient scores (N, P, Kgse)
@@ -4512,11 +4498,6 @@ def print_summary(result, objective, data, spec, param_index, se = None, return_
         raise ValueError(
             f"{len(names)} parameter names for {len(params_mle)} parameters.")
     index = param_index if param_index is not None else build_base_index(spec)
-    if "hetro_group" in index and "Xh_group" not in data:
-        # main_hpc_lc_patch.build_jax_data supplies no group-level helpers, so
-        # these loadings do not enter the likelihood: nothing to convert, and
-        # they are reported as not identified.
-        index = {k_: v for k_, v in index.items() if k_ != "hetro_group"}
     _scaler = data.get("scaler", {}) if isinstance(data, dict) else {}
 
     def _natural(theta):
