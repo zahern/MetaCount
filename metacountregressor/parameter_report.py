@@ -302,13 +302,20 @@ def all_natural_parameters(theta, spec, index, scaler=None):
 
 
 def _helper_averages(data, spec):
-    """Average helper and GSE values, on the scale the model was fitted on."""
+    """Average helper and GSE values, on the scale the model was fitted on.
+
+    Only observed rows count: sites with fewer years are padded with zeros.
+    """
+    mask = data.get("mask")
+
     def average(key, width):
         values = data.get(key) if width else None
         if values is None or np.size(values) == 0:
             return np.zeros(width)
         values = np.asarray(values, dtype=float)
-        return values.reshape(-1, values.shape[-1]).mean(axis=0)
+        values = values.reshape(-1, values.shape[-1])
+        return np.average(values, axis=0, weights=(
+            None if mask is None else np.asarray(mask, dtype=float).ravel()))
 
     return (average("Xh", getattr(spec, "Kh", 0)),
             average("Xh_var", getattr(spec, "Kv", 0)),

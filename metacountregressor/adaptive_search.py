@@ -297,6 +297,11 @@ class IdentifiabilityChecker:
                     for random in random_names
                 )
         param_names.extend(
+            f"{grouped}:heterogeneity_group_mean({covariate})"
+            for covariate in getattr(spec, "hetro_names", ())
+            for grouped in getattr(spec, "grouped_names", ())
+        )
+        param_names.extend(
             f"{random}:gse"
             for random in random_names
             for _ in ([0] if getattr(spec, "Kgse", 0) > 0 else [])

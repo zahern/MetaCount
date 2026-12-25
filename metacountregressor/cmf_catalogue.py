@@ -810,25 +810,6 @@ def _mixing_dist(dists, k):
     return (dists[k] if k < len(dists) else "normal") or "normal"
 
 
-def _require_no_grouped_helpers(term, spec):
-    """Refuse a grouped term whose helper shifts are not in ``params``.
-
-    ``main_hpc_lc_patch.build_jax_data`` has no ``Xh_group``, so the engine
-    ignores a grouped mean shift, and the grouped log-SD is shifted by
-    per-group data (``Xh_var_group``), not by fitted parameters.  A CMF built
-    from ``params`` alone would then disagree with the fit.
-    """
-    if spec.hetro_names or spec.hetro_var_names:
-        raise ValueError(
-            f"{term!r} is a grouped term and the fit has helper loadings. "
-            "The grouped mean shift is not wired into the patched builder "
-            "(main_hpc_lc_patch.build_jax_data has no Xh_group), so the "
-            "engine ignores those parameters, and the grouped log-SD is "
-            "shifted by per-group data (Xh_var_group) that is not in "
-            "params, so the CMF cannot reproduce the engine's sigma.  Drop "
-            "the helper loadings from the grouped term before translating.")
-
-
 def _scale_se(sigma, cov, pos):
     """Delta-method SE of an SD from its log-scale covariance entry."""
     if cov is None:
@@ -847,13 +828,22 @@ def _require_normal_shift(term, dist, kind):
             "draw instead.")
 
 
+def _group_helper_loadings(params, spec, index, position):
+    """Mean helper loadings of a grouped term, from ``hetro_group``."""
+    if not len(spec.hetro_names):
+        return {}, []
+    start = index["hetro_group"][0]
+    where = [start + j * len(spec.grouped_names) + position
+             for j in range(len(spec.hetro_names))]
+    return ({str(n): float(params[j]) for n, j in zip(spec.hetro_names, where)},
+            where)
+
+
 def _helper_loadings(params, spec, index, random_pos):
     """Mean and log-SD helper loadings of a site random term.
 
-    Site terms read the per-random-coefficient ``hetro`` / ``hetro_var``
-    blocks (width ``K_random_total``).  Grouped terms are refused upstream
-    when either block is present, because their helper shifts do not round
-    trip through ``params``.
+    These are the per-random-coefficient ``hetro`` / ``hetro_var`` blocks
+    (width ``K_random_total``).
     """
     delta, delta_idx = {}, []
     Ktot = spec.K_random_total
@@ -905,16 +895,14 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     empirical-Bayes shrunk level from ``partial_pooling_table``).  The mean CMF
     over groups is ``exp(coef + sigma**2 / 2)``, not the CMF at the mean.
 
-    A grouped term that carries helper loadings is refused.  The grouped mean
-    shift is not wired into the patched builder
-    (``main_hpc_lc_patch.build_jax_data`` has no ``Xh_group``), so the engine
-    ignores those parameters, and the grouped log-SD is shifted by per-group
-    data (``Xh_var_group``) that is not in ``params``, so ``sigma(w)`` cannot
-    be read from the fit.  Grouped terms are also normal-mixing only, for the
-    same reason as the correlated ones.
+    Mean helpers shift a grouped term by its ``hetro_group`` loadings, with
+    ``w`` the average of the helper over the group's site-years.  Variance
+    helpers do not act on grouped terms, so ``sigma`` does not depend on them.
+    Grouped terms are also normal-mixing only, for the same reason as the
+    correlated ones.
 
-    Helpers enter ``build_eta`` averaged over the site's observed years, so ``w``
-    is that mean of the helper.  With one row per site — as in the
+    For a site term, helpers enter ``build_eta`` averaged over the site's
+    observed years, so ``w`` is that mean of the helper.  With one row per site — as in the
     CMF deliverable — that is just the site's value.
     """
     params = np.asarray(params, dtype=float)
@@ -958,7 +946,6 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
         se_sigma = _scale_se(sigma, cov, ls_idx)
     else:
         k = group_names.index(engine)
-        _require_no_grouped_helpers(term, spec)
         dist = _mixing_dist(getattr(spec, "grouped_dists", ()), k)
         _require_normal_shift(term, dist, "grouped")
         coef_idx = index["group_mean"][0] + k
@@ -967,7 +954,8 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
         sigma = float(np.exp(logsig))
         se_sigma = _scale_se(sigma, cov, ls_idx)
     if grouped:
-        delta, delta_idx, omega = {}, [], {}
+        delta, delta_idx = _group_helper_loadings(params, spec, index, k)
+        omega = {}
     else:
         delta, delta_idx, omega = _helper_loadings(
             params, spec, index, rng_pos)

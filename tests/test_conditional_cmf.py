@@ -429,29 +429,37 @@ def test_grouped_random_term_reports_population_cmf_and_between_group_sd():
         np.exp(cond.coef))
 
 
-@pytest.mark.parametrize("helper_key,helper_col", [
-    ("hetro_in_means", "Z1"),
-    ("hetro_in_variances", "W1"),
-])
-def test_grouped_term_with_helper_loadings_is_refused(helper_key, helper_col):
-    """The helper shifts do not round trip through params for a group.
-
-    main_hpc_lc_patch.build_jax_data has no Xh_group, so the engine ignores a
-    grouped mean shift, and the grouped log-SD is shifted by per-group data
-    (Xh_var_group), not by fitted parameters.  A CMF built from params alone
-    would then disagree with the fit, so the mapping is refused.
-    """
+def test_grouped_term_uses_its_helper_loadings():
+    """The CMF at helper value w is the engine's group coefficient at w."""
     from metacountregressor import main_hpc as hpc
 
     df = _toy_df().assign(G=lambda d: d["ID"] % 3)
     spec_dict = _grouped_model_spec()
-    spec_dict[helper_key] = [helper_col]
+    spec_dict["hetro_in_means"] = ["Z1"]
+    spec_dict["hetro_in_variances"] = ["W1"]
     data, spec = hpc.build_model_from_manual_spec(
         df, spec_dict, id_col="ID", y_col="Y", R=8)
     idx = hpc.build_base_index(spec, model="nb")
-    with pytest.raises(ValueError, match="helper loadings"):
-        conditional_cmf_from_fit(np.zeros(idx["total_params"]), spec, idx,
-                                 "X2", "upper")
+    params = np.linspace(-0.6, 0.7, idx["total_params"])
+    cond = conditional_cmf_from_fit(params, spec, idx, "X2", "upper")
+    k = list(spec.grouped_names).index("X2")
+    loading = params[idx["hetro_group"][0] + k]
+    assert cond.coef == params[idx["group_mean"][0] + k]
+    assert cond.delta == {"Z1": pytest.approx(loading)}
+    # Variance helpers do not act on a grouped coefficient.
+    assert cond.omega == {}
+    assert cond.sigma == pytest.approx(np.exp(params[idx["group_sd"][0] + k]))
+
+    # Move every group's helper by 0.5: the engine's predictor moves by
+    # loading * 0.5 * X2, which is what the CMF says.
+    def eta(shift):
+        moved = dict(data, Xh_group=data["Xh_group"] + shift)
+        return np.asarray(hpc.build_eta(params, moved, spec))
+
+    change = (eta(0.5) - eta(0.0))[..., 0]
+    np.testing.assert_allclose(
+        change, 0.5 * cond.delta["Z1"] * np.asarray(data["Xg"])[..., k],
+        atol=1e-9)
 
 
 def test_grouped_non_normal_term_is_refused():
