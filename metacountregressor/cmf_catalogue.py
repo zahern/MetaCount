@@ -837,12 +837,12 @@ def _scale_se(sigma, cov, pos):
 
 
 def _require_normal_shift(term, dist, kind):
-    """Refuse a non-normal draw whose SD is not a shift on the coefficient."""
+    """Refuse a draw whose fitted scale is not the SD of a normal shift."""
     if dist != "normal":
         raise ValueError(
-            f"{term!r} has a {dist!r} {kind} mixing distribution: the engine "
-            "maps that draw as exp(mean + shift * u) rather than "
-            "mean + shift * u, so its SD is not a shift the CMF basis can use. "
+            f"{term!r} has a {dist!r} {kind} mixing distribution, so its "
+            "fitted scale is not the SD of a shift mean + sd * u that the CMF "
+            "basis can use. "
             "Translate it under normal mixing, or report the CMF at the median "
             "draw instead.")
 
@@ -892,9 +892,9 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     ``sqrt(sum_{j<k} L_kj^2 + exp(ld_k)^2)`` — the row norm.  The off-diagonal
     part is passed as ``sd_floor``.  A variance helper scales the whole row, so
     ``sigma(w) = row norm * exp(omega'w)``.
-    Correlated terms are translated under normal mixing only: the engine maps a
-    non-normal correlated draw as ``exp(mean + L u)`` rather than ``mean + L u``,
-    so its SD cannot be read as a shift on the coefficient.
+    Terms are translated under normal mixing only: the fitted scale of any other
+    distribution is not the SD of a shift on the coefficient (a lognormal one,
+    for example, is ``exp(mean + sd * u)``).
 
     A **grouped** random term is shared by every site in a group, so it has no
     site-level conditional CMF.  ``coef`` is the group population-mean
@@ -949,6 +949,8 @@ def conditional_cmf_from_fit(params, spec, index, term, tier, changes=1.0,
     elif engine in ind_names:
         r_ind = ind_names.index(engine)
         rng_pos = len(cor_names) + r_ind
+        dist = _mixing_dist(getattr(spec, "random_ind_dists", ()), r_ind)
+        _require_normal_shift(term, dist, "independent")
         coef_idx = index["ind_mean"][0] + r_ind
         ls_idx = index["ind_sd"][0] + r_ind
         logsig = float(params[ls_idx])

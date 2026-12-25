@@ -143,35 +143,32 @@ def _survival_summary_df(result, objective, data, spec, param_index, family):
     Named coefficient table for a survival/hazard fit.
 
     Deliberately does NOT reuse the count-oriented print_summary: that path
-    applies PARTE shrinkage and delta-method transforms that are only
-    defined for the count/linear parameterisations.  Here the parameters are
-    already on the model's own scale (log-hazard for PH, latent normal for
-    AFT), so the estimate is the parameter itself and the interesting
-    column is exp(beta) -- a hazard ratio or a time ratio depending on the
-    family.
+    applies PARTE shrinkage, which is only defined for the count/linear
+    parameterisations.  The table is in the units of the data: the logs of
+    the random-parameter SDs, the softplus of ``sigma`` (the Weibull shape
+    under PH) and the standardised predictors are all converted back, and the
+    standard errors with them.  The interesting column is exp(beta) for a
+    one-unit change -- a hazard ratio or a time ratio depending on the
+    family.  It is left out where exp() of the entry is not such a ratio.
 
     The returned DataFrame carries ``attrs["fit_stats"]`` so the caller can
     report LL/AIC/BIC from the same (expensive) objective evaluation.
     """
-    from scipy import stats as _st
-
+    _report = _report_module()
     params = np.asarray(
         result.params if hasattr(result, "params") else result.x, dtype=float
     )
     names = _param_names_for_spec(spec)
-    if len(names) != len(params):
-        names = [f"param_{i}" for i in range(len(params))]
-
     try:
-        se = np.asarray(
-            _hessian_se(params, objective), dtype=float
-        )
+        covariance = _hessian_covariance(params, objective)
     except Exception:
-        se = np.full(len(params), np.nan)
-
-    with np.errstate(divide="ignore", invalid="ignore"):
-        z = np.where(se > 1e-12, params / np.where(se > 1e-12, se, 1.0), 0.0)
-    p = 2.0 * (1.0 - _st.norm.cdf(np.abs(z)))
+        covariance = np.full((len(params), len(params)), np.nan)
+    scaler = data.get("scaler") or {}
+    estimates, covariance = _report.delta_method(
+        lambda t: _report.all_natural_parameters(t, spec, param_index, scaler),
+        params, covariance)
+    se, z, p, status = _report.inference(
+        [n.split(" [Class")[0] for n in names], estimates, covariance)
 
     ll = float(-objective(params))
     k = len(params)
@@ -184,26 +181,39 @@ def _survival_summary_df(result, objective, data, spec, param_index, family):
 
     df_out = pd.DataFrame({
         "Parameter": names,
-        "Estimate": params,
+        "Estimate": estimates,
         "Std.Err": se,
         "z-value": z,
         "p-value": p,
+        "Inference": status,
+        "Estimate_raw": params,
     })
     ratio_col = "hazard_ratio" if family in _ph_families() else "time_ratio"
     with np.errstate(over="ignore"):
-        df_out[ratio_col] = np.exp(params)
-    # The trailing scale/shape parameter is not a covariate effect.
-    for i, nm in enumerate(names):
-        base = str(nm).split(" [Class")[0]
-        if base in ("sigma", "shape") or base.startswith("membership("):
-            df_out.loc[i, ratio_col] = np.nan
+        df_out[ratio_col] = np.where(
+            _report.is_log_ratio(names, spec), np.exp(estimates), np.nan)
 
     df_out.attrs["fit_stats"] = stats_out
     return df_out
 
 
-def _hessian_se(params, objective):
-    """Standard errors from a numerical Hessian of the objective."""
+def _report_module():
+    try:
+        from . import parameter_report
+    except ImportError:
+        import parameter_report
+    return parameter_report
+
+
+def _natural_fixed_effects(params, spec, index, data) -> np.ndarray:
+    """Fixed coefficients of one class in the units of the data."""
+    natural = _report_module().natural_parameters(
+        params, spec, index, (data or {}).get("scaler"))
+    return np.asarray(natural, dtype=float)[index["fixed"][0]:index["fixed"][1]]
+
+
+def _hessian_covariance(params, objective):
+    """Covariance of the parameters from the Hessian of the objective."""
     import jax as _jax
 
     hess = np.asarray(_jax.hessian(objective)(_jax.numpy.asarray(params)),
@@ -212,15 +222,16 @@ def _hessian_se(params, objective):
     try:
         eigvals, eigvecs = np.linalg.eigh(0.5 * (hess + hess.T))
     except np.linalg.LinAlgError:
-        return np.full(len(params), np.nan)
+        return np.full((len(params), len(params)), np.nan)
     mx = float(np.max(np.abs(eigvals)))
     if not np.isfinite(mx) or mx <= 0:
-        return np.full(len(params), np.nan)
+        return np.full((len(params), len(params)), np.nan)
     ridge = float(np.clip(mx * 1e-6, 1e-12, 1e-4))
     cov = (eigvecs * (1.0 / (eigvals + ridge))) @ eigvecs.T
-    var = np.diag(cov)
-    var = np.where(var > 0, var, np.nan)
-    return np.sqrt(var)
+    # A parameter with a negative variance has no usable standard error.
+    cov[np.diag_indices_from(cov)] = np.where(
+        np.diag(cov) > 0, np.diag(cov), np.nan)
+    return cov
 
 
 def _param_names_for_spec(spec):
@@ -229,23 +240,7 @@ def _param_names_for_spec(spec):
     For latent-class specs: per-class blocks suffixed ``[Class c]`` followed
     by the class-membership logits (class 1 is the reference).
     """
-    C = int(getattr(spec, "latent_classes", 1) or 1)
-    if C > 1:
-        base = _param_names_for_spec(replace(spec, latent_classes=1))
-        names = [f"{n} [Class {c + 1}]" for c in range(C) for n in base]
-        mem = list(getattr(spec, "membership_names", ()) or ())
-        K_mem = int(getattr(spec, "K_membership", 0) or 0)
-        if len(mem) != K_mem:
-            mem = [f"mem{j}" for j in range(K_mem)]
-        for c in range(1, C):
-            names.append(f"membership(const) [Class {c + 1}]")
-            names += [f"membership({m}) [Class {c + 1}]" for m in mem]
-        return names
-    try:
-        from .parameter_report import parameter_names
-    except ImportError:
-        from parameter_report import parameter_names
-    return parameter_names(spec)
+    return _report_module().all_parameter_names(spec, build_param_index(spec))
 
 
 def _final_refit(evaluator, decision, algo, seed, config_id) -> dict:
@@ -638,6 +633,8 @@ DISTRIBUTION CODES (roles 2, 3, 4)
   lognormal  Positive-only.            Use when effect must be one-signed.
   triangular Bounded, symmetric.       Use for bounded/fractional variables.
   uniform    Flat.                     Rarely preferred.
+  neglognormal      Negative-only.     Also spelled negative_lognormal.
+  truncated_normal  Positive normal.   Only searched when asked for by name.
 
 LATENT CLASSES
 ──────────────
@@ -3378,7 +3375,10 @@ class ExperimentBuilder:
         Efficiently print model coefficients from a fitted model.
 
         After calling fit_manual_model(), pass the result to this method to
-        display a clean coefficient table with estimates and standard errors.
+        display a clean coefficient table.  ``Estimate`` is in the units of the
+        data: standard deviations and dispersion are
+        not logged and standardised predictors are converted back.
+        ``Estimate_raw`` holds the values the optimiser worked with.
 
         Parameters
         ----------
@@ -3398,118 +3398,62 @@ class ExperimentBuilder:
         print(coef_table)
         """
         spec = fit_result["spec"]
-        result = fit_result["result"]
-        param_index = fit_result["param_index"]
-        params = np.asarray(result.params)
-
-        # Build coefficient table with fixed, random, and dispersion parameters
+        params = np.asarray(fit_result["result"].params, dtype=float)
+        data = fit_result.get("data") or {}
+        report = _report_module()
+        scaler = data.get("scaler")
         coef_rows = []
 
-        def _add_rows(index_map: Dict[str, Any], local_params: np.ndarray, class_label: Optional[str] = None) -> None:
-            label_suffix = f" [{class_label}]" if class_label else ""
-
-            # ── Fixed coefficients ─────────────────────────────────────
-            if spec.Kf > 0 and "fixed" in index_map:
-                fixed_names = list(spec.fixed_names)
-                fixed_start, fixed_end = index_map["fixed"]
-                for name, value in zip(fixed_names, local_params[fixed_start:fixed_end]):
-                    coef_rows.append({
-                        "Parameter": f"{name}{label_suffix}",
-                        "Type": "Fixed" if class_label is None else f"Fixed ({class_label})",
-                        "Estimate": value,
-                    })
-
-            # ── Random independent (means) ─────────────────────────────
-            if spec.Kr_ind > 0:
-                ind_names = list(spec.random_ind_names)
-                if "ind_mean" in index_map:
-                    mean_start, mean_end = index_map["ind_mean"]
-                    for name, value in zip(ind_names, local_params[mean_start:mean_end]):
-                        coef_rows.append({
-                            "Parameter": f"{name} (ind. mean){label_suffix}",
-                            "Type": "Random-Ind" if class_label is None else f"Random-Ind ({class_label})",
-                            "Estimate": value,
-                        })
-
-                if "ind_sd" in index_map:
-                    sd_start, sd_end = index_map["ind_sd"]
-                    for name, value in zip(ind_names, local_params[sd_start:sd_end]):
-                        coef_rows.append({
-                            "Parameter": f"{name} (ind. SD){label_suffix}",
-                            "Type": "Random-Ind" if class_label is None else f"Random-Ind ({class_label})",
-                            "Estimate": value,
-                        })
-
-            # ── Random correlated (means) ──────────────────────────────
-            if spec.Kr_cor > 0:
-                cor_names = list(spec.random_cor_names)
-                if "cor_mean" in index_map:
-                    mean_start, mean_end = index_map["cor_mean"]
-                    for name, value in zip(cor_names, local_params[mean_start:mean_end]):
-                        coef_rows.append({
-                            "Parameter": f"{name} (cor. mean){label_suffix}",
-                            "Type": "Random-Cor" if class_label is None else f"Random-Cor ({class_label})",
-                            "Estimate": value,
-                        })
-
-            # ── Grouped effects ────────────────────────────────────────
-            if spec.Kg > 0:
-                grouped_names = list(spec.grouped_names)
-                if "group_mean" in index_map:
-                    mean_start, mean_end = index_map["group_mean"]
-                    for name, value in zip(grouped_names, local_params[mean_start:mean_end]):
-                        coef_rows.append({
-                            "Parameter": f"{name} (group mean){label_suffix}",
-                            "Type": "Grouped" if class_label is None else f"Grouped ({class_label})",
-                            "Estimate": value,
-                        })
-
-                if "group_sd" in index_map:
-                    sd_start, sd_end = index_map["group_sd"]
-                    for name, value in zip(grouped_names, local_params[sd_start:sd_end]):
-                        coef_rows.append({
-                            "Parameter": f"{name} (group SD){label_suffix}",
-                            "Type": "Grouped" if class_label is None else f"Grouped ({class_label})",
-                            "Estimate": value,
-                        })
-
-            # ── Dispersion parameter (for negative binomial) ───────────
-            if spec.model == "nb" and "dispersion" in index_map:
-                disp_idx = index_map["dispersion"]
+        def _add(values, raw, names, label, kind, class_label):
+            suffix = f" [{class_label}]" if class_label else ""
+            for name, value, raw_value in zip(names, values, raw):
                 coef_rows.append({
-                    "Parameter": f"Dispersion{label_suffix}",
-                    "Type": "Dispersion" if class_label is None else f"Dispersion ({class_label})",
-                    "Estimate": local_params[disp_idx],
+                    "Parameter": f"{label.format(name)}{suffix}",
+                    "Type": kind if class_label is None else f"{kind} ({class_label})",
+                    "Estimate": float(value),
+                    "Estimate_raw": float(raw_value),
                 })
 
-        if spec.latent_classes > 1 and "class_params" in param_index:
-            base_spec = replace(spec, latent_classes=1)
-            C = int(spec.latent_classes)
-            _class_offsets = param_index.get("class_offsets", tuple(i * param_index.get("K_base", param_index["total_params"] // C) for i in range(C)))
-            _class_K_base  = param_index.get("class_K_base", (param_index.get("K_base", param_index["total_params"] // C),) * C)
+        blocks = report.class_blocks(spec, fit_result["param_index"])
+        for class_label, own, index, where in blocks:
+            raw = params[where]
+            natural = np.asarray(
+                report.natural_parameters(raw, own, index, scaler), dtype=float)
+            for key, names, label, kind in (
+                    ("fixed", own.fixed_names, "{}", "Fixed"),
+                    ("zi_beta", own.zi_names, "{} (zero inflation)", "Zero-Inflation"),
+                    ("ind_mean", own.random_ind_names, "{} (ind. mean)", "Random-Ind"),
+                    ("ind_sd", own.random_ind_names, "{} (ind. SD)", "Random-Ind"),
+                    ("cor_mean", own.random_cor_names, "{} (cor. mean)", "Random-Cor"),
+                    ("group_mean", own.grouped_names, "{} (group mean)", "Grouped"),
+                    ("group_sd", own.grouped_names, "{} (group SD)", "Grouped")):
+                if key in index:
+                    at = slice(*index[key])
+                    _add(natural[at], raw[at], names, label, kind, class_label)
+                if key == "cor_mean" and "chol" in index:
+                    k = len(names)
+                    lower = np.zeros((k, k))
+                    lower[np.tril_indices(k)] = natural[slice(*index["chol"])]
+                    _add(np.linalg.norm(lower, axis=1), [np.nan] * k, names,
+                         "{} (cor. SD)", kind, class_label)
+            for key, label in (("dispersion", "Dispersion"), ("sigma", "Sigma")):
+                if key in index:
+                    at = slice(index[key], index[key] + 1)
+                    _add(natural[at], raw[at], [""], label, "Dispersion", class_label)
 
-            for c in range(C):
-                oc = _class_offsets[c]
-                kc = _class_K_base[c]
-                class_slice = params[oc:oc + kc]
-                _base_idx_c = build_base_index(base_spec, model=param_index.get("class_models", (base_spec.model,) * C)[c])
-                _add_rows(_base_idx_c, class_slice, class_label=f"Class {c + 1}")
-
-            class_params_end = param_index["class_params"][1]
-            logits_tail = params[class_params_end:]
-            if logits_tail.size > 0:
-                for idx, value in enumerate(logits_tail, start=1):
-                    coef_rows.append({
-                        "Parameter": f"Class logit gamma {idx}",
-                        "Type": "Class-Logits",
-                        "Estimate": value,
-                    })
-        else:
-            _add_rows(param_index, params)
+        if int(spec.latent_classes) > 1:
+            full = np.asarray(report.all_natural_parameters(
+                params, spec, fit_result["param_index"], scaler), dtype=float)
+            start = blocks[-1][3].stop
+            names = report.all_parameter_names(spec, fit_result["param_index"])
+            _add(full[start:], params[start:], names[start:], "{}",
+                 "Class-Logits", None)
 
         # Build DataFrame and print
         coef_df = pd.DataFrame(coef_rows)
-        coef_df = _add_original_units_column(coef_df, fit_result.get("data"))
+        if len(coef_df) > 0:
+            # The same as ``Estimate`` now; kept for older callers.
+            coef_df["Estimate_orig"] = coef_df["Estimate"]
 
         print("\n" + "=" * 80)
         print(f"  MODEL COEFFICIENTS  —  {spec.model.upper()} MODEL")
@@ -3517,7 +3461,7 @@ class ExperimentBuilder:
 
         if len(coef_df) > 0:
             # Group by type for better readability
-            for type_name in ["Fixed", "Random-Ind", "Random-Cor", "Grouped", "Dispersion", "Class-Logits"]:
+            for type_name in ["Fixed", "Zero-Inflation", "Random-Ind", "Random-Cor", "Grouped", "Dispersion", "Class-Logits"]:
                 subset = coef_df[coef_df["Type"] == type_name]
                 if len(subset) > 0:
                     print(f"  {type_name.upper()} PARAMETERS:")
@@ -3534,19 +3478,15 @@ class ExperimentBuilder:
                     print(f"  {str(type_name).upper()} PARAMETERS:")
                     print(f"  {'-' * 76}")
                     for _, row in subset.iterrows():
-                        print(f"    {row['Parameter']:30s} = {row['Estimate']:+.6f}"
-                              + (f"   (orig. units {row['Estimate_orig']:+.6f})"
-                                 if np.isfinite(row.get("Estimate_orig", np.nan))
-                                 and not np.isclose(row["Estimate_orig"], row["Estimate"])
-                                 else ""))
+                        print(f"    {row['Parameter']:30s} = {row['Estimate']:+.6f}")
                     print()
 
         print("=" * 80 + "\n")
 
-        cols = ["Parameter", "Type", "Estimate"]
-        if "Estimate_orig" in coef_df.columns:
-            cols.append("Estimate_orig")
-        return coef_df[cols]
+        if len(coef_df) == 0:
+            return pd.DataFrame(columns=["Parameter", "Type", "Estimate"])
+        return coef_df[["Parameter", "Type", "Estimate", "Estimate_orig",
+                        "Estimate_raw"]]
 
     # ── print_cmf_interpretation ────────────────────────────────────
 
@@ -3603,14 +3543,16 @@ class ExperimentBuilder:
 
         cmf_rows = []
 
-        def _extract_fixed_coefs(index_map: Dict[str, Any], local_params: np.ndarray, class_label: Optional[str] = None) -> None:
+        def _extract_fixed_coefs(own, index_map: Dict[str, Any], local_params: np.ndarray, class_label: Optional[str] = None) -> None:
             label_suffix = f" [{class_label}]" if class_label else ""
 
-            if spec.Kf > 0 and "fixed" in index_map:
-                fixed_names = list(spec.fixed_names)
-                fixed_start, fixed_end = index_map["fixed"]
-                
-                for name, value in zip(fixed_names, local_params[fixed_start:fixed_end]):
+            if own.Kf > 0 and "fixed" in index_map:
+                # A one-unit change is one unit of the data, not one standard
+                # deviation, so undo the standardisation first.
+                values = _natural_fixed_effects(
+                    local_params, own, index_map, fit_result.get("data"))
+
+                for name, value in zip(own.fixed_names, values):
                     try:
                         if str(name) == "__INTERCEPT__":
                             continue
@@ -3660,20 +3602,9 @@ class ExperimentBuilder:
                     except (ValueError, OverflowError):
                         pass
 
-        if spec.latent_classes > 1 and "class_params" in param_index:
-            base_spec = replace(spec, latent_classes=1)
-            C = int(spec.latent_classes)
-            _class_offsets = param_index.get("class_offsets", tuple(i * param_index.get("K_base", param_index["total_params"] // C) for i in range(C)))
-            _class_K_base  = param_index.get("class_K_base", (param_index.get("K_base", param_index["total_params"] // C),) * C)
-
-            for c in range(C):
-                oc = _class_offsets[c]
-                kc = _class_K_base[c]
-                class_slice = params[oc:oc + kc]
-                _base_idx_c = build_base_index(base_spec, model=param_index.get("class_models", (base_spec.model,) * C)[c])
-                _extract_fixed_coefs(_base_idx_c, class_slice, class_label=f"Class {c + 1}")
-        else:
-            _extract_fixed_coefs(param_index, params)
+        for class_label, own, index_c, where in _report_module().class_blocks(
+                spec, param_index):
+            _extract_fixed_coefs(own, index_c, params[where], class_label=class_label)
 
         cmf_df = pd.DataFrame(cmf_rows)
 
@@ -4350,7 +4281,8 @@ class ExperimentBuilder:
                 # candidate, making the variable unsearchable rather than absent.
                 allowed_roles[_v] = _kept if _kept else [0]
 
-        allowed_dists = populate_allowed_distributions(variables, None)
+        allowed_dists = populate_allowed_distributions(
+            variables, family_kwargs.pop("dist_override", None))
 
         if engine == "numba":
             if strong_heredity:
@@ -4402,11 +4334,11 @@ class ExperimentBuilder:
                 max_latent_classes  = max_latent_classes,
             )
             D = len(variables)
-            print("\n  Numba RP count evaluator ready (Phase-1 prototype):")
+            print("\n  Numba RP count evaluator ready:")
             print(f"    Variables          : {D}")
             print(f"    Decision dimension : {2 * D + 1}")
-            print("    Models             : single-class Poisson/NB2 + independent RP")
-            print("    Correlated/grouped/ZI/LC : disabled (return None -> search skips)")
+            print("    Models             : single-class Poisson/NB2, random "
+                  "(independent, correlated, grouped), ZI")
             return self._evaluator
 
         self._evaluator = StructureEvaluatorLC(
@@ -5688,51 +5620,6 @@ def export_spf_per_class(
 # =====================================================================
 # Standalone helper functions (importable from metacountregressor)
 # =====================================================================
-
-
-def _add_original_units_column(coef_df: "pd.DataFrame", data) -> "pd.DataFrame":
-    """Add ``Estimate_orig``: fixed / random-mean coefficients (and the
-    intercept, per latent class) mapped back to the original predictor units.
-
-    The optimiser works on centred/scaled continuous columns
-    (``data['scaler']``); ``Estimate`` keeps those optimiser-scale values.
-    Variance / dispersion / class-logit rows are left as NaN here.
-    """
-    if coef_df is None or len(coef_df) == 0:
-        return coef_df
-    scaler = (data or {}).get("scaler", {}) if isinstance(data, dict) else {}
-    out = coef_df.copy()
-    out["Estimate_orig"] = np.nan
-    if not scaler:
-        mask = out["Type"].astype(str).str.startswith(("Fixed", "Random-Ind", "Random-Cor", "Grouped"))
-        out.loc[mask, "Estimate_orig"] = out.loc[mask, "Estimate"]
-        return out
-    import re as _re
-    def _split(param):
-        m = _re.match(r"^(.*?)(?: \[(Class \d+)\])?$", str(param))
-        return m.group(1), m.group(2)
-    correction: Dict[Optional[str], float] = {}
-    intercept_rows: Dict[Optional[str], int] = {}
-    for i, row in out.iterrows():
-        typ = str(row["Type"])
-        base, cls = _split(row["Parameter"])
-        is_mean = "mean)" in base
-        if not (typ.startswith("Fixed") or (is_mean and typ.startswith(("Random-Ind", "Random-Cor", "Grouped")))):
-            continue
-        var = base.split(" (")[0].strip()
-        if var == "__INTERCEPT__":
-            intercept_rows[cls] = i
-            continue
-        est = float(row["Estimate"])
-        if var in scaler:
-            mu_k, s_k = scaler[var]
-            out.at[i, "Estimate_orig"] = est / s_k
-            correction[cls] = correction.get(cls, 0.0) + est * mu_k / s_k
-        else:
-            out.at[i, "Estimate_orig"] = est
-    for cls, i in intercept_rows.items():
-        out.at[i, "Estimate_orig"] = float(out.at[i, "Estimate"]) - correction.get(cls, 0.0)
-    return out
 
 
 def extract_summary(fit_result: dict) -> dict:

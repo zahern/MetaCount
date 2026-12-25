@@ -24,6 +24,11 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
+try:
+    from .random_distributions import canonical_distribution
+except ImportError:
+    from random_distributions import canonical_distribution
+
 
 # ---------------------------------------------------------------------------
 # Role constants (mirrors main_hpc.py)
@@ -43,7 +48,22 @@ _OUTCOME_ROLES    = [0, 1, 2, 3, 4, 5, 6]   # roles that affect outcome eq
 _RANDOM_ROLES     = [2, 3, 4]
 _MEMBERSHIP_ROLES = [7, 8]
 
+# Offered when no distributions are named; the truncated normal is opt-in.
 _DIST_OPTIONS = ["normal", "lognormal", "negative_lognormal", "triangular", "uniform"]
+
+
+def _check_distributions(names):
+    unknown = []
+    for name in names:
+        try:
+            canonical_distribution(name)
+        except ValueError:
+            unknown.append(name)
+    if unknown:
+        raise ValueError(
+            f"Unknown distributions {unknown}. "
+            f"Choose from {_DIST_OPTIONS + ['truncated_normal']}."
+        )
 
 _ROLE_LABELS = {
     0: "Excluded",
@@ -150,12 +170,7 @@ class ModelConstraints:
         choose fixed or excluded if the data do not support a random term.
         """
         dists = distributions if distributions is not None else list(_DIST_OPTIONS)
-        invalid = [d for d in dists if d not in _DIST_OPTIONS]
-        if invalid:
-            raise ValueError(
-                f"Unknown distributions {invalid}. "
-                f"Choose from {_DIST_OPTIONS}."
-            )
+        _check_distributions(dists)
         # Ensure random roles are in the allowed set
         for v in variables:
             s = self._ensure(v)
@@ -293,11 +308,7 @@ class ModelConstraints:
         """
         Directly set allowed distributions for *variable* (for random roles).
         """
-        invalid = [d for d in distributions if d not in _DIST_OPTIONS]
-        if invalid:
-            raise ValueError(
-                f"Unknown distributions {invalid}. Choose from {_DIST_OPTIONS}."
-            )
+        _check_distributions(distributions)
         self._dists[variable] = list(distributions)
         return self
 

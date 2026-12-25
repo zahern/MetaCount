@@ -99,6 +99,7 @@ try:
         balance_panel_dataframe,
         extract_offset,
     )
+    from . import parameter_report as _report
     # Extended ModelSpec (adds membership_names, K_membership) lives in the patch
     from .main_hpc_lc_patch import (
         ModelSpec,
@@ -117,6 +118,7 @@ except ImportError:
         balance_panel_dataframe,
         extract_offset,
     )
+    import parameter_report as _report
     from main_hpc_lc_patch import (
         ModelSpec,
         build_param_index as lc_build_param_index,
@@ -782,7 +784,7 @@ class SurvivalModel:
         Weibull proportional-hazards hazard h(t | x), averaged over the
         Halton random-parameter draws.
 
-            log h(t | x) = eta + k*log(t),   k = softplus(shape)
+            log h(t | x) = eta + log(k) + (k-1)*log(t),   k = softplus(shape)
 
         so  h(t | x) = k * t**(k-1) * exp(eta),  with the intercept already
         inside ``eta``.  Returns shape (N,) for a scalar ``t``.
@@ -796,7 +798,7 @@ class SurvivalModel:
         k = float(jax.nn.softplus(blocks["sigma"]))
         t = float(t)
         eta = np.array(build_eta(self.params, self.data, self.spec))
-        log_h = eta + k * np.log(max(t, 1e-12))
+        log_h = eta + np.log(k) + (k - 1.0) * np.log(max(t, 1e-12))
         return np.exp(log_h).mean(axis=(-2, -1))            # (N,)
 
     def predict_mean(self) -> np.ndarray:
@@ -917,20 +919,12 @@ class AFTFitter:
         rdm_cor = [v for v in self.correlated_random_terms if v in feature_cols]
         hetro   = [v for v in self.hetro_in_means if v in feature_cols]
 
-        df2 = df.copy()
-        df2["__id__"] = np.arange(len(df2))
-        data, spec = _build_survival_data_simple(
-            df              = df2,
-            id_col          = "__id__",
-            duration_col    = duration_col,
-            event_col       = event_col,
-            fixed_cols      = feature_cols,
-            random_ind_cols = rdm_ind,
-            random_cor_cols = rdm_cor,
-            hetro_cols      = hetro,
-            R               = self.n_draws,
-            family          = self.family,
-        )
+        # A random coefficient carries its own mean, so a separate fixed
+        # coefficient on the same variable would not be identified.
+        self._terms = dict(
+            fixed_cols=[v for v in feature_cols if v not in rdm_ind + rdm_cor],
+            random_ind_cols=rdm_ind, random_cor_cols=rdm_cor, hetro_cols=hetro)
+        data, spec = self._build_data(df, event_col)
 
         self._data = data
         self._spec = spec
@@ -949,57 +943,54 @@ class AFTFitter:
         self._build_summary()
         return self
 
+    def _build_data(self, df, event_col=None):
+        df = df.copy()
+        df["__id__"] = np.arange(len(df))
+        if self._duration_col not in df.columns:   # prediction data
+            df[self._duration_col] = 1.0
+        return _build_survival_data_simple(
+            df=df, id_col="__id__", duration_col=self._duration_col,
+            event_col=event_col, R=self.n_draws, family=self.family,
+            **self._terms)
+
+    def _predict_with(self, df, method):
+        """Apply a ``SurvivalModel`` prediction to the rows of ``df``."""
+        if self._model is None:
+            raise RuntimeError("Call .fit() first.")
+        used = [c for own in self._terms.values() for c in own]
+        complete = df[used].notna().all(axis=1).to_numpy()
+        rows = df.loc[complete, list(dict.fromkeys(used))]
+        data, spec = self._build_data(rows)
+        model = SurvivalModel(spec=spec, data=data, family=self.family)
+        model.params = self._model.params
+        out = np.full(len(df), np.nan)
+        out[complete] = getattr(model, method)()
+        return out
+
     def _build_summary(self):
-        """Extract parameters, standard errors, z-stats."""
-        params_np = self._model.params
-        K         = len(params_np)
-        spec      = self._spec
-        family    = self.family
+        """Estimates, standard errors and z-stats on their natural scale.
 
-        # Parameter names
-        names = ["__INTERCEPT__"] + self._feature_cols
+        The optimiser works with the logs of the random-parameter SDs and the
+        inverse softplus of ``sigma``; ``raw_coef`` keeps those values.
+        """
+        raw    = np.asarray(self._model.params, dtype=float)
+        K      = len(raw)
+        spec   = self._spec
+        index  = build_base_index(spec)
+        names  = _report.parameter_names(spec)
 
-        if spec.Kr_ind > 0:
-            for nm in spec.random_ind_names:
-                names.append(f"mean({nm})")
-            for nm in spec.random_ind_names:
-                names.append(f"sd({nm})")
-
-        if spec.Kr_cor > 0:
-            for nm in spec.random_cor_names:
-                names.append(f"cor_mean({nm})")
-            Kchol = spec.Kr_cor * (spec.Kr_cor + 1) // 2
-            i = 0
-            for r in range(spec.Kr_cor):
-                for c in range(r + 1):
-                    names.append(f"chol({spec.random_cor_names[r]},{spec.random_cor_names[c]})")
-                    i += 1
-
-        if spec.Kh > 0 and spec.K_random_total > 0:
-            # The likelihood reshapes this block to (helpers, coefficients).
-            for z in spec.hetro_names:
-                for rnd in list(spec.random_cor_names) + list(spec.random_ind_names):
-                    names.append(f"hetro({rnd}|{z})")
-
-        names.append("sigma")
-
-        if len(names) != K:
-            names = [f"param_{i}" for i in range(K)]
-
-        # Standard errors via numerical Hessian
         try:
             objective = partial(
                 survival_mixed_model_loglik,
                 data=self._data, spec=self._spec, family=self.family
             )
-            se_np = np.array(compute_standard_errors(params_np, objective))
+            _, covariance = compute_standard_errors(
+                raw, objective, return_covariance=True)
         except Exception:
-            se_np = np.full(K, np.nan)
-
-        zvals = params_np / np.where(se_np > 1e-10, se_np, np.nan)
-        pvals = 2.0 * (1.0 - 0.5 * (
-            1.0 + np.vectorize(math.erf)(np.abs(zvals) / np.sqrt(2.0))
-        ))
+            covariance = np.full((K, K), np.nan)
+        params_np, covariance = _report.delta_method(
+            lambda t: _report.natural_parameters(t, spec, index), raw, covariance)
+        se_np, zvals, pvals, _ = _report.inference(names, params_np, covariance)
 
         n   = int(self._data["y"].shape[0])
         k   = K
@@ -1022,12 +1013,11 @@ class AFTFitter:
         # bare coefficient for a PH fit invites the reader to mis-read it as
         # a risk ratio, so the ratio is made explicit.
         ratio_label = "hazard_ratio" if self.is_ph else "time_ratio"
+        # Scales and shapes are not covariate effects, so they get no ratio.
         with np.errstate(over="ignore"):
-            summary[ratio_label] = np.exp(params_np)
-        # The last block is the scale/shape parameter, not a covariate
-        # effect, so it gets no ratio interpretation.
-        if ratio_label in summary.columns and "sigma" in summary.index:
-            summary.loc["sigma", ratio_label] = np.nan
+            summary[ratio_label] = np.where(
+                _report.is_log_ratio(names, spec), np.exp(params_np), np.nan)
+        summary["raw_coef"] = raw
         self.summary_ = summary
         self._bic = bic
         self._aic = aic
@@ -1053,38 +1043,14 @@ class AFTFitter:
         return self._aic
 
     def predict_median(self, df: pd.DataFrame) -> pd.Series:
-        """Median survival time for new data."""
-        if self._model is None:
-            raise RuntimeError("Call .fit() first.")
-        Xf_new = df[self._feature_cols].to_numpy(float)
-        Xf_new = np.column_stack([np.ones(len(Xf_new)), Xf_new])
-        beta_f = np.array(self._model.params[:Xf_new.shape[1]])
-        eta    = Xf_new @ beta_f
-        return pd.Series(np.exp(eta), index=df.index, name="median_survival")
+        """Median survival time for new data, averaged over random coefficients."""
+        return pd.Series(self._predict_with(df, "predict_median"),
+                         index=df.index, name="median_survival")
 
     def predict_mean(self, df: pd.DataFrame) -> pd.Series:
-        """Mean survival time for new data (fixed-effects only)."""
-        if self._model is None:
-            raise RuntimeError("Call .fit() first.")
-        Xf_new = df[self._feature_cols].to_numpy(float)
-        Xf_new = np.column_stack([np.ones(len(Xf_new)), Xf_new])
-        beta_f = np.array(self._model.params[:Xf_new.shape[1]])
-        eta    = Xf_new @ beta_f
-        spec   = self._spec
-        blocks = unpack_params(self._model.params, spec)
-        sigma  = float(jax.nn.softplus(blocks["sigma"]))
-
-        if self.family == "lognormal":
-            mean = np.exp(eta + 0.5 * sigma ** 2)
-        elif self.family == "weibull":
-            mean = np.exp(eta) * math.gamma(1.0 + sigma)
-        else:
-            if sigma < 1.0:
-                mean = np.exp(eta) * (math.pi * sigma / math.sin(math.pi * sigma))
-            else:
-                mean = np.exp(eta)
-
-        return pd.Series(mean, index=df.index, name="mean_survival")
+        """Mean survival time for new data, averaged over random coefficients."""
+        return pd.Series(self._predict_with(df, "predict_mean"),
+                         index=df.index, name="mean_survival")
 
     def simulate_draw(self, n_draws: int = 500, seed: int = 0) -> pd.DataFrame:
         """
@@ -1105,7 +1071,7 @@ class AFTFitter:
             s0, s1 = idx["ind_mean"]
             means  = params[s0:s1]
             sd_s0, sd_s1 = idx["ind_sd"]
-            sds    = np.abs(params[sd_s0:sd_s1])
+            sds    = np.exp(params[sd_s0:sd_s1])      # stored as logs
             for nm, mu, sd in zip(spec.random_ind_names, means, sds):
                 rows[nm] = rng.normal(mu, sd, n_draws)
 
@@ -1120,7 +1086,7 @@ class AFTFitter:
             for r in range(K):
                 for c in range(r + 1):
                     L[r, c] = chol_v[i]; i += 1
-            L[np.diag_indices(K)] = np.abs(np.diag(L))
+            L[np.diag_indices(K)] = np.exp(np.diag(L))
             Sigma  = L @ L.T
             draws  = rng.multivariate_normal(means, Sigma, n_draws)
             for j, nm in enumerate(spec.random_cor_names):

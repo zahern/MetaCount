@@ -12,9 +12,14 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+try:
+    from .random_distributions import canonical_distribution, coefficient_moments
+except ImportError:
+    from random_distributions import canonical_distribution, coefficient_moments
+
 LOG_SCALE_DISTS = {"lognormal", "neglognormal"}
-SOFTPLUS_SIGMA_MODELS = {"lognormal", "gaussian", "tobit"}
-SIGMA_MODELS = SOFTPLUS_SIGMA_MODELS | {"weibull", "loglogistic", "weibull_ph"}
+SIGMA_MODELS = {"lognormal", "gaussian", "tobit",
+                "weibull", "loglogistic", "weibull_ph"}
 
 WALD = "wald"
 BOUNDARY = "boundary"
@@ -23,6 +28,11 @@ NOT_IDENTIFIED = "not identified"
 
 def _names(spec, attribute):
     return list(getattr(spec, attribute, ()) or ())
+
+
+def _dists(spec, attribute, names):
+    return [canonical_distribution(d)
+            for d in _names(spec, attribute) or ["normal"] * len(names)]
 
 
 def parameter_names(spec) -> list[str]:
@@ -120,8 +130,8 @@ def natural_parameters(theta, spec, index, scaler=None):
     grouped = _names(spec, "grouped_names")
 
     def on_log_scale(attribute, names):
-        dists = _names(spec, attribute) or ["normal"] * len(names)
-        return np.array([d in LOG_SCALE_DISTS for d in dists], dtype=bool)
+        return np.array([d in LOG_SCALE_DISTS
+                         for d in _dists(spec, attribute, names)], dtype=bool)
 
     def convert(names, logs, mean, gamma, omega, loading):
         """(means, log-scale shift, unit) of coefficients, with their helpers."""
@@ -185,9 +195,110 @@ def natural_parameters(theta, spec, index, scaler=None):
     if "dispersion" in index:
         out = out.at[index["dispersion"]].set(
             nb2_dispersion(theta[index["dispersion"]]))
-    if "sigma" in index and spec.model in SOFTPLUS_SIGMA_MODELS:
+    if "sigma" in index:
         out = out.at[index["sigma"]].set(jax.nn.softplus(theta[index["sigma"]]))
     return out
+
+
+def membership_parameters(gamma, columns, scaler=None):
+    """Constant and slopes of one class's membership logit, in raw units."""
+    import jax.numpy as jnp
+
+    pairs = [(scaler or {}).get(c, (0.0, 1.0)) for c in columns]
+    centre = jnp.array([p[0] for p in pairs], dtype=float)
+    slopes = gamma[1:] / jnp.array([p[1] for p in pairs], dtype=float)
+    return jnp.concatenate([(gamma[0] - slopes @ centre)[None], slopes])
+
+
+def class_blocks(spec, index):
+    """``(label, spec, index, slice)`` of each class's part of the vector.
+
+    A model without latent classes is one block labelled ``None``.
+    """
+    from dataclasses import replace
+
+    try:
+        from .main_hpc import build_base_index
+    except ImportError:
+        from main_hpc import build_base_index
+    classes = int(getattr(spec, "latent_classes", 1) or 1)
+    if classes <= 1:
+        return [(None, spec, index, slice(0, int(index["total_params"])))]
+    out, start = [], 0
+    chosen = getattr(spec, "class_fixed_idx", ()) or ()
+    for c, model in enumerate(getattr(spec, "models", (spec.model,) * classes)):
+        own = replace(spec, latent_classes=1, model=model)
+        if c < len(chosen) and len(chosen[c]) < own.Kf:
+            own = replace(own, Kf=len(chosen[c]), fixed_names=tuple(
+                own.fixed_names[i] for i in chosen[c]))
+        own_index = build_base_index(own, model=model)
+        stop = start + int(own_index["total_params"])
+        out.append((f"Class {c + 1}", own, own_index, slice(start, stop)))
+        start = stop
+    return out
+
+
+def membership_columns(spec):
+    """Membership variables of each class after the first."""
+    classes = int(getattr(spec, "latent_classes", 1) or 1)
+    names = _names(spec, "membership_names")
+    width = int(getattr(spec, "K_membership", 0) or 0)
+    if len(names) != width:
+        names = [f"mem{j}" for j in range(width)]
+    chosen = getattr(spec, "class_membership_idx", ()) or ()
+    if len(chosen) != classes - 1 or not names:
+        return [names] * (classes - 1)
+    return [[names[j] for j in own] for own in chosen]
+
+
+def all_parameter_names(spec, index) -> list[str]:
+    """Names of the whole vector, latent classes and membership included."""
+    names = []
+    for label, own, _, _ in class_blocks(spec, index):
+        names += [n if label is None else f"{n} [{label}]"
+                  for n in parameter_names(own)]
+    if getattr(spec, "latent_classes", 1) > 1:
+        for c, columns in enumerate(membership_columns(spec), start=2):
+            names += [f"membership({n}) [Class {c}]" for n in ["const", *columns]]
+    return names
+
+
+def is_log_ratio(names, spec):
+    """True where ``exp(estimate)`` is the ratio for a one-unit change.
+
+    Not so for scales, membership logits, or the location of a random
+    coefficient that is itself transformed or truncated.
+    """
+    symmetric = {"normal", "triangular", "uniform"}
+    location = {}
+    for prefix, term in (("mean", "random_ind"), ("cor_mean", "random_cor"),
+                         ("group_mean", "grouped")):
+        own = _names(spec, f"{term}_names")
+        for name, dist in zip(own, _dists(spec, f"{term}_dists", own)):
+            location[f"{prefix}({name})"] = dist in symmetric
+    scales = ("chol(", "hetro_var(", "membership(")
+    out = []
+    for name in (str(n).split(" [Class")[0] for n in names):
+        out.append(location.get(
+            name, not (is_boundary(name) or name.startswith(scales))))
+    return np.array(out, dtype=bool)
+
+
+def all_natural_parameters(theta, spec, index, scaler=None):
+    """:func:`natural_parameters` for a vector that may have latent classes."""
+    import jax.numpy as jnp
+
+    theta = jnp.asarray(theta, dtype=float)
+    blocks = class_blocks(spec, index)
+    out = [natural_parameters(theta[where], own, own_index, scaler)
+           for _, own, own_index, where in blocks]
+    start = blocks[-1][3].stop
+    if getattr(spec, "latent_classes", 1) > 1:
+        for columns in membership_columns(spec):
+            stop = start + 1 + len(columns)
+            out.append(membership_parameters(theta[start:stop], columns, scaler))
+            start = stop
+    return jnp.concatenate(out)
 
 
 def _helper_averages(data, spec):
@@ -208,8 +319,9 @@ def random_effect_quantities(theta, spec, index, scaler=None, averages=None):
     """Mean, SD and correlation of the random coefficients themselves.
 
     Evaluated at average helper values and in raw units.  For a bounded
-    distribution the fitted scale is a half-width, and for a lognormal one it
-    is the SD of the log, so neither is the SD of the coefficient.
+    distribution the fitted scale is a half-width, for a lognormal one it is
+    the SD of the log, and for a truncated normal that of the normal before
+    truncation, so none of them is the SD of the coefficient.
     Correlations are those of the underlying normal draws.
     """
     import jax.numpy as jnp
@@ -239,20 +351,15 @@ def random_effect_quantities(theta, spec, index, scaler=None, averages=None):
         logs = np.array([d in LOG_SCALE_DISTS for d in dists], dtype=bool)
         location = location + mean_shift / jnp.where(logs, 1.0, s)
         scale = scale * jnp.exp(log_shift)
-        divisor = np.array([{"triangular": np.sqrt(6.0),
-                             "uniform": np.sqrt(3.0)}.get(d, 1.0) for d in dists])
-        sign = np.array([-1.0 if d == "neglognormal" else 1.0 for d in dists])
-        safe = jnp.where(logs, scale, 1.0)
-        log_mean = jnp.exp(jnp.where(logs, location, 0.0) + 0.5 * safe ** 2)
-        mean = jnp.where(logs, sign * log_mean, location)
-        sd = jnp.where(logs, log_mean * jnp.sqrt(jnp.expm1(safe ** 2)),
-                       scale / divisor)
-        return mean, sd
+        pairs = [coefficient_moments(d, location[i], scale[i], xp=jnp)
+                 for i, d in enumerate(dists)]
+        return (jnp.array([p[0] for p in pairs]),
+                jnp.array([p[1] for p in pairs]))
 
     names, kinds, values = [], [], []
     if k:
-        dists = ((_names(spec, "random_cor_dists") or ["normal"] * len(cor))
-                 + (_names(spec, "random_ind_dists") or ["normal"] * len(ind)))
+        dists = (_dists(spec, "random_cor_dists", cor)
+                 + _dists(spec, "random_ind_dists", ind))
         location, scale = [], []
         lower = None
         if cor:
@@ -280,7 +387,7 @@ def random_effect_quantities(theta, spec, index, scaler=None, averages=None):
             kinds += [""] * len(rows)
             values.append((covariance / jnp.outer(root, root))[rows, cols])
     if grouped:
-        dists = _names(spec, "grouped_dists") or ["normal"] * len(grouped)
+        dists = _dists(spec, "grouped_dists", grouped)
         mean, sd = moments(grouped, dists, block("group_mean"), block("group_sd"),
                            shift("hetro_group", zbar, len(grouped)),
                            jnp.zeros(len(grouped)))

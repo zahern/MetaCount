@@ -38,7 +38,8 @@ Notation
               parameter (``gamma_var`` blocks).
 ``v``         base simulation draws, standard normal, shape (N, K, R).
 ``T``         distribution transform per coefficient: normal, lognormal,
-               triangular, uniform, neglognormal (codes mirror ``DIST_MAP`` in main_hpc).
+               triangular, uniform, neglognormal, truncated_normal (see
+              ``random_distributions``).
 """
 
 from __future__ import annotations
@@ -48,7 +49,13 @@ from typing import Sequence
 
 import numpy as np
 
-DIST_CODES = {"normal": 0, "lognormal": 1, "triangular": 2, "uniform": 3, "neglognormal": 4}
+try:
+    from .random_distributions import (
+        DIST_CODES, canonical_distribution, coefficient_draws, triangular_inv_cdf)
+except ImportError:
+    from random_distributions import (
+        DIST_CODES, canonical_distribution, coefficient_draws, triangular_inv_cdf)
+
 CODE_DISTS = {v: k for k, v in DIST_CODES.items()}
 
 STRUCTURAL_EQUATION_LATEX = (
@@ -121,21 +128,7 @@ def rp_local_logsd(
     return ls
 
 
-def _norm_cdf(x: np.ndarray) -> np.ndarray:
-    from math import erf
-
-    _erf = np.vectorize(erf)
-    return 0.5 * (1.0 + _erf(x / np.sqrt(2.0)))
-
-
-def _triangular_inv_cdf(u: np.ndarray) -> np.ndarray:
-    """Inverse CDF of the symmetric triangular distribution on [-1, 1]."""
-    u = np.clip(np.asarray(u, dtype=float), 1e-12, 1.0 - 1e-12)
-    return np.where(
-        u < 0.5,
-        -1.0 + np.sqrt(2.0 * u),
-        1.0 - np.sqrt(2.0 * (1.0 - u)),
-    )
+_triangular_inv_cdf = triangular_inv_cdf
 
 
 def rp_draws_independent(
@@ -164,25 +157,9 @@ def rp_draws_independent(
     else:
         sc = logsd[:, :, None]
     sc = np.log1p(np.exp(sc)) if softplus else np.exp(sc)
-    codes = [DIST_CODES[str(d).lower()] for d in dists]
     out = np.empty_like(v)
-    for k, code in enumerate(codes):
-        m = mean[:, k, :]
-        s = sc[:, k, :]
-        z = v[:, k, :]
-        if code == 1:  # lognormal
-            out[:, k, :] = np.exp(m + s * z)
-        elif code == 4:  # neglognormal (strictly negative site effects)
-            # b[n,k,r] = -exp(mu + s * z), s = exp(logsd)
-            out[:, k, :] = -np.exp(m + s * z)
-        elif code == 2:  # triangular
-            u = _norm_cdf(z)
-            out[:, k, :] = m + s * _triangular_inv_cdf(u)
-        elif code == 3:  # uniform
-            u = _norm_cdf(z)
-            out[:, k, :] = m + s * (2.0 * u - 1.0)
-        else:  # normal
-            out[:, k, :] = m + s * z
+    for k, dist in enumerate(dists):
+        out[:, k, :] = coefficient_draws(dist, mean[:, k, :], sc[:, k, :], v[:, k, :])
     return out
 
 
@@ -219,32 +196,15 @@ def _correlated_transform(mu, zcorr, marginal_scale, dists):
     """Transform correlated normal draws without double-scaling.
 
     The correlated normal already carries the Cholesky scale.  Normal and
-    lognormal branches therefore use it directly; the bounded
-    triangular/uniform branches standardise by the marginal SD so their
-    support is ``mu +/- marginal_scale``, matching the independent path.
+    lognormal branches therefore use it directly; the bounded and truncated
+    ones standardise by the marginal SD so that, for example, a uniform has
+    support ``mu +/- marginal_scale``, matching the independent path.
     """
-    import numpy as _np
-    N, K, R = zcorr.shape
-    scale = _np.asarray(marginal_scale, dtype=float).reshape(1, K, 1)
-    codes = [DIST_CODES[str(d).lower()] for d in dists]
-    out = _np.empty_like(zcorr)
-    for k, code in enumerate(codes):
-        m = mu[:, k, :]
-        z = zcorr[:, k, :]
-        s = scale[:, k, :]
-        z_std = z / _np.clip(s, 1e-12, None)
-        u = _norm_cdf(z_std)
-        if code == 1:
-            out[:, k, :] = _np.exp(m + z)
-        elif code == 4:  # neglognormal (strictly negative)
-            out[:, k, :] = -_np.exp(m + z)
-        elif code == 2:
-            out[:, k, :] = m + s * _triangular_inv_cdf(u)
-        elif code == 3:
-            out[:, k, :] = m + s * (2.0 * u - 1.0)
-        else:
-            out[:, k, :] = m + z
-    return out
+    K = zcorr.shape[1]
+    scale = np.clip(np.asarray(marginal_scale, dtype=float).reshape(K), 1e-12, None)
+    return np.stack([coefficient_draws(dist, mu[:, k, :], scale[k],
+                                       zcorr[:, k, :] / scale[k])
+                     for k, dist in enumerate(dists)], axis=1)
 
 
 # ---------------------------------------------------------------------------
@@ -309,11 +269,8 @@ class RPStructuralSpec:
             if not base:
                 raise ValueError(f"Empty variable name in {v!r}")
         dists = [v.split(":")[1] for v in self.random_vars if ":" in v]
-        bad = [d for d in dists if d.lower() not in DIST_CODES]
-        if bad:
-            raise ValueError(f"Unknown distributions {bad}; use {sorted(DIST_CODES)}")
-        if self.default_dist.lower() not in DIST_CODES:
-            raise ValueError(f"Unknown default_dist {self.default_dist!r}")
+        for dist in dists + [self.default_dist]:
+            canonical_distribution(dist)
 
     @property
     def n_random(self) -> int:

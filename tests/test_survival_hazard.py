@@ -127,7 +127,7 @@ def test_ph_recovers_simulated_parameters():
     fit = AFTFitter(family="weibull_ph", n_draws=1).fit(df, "dur", "evt", ["x1", "x2"])
     est = fit.summary_.loc[["x1", "x2"], "coef"].to_numpy()
     assert est == pytest.approx(beta_true, abs=0.12)
-    k_hat = float(np.log1p(np.exp(fit.summary_.loc["sigma", "coef"])))
+    k_hat = float(fit.summary_.loc["sigma", "coef"])
     assert k_hat == pytest.approx(shape_true, abs=0.15)
 
 
@@ -142,8 +142,8 @@ def test_ph_and_aft_are_consistent_reparameterisations():
     df, _, _, _ = _simulate()
     ph = AFTFitter(family="weibull_ph", n_draws=1).fit(df, "dur", "evt", ["x1", "x2"])
     aft = AFTFitter(family="weibull", n_draws=1).fit(df, "dur", "evt", ["x1", "x2"])
-    sigma = float(np.log1p(np.exp(aft.summary_.loc["sigma", "coef"])))
-    k_ph = float(np.log1p(np.exp(ph.summary_.loc["sigma", "coef"])))
+    sigma = float(aft.summary_.loc["sigma", "coef"])
+    k_ph = float(ph.summary_.loc["sigma", "coef"])
     assert k_ph == pytest.approx(1.0 / sigma, abs=5e-3)
     b_aft = aft.summary_.loc[["x1", "x2"], "coef"].to_numpy()
     b_ph = ph.summary_.loc[["x1", "x2"], "coef"].to_numpy()

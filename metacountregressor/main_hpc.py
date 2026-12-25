@@ -109,13 +109,27 @@ def _maybe_clear_jax_caches():
         gc.collect()
         _speccache_counter = 0
 
-DIST_MAP = {
-    "normal": 0,
-    "lognormal": 1,
-    "triangular": 2,
-    'uniform':3,
-    'neglognormal': 4,
-}
+try:
+    from .random_distributions import (
+        DIST_CODES as DIST_MAP, TRUNCATED_NORMAL, canonical_distribution,
+        split_term, truncated_normal)
+except ImportError:
+    from random_distributions import (
+        DIST_CODES as DIST_MAP, TRUNCATED_NORMAL, canonical_distribution,
+        split_term, truncated_normal)
+
+
+def _dist_codes(names):
+    """Distribution codes as a constant, so only the ones in use are traced."""
+    return np.array([DIST_MAP[canonical_distribution(d)] for d in names], dtype=int)
+
+
+def _uses_truncated_normal(dist_codes):
+    try:
+        return bool(np.any(np.asarray(dist_codes) == TRUNCATED_NORMAL))
+    except jax.errors.TracerArrayConversionError:
+        return True
+
 
 def lognormal_loglik(y, eta, sigma):
 
@@ -740,7 +754,19 @@ def _transform_correlated_draws(z_corr, mean, scale, dist_codes):
         axis=-1,
     )
     selector = jax.nn.one_hot(dist_codes, 5)[None, :, None, :]
-    return jnp.sum(betas * selector, axis=-1)
+    beta = jnp.sum(betas * selector, axis=-1)
+    if _uses_truncated_normal(dist_codes):
+        beta = _with_truncated_normal(beta, mean, scale, z_std, dist_codes)
+    return beta
+
+
+def _with_truncated_normal(beta, mean, scale, z, dist_codes):
+    """Fill in the truncated-normal coefficients (code 5) of ``beta``."""
+    chosen = (jnp.asarray(dist_codes) == TRUNCATED_NORMAL)[None, :, None]
+    # Harmless values elsewhere keep the unused gradients finite.
+    draws = truncated_normal(jnp.where(chosen, mean, 0.0),
+                             jnp.where(chosen, scale, 1.0), z, xp=jnp)
+    return jnp.where(chosen, draws, beta)
 
 
 def random_correlated(mean, chol_params, draws, K, dist_codes,
@@ -913,7 +939,7 @@ def build_eta(params, data, spec: ModelSpec):
             chol,
             data["draws_cor"],
             spec.Kr_cor,
-            jnp.array([DIST_MAP[d] for d in spec.random_cor_dists]),
+            _dist_codes(spec.random_cor_dists),
             row_log_scale=row_log_scale,
         )
 
@@ -946,7 +972,7 @@ def build_eta(params, data, spec: ModelSpec):
             mean_ind,
             sd_ind,
             data["draws_ind"],
-            jnp.array([DIST_MAP[d] for d in spec.random_ind_dists])
+            _dist_codes(spec.random_ind_dists)
         )
 
         eta += jnp.einsum("npk,nkr->npr", data["Xr_ind"], beta_ind)
@@ -985,7 +1011,7 @@ def build_eta(params, data, spec: ModelSpec):
             data["draws_g"],
             mean_g,
             sd_g,
-            jnp.array([DIST_MAP[d] for d in spec.grouped_dists])
+            _dist_codes(spec.grouped_dists)
         )
 
         beta_g = beta_g_all[data["group_ids"]]
@@ -1029,6 +1055,7 @@ def transform_draws(draws, mean, scale, dist_codes):
         2 = triangular
         3 = uniform
         4 = neglognormal (strictly negative site effects)
+        5 = normal truncated to positive values
     """
 
     scale = _positive_scale(scale)
@@ -1073,6 +1100,8 @@ def transform_draws(draws, mean, scale, dist_codes):
     selector = selector[None, :, None, :]  # (1,K,1,5)
 
     beta = jnp.sum(betas * selector, axis=-1)
+    if _uses_truncated_normal(dist_codes):
+        beta = _with_truncated_normal(beta, mean, scale, z, dist_codes)
 
     return beta  # (N,K,R)
 
@@ -1086,58 +1115,76 @@ def transform_draws(draws, mean, scale, dist_codes):
 
 @partial(jax.jit, static_argnames=("spec", "indivi"))
 def mixed_model_loglik(params, data, spec: ModelSpec, indivi = False):
-    
-    # ==========================================================
-    # ✅ LATENT CLASS WRAPPER (NEW)
-    # ==========================================================
+
     if spec.latent_classes > 1:
+        # Classes are mixed within each group draw, which they share.
+        ll = jsp.special.logsumexp(_class_logliks(params, data, spec), axis=1)
+        return _site_marginal(ll) if indivi else -_total_loglik(ll, data, spec)
 
-        C = spec.latent_classes
-        base_spec = replace(spec, latent_classes=1)
+    ll = _loglik_by_group_draw(params, data, spec, _site_loglik)
+    vpen = _variance_penalty_total(params, spec)
+    if indivi:
+        return _site_marginal(ll) - vpen / max(int(data["y"].shape[0]), 1)
+    return -_total_loglik(ll, data, spec) + vpen
 
-        # Build base index once
-        base_index = build_param_index(base_spec)
-        K_base = base_index["total_params"]
 
-        # Split parameters
-        theta_all = params[:C * K_base].reshape(C, K_base)
-        logits = params[C * K_base:]
+@partial(jax.jit, static_argnames=("spec",))
+def _class_logliks(params, data, spec):
+    """``log pi_c + log L_i`` for each site, class and group draw: (N, C, D)."""
+    C = spec.latent_classes
+    base_spec = replace(spec, latent_classes=1)
+    K_base = build_param_index(base_spec)["total_params"]
+    log_pi = jax.nn.log_softmax(
+        jnp.concatenate([jnp.zeros(1), params[C * K_base:]]))
+    return jnp.stack([
+        _penalised_by_group_draw(params[c * K_base:(c + 1) * K_base], data,
+                                 base_spec) + log_pi[c]
+        for c in range(C)], axis=1)
 
-        logits_full = jnp.concatenate([jnp.array([0.0]), logits])
-        pi = jax.nn.softmax(logits_full)
 
-        ll_classes = []
+@partial(jax.jit, static_argnames=("spec",))
+def _penalised_by_group_draw(params, data, spec):
+    """``_loglik_by_group_draw`` with the variance penalty spread over sites."""
+    return (_loglik_by_group_draw(params, data, spec, _site_loglik)
+            - _variance_penalty_total(params, spec)
+            / max(int(data["y"].shape[0]), 1))
 
-        for c in range(C):
 
-            ll_c = mixed_model_loglik(
-                theta_all[c],
-                data,
-                base_spec,
-                indivi = True
-            )                                               # (N,) log-likelihoods (negative)
+def _variance_penalty_total(params, spec):
+    # ── Two-sided variance-scale barrier ──────────────────────────
+    # Applies ModelSpec.variance_reg / variance_floor / variance_cap here:
+    # previously declared but never used on the single-class path, leaving
+    # raw dispersion/SD params unbounded so sparse-data fits could drift
+    # alpha → +inf while fixed effects compensated to absurd values.
+    # The barrier is exactly 0 inside [floor, cap], so sane fits are
+    # bit-identical; only degenerate drift is pushed back.
+    vr = float(getattr(spec, "variance_reg", 0.0) or 0.0)
+    if vr <= 0.0:
+        return 0.0
+    floor = float(getattr(spec, "variance_floor", 1e-3) or 1e-3)
+    cap = float(getattr(spec, "variance_cap", 50.0) or 50.0)
+    return vr * _variance_barrier(unpack_params(params, spec), spec, floor, cap)
 
-            ll_classes.append(ll_c + jnp.log(pi[c]))
 
-        ll_stack = jnp.stack(ll_classes, axis = 1)
-        ll_ind = jsp.special.logsumexp(ll_stack, axis=1)
+def _loglik_by_group_draw(params, data, spec, site_loglik):
+    """Single-class log-likelihood of each site given each group draw: (N, D).
 
-        if indivi:
-            return ll_ind
+    Everything a site has to itself (its years and its own random
+    coefficients) is already integrated out.  What remains is shared by the
+    group, so sites may only be combined draw by draw; see ``_total_loglik``.
+    Without grouped coefficients there is nothing to share and D = 1.
 
-        return -jnp.sum(ll_ind)
-
-        #return -jsp.special.logsumexp(ll_stack)
+    ``site_loglik(eta, data, spec, blocks)`` maps (N, P, D) linear predictors
+    to (N, D) log-likelihoods; ``main_hpc_lc_patch`` passes its own.
+    """
+    if spec.Kg > 0 and (spec.Kr_ind > 0 or spec.Kr_cor > 0):
+        return _nested_loglik_by_group_draw(params, data, spec, site_loglik)
 
     blocks = unpack_params(params, spec)
-
-    eta = build_eta(params, data, spec)
-
-    # Clip for numerical stability.
-    # Count/log-normal models work in log-scale so ±25 prevents exp overflow.
-    # Linear-predictor models (gaussian, tobit) work in data scale — use a
-    # wider clip that still prevents NaN but doesn't strangle their gradients.
-    if spec.model in {"gaussian", "tobit"}:
+    eta    = build_eta(params, data, spec)
+    # Linear-predictor models work in data scale — wider clip to preserve gradients.
+    # Survival AFT families also use log(t) scale so their etas are unbounded.
+    if spec.model in {"gaussian", "tobit", "weibull", "loglogistic"}:
         eta = jnp.clip(eta, -500.0, 500.0)
     else:
         eta = jnp.clip(eta, -25.0, 25.0)
@@ -1145,14 +1192,48 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi = False):
     if eta.ndim == 2:
         eta = eta[..., None]
 
+    ll = site_loglik(eta, data, spec, blocks)
+    return ll if spec.Kg > 0 else _site_marginal(ll)[:, None]
+
+
+def _site_marginal(ll):
+    """Average (N, D) likelihoods over draws: each site on its own, (N,)."""
+    return jsp.special.logsumexp(ll, axis=-1) - jnp.log(ll.shape[-1])
+
+
+def _total_loglik(ll, data, spec):
+    """Log-likelihood of the data from ``_loglik_by_group_draw`` values."""
+    if spec.Kg > 0:
+        return jnp.sum(_joint_group_loglik(ll, data))
+    return jnp.sum(ll)
+
+
+def _class_weights(log_joint, data, spec, temperature=1.0):
+    """E-step weights (N, C, D) from ``log pi + log L`` of the same shape.
+
+    The weight of class c and group draw r for site i is
+
+        P(u_j = u_jr | all sites in the group) * P(class c | site i, u_jr)
+
+    and sums to one over c and r.  Without grouped coefficients D = 1 and it is
+    the usual posterior class probability.  ``temperature`` softens the class
+    part only.
+    """
+    log_class = jax.nn.log_softmax(log_joint / temperature, axis=1)
+    if spec.Kg == 0:
+        return jnp.exp(log_class)
+    site = jsp.special.logsumexp(log_joint, axis=1)                 # (N, D)
+    group = jax.ops.segment_sum(site, data["group_ids"],
+                                num_segments=data["draws_g"].shape[0])
+    log_draw = jax.nn.log_softmax(group, axis=-1)[data["group_ids"]]
+    return jnp.exp(log_class + log_draw[:, None, :])
+
+
+def _site_loglik(eta, data, spec, blocks):
+    """Log-likelihood of each site at every draw in ``eta``: (N, P, D) -> (N, D)."""
     y = ensure_3d(data["y"])
     mask = ensure_3d(data["mask"])
 
-    R = eta.shape[-1]
-
-    # =========================
-    # Likelihood
-    # =========================
     # =========================
     # BASE COUNT LIKELIHOOD
     # =========================
@@ -1225,38 +1306,51 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi = False):
     else:
         ll = ll_count
 
-    ll = ll * mask
-    ll_panel = jnp.sum(ll, axis=1)
+    return jnp.sum(ll * mask, axis=1)
 
-    # ✅ Log-sum-exp simulation averaging
-    if spec.Kg > 0 and spec.Kr_ind == 0 and spec.Kr_cor == 0 and not indivi:
-        ll_ind = _joint_group_loglik(ll_panel, data)
-    elif R > 1:
-        ll_ind = jsp.special.logsumexp(ll_panel, axis=-1) - jnp.log(R)
-    else:
-        ll_ind = ll_panel.squeeze(-1)
 
-    # ── Two-sided variance-scale barrier ──────────────────────────
-    # Applies ModelSpec.variance_reg / variance_floor / variance_cap here:
-    # previously declared but never used on the single-class path, leaving
-    # raw dispersion/SD params unbounded so sparse-data fits could drift
-    # alpha → +inf while fixed effects compensated to absurd values.
-    # The barrier is exactly 0 inside [floor, cap], so sane fits are
-    # bit-identical; only degenerate drift is pushed back.
-    vr = float(getattr(spec, "variance_reg", 0.0) or 0.0)
-    if vr > 0.0:
-        floor = float(getattr(spec, "variance_floor", 1e-3) or 1e-3)
-        cap = float(getattr(spec, "variance_cap", 50.0) or 50.0)
-        vpen = vr * _variance_barrier(blocks, spec, floor, cap)
-        if indivi:
-            n_obs = int(data["y"].shape[0])
-            return ll_ind - vpen / max(n_obs, 1)
-        return -jnp.sum(ll_ind) + vpen
+_NESTED_INNER_DRAWS = 64
 
-    if indivi:
-        return ll_ind
-    return -jnp.sum(ll_ind)
 
+def _nested_loglik_by_group_draw(params, data, spec, site_loglik):
+    """Site log-likelihood at each group draw, with the site effects integrated.
+
+        L_j = (1/R) sum_r prod_{i in j} (1/S) sum_s f_i(u_jr, v_is)
+
+    Returns log (1/S) sum_s f_i(u_jr, v_is) as (N, R).
+
+    One joint draw (u_jr, v_ir) per site is unbiased for L_j, but the variance
+    of the product grows exponentially with the number of sites, so log L_j is
+    far too low and falls as the site SD rises: the fit shrinks real random
+    SDs towards zero. Averaging over r per site instead gives every site its
+    own group effect, which is a different model.
+    """
+    blocks = unpack_params(params, spec)
+    # Split the predictor into a part that varies with the group draws and one
+    # that varies with the site draws. Zeroing a design block removes only its
+    # own coefficients, so mixing distributions, correlation and heterogeneity
+    # terms are handled by build_eta as usual.
+    no_site = {**data, "Xr_ind": jnp.zeros_like(data["Xr_ind"]),
+               "Xr_cor": jnp.zeros_like(data["Xr_cor"])}
+    no_group = {**data, "Xg": jnp.zeros_like(data["Xg"])}
+    neither = {**no_site, "Xg": no_group["Xg"]}
+    eta_group = ensure_3d(build_eta(params, no_site, spec))       # (N,P,R)
+    eta_site = (ensure_3d(build_eta(params, no_group, spec))
+                - ensure_3d(build_eta(params, neither, spec)))    # (N,P,R)
+    R = eta_group.shape[-1]
+    S = min(eta_site.shape[-1], _NESTED_INNER_DRAWS)
+    eta_site = eta_site[..., :S]
+    clip = 500.0 if spec.model in {"gaussian", "tobit", "weibull",
+                                   "loglogistic"} else 25.0
+
+    def _per_outer(r):
+        # One group draw at a time, checkpointed: memory is O(N*P*S), not
+        # O(N*P*R*S).
+        eta = jnp.clip(eta_group[..., r][..., None] + eta_site, -clip, clip)
+        ll_site = site_loglik(eta, data, spec, blocks)            # (N,S)
+        return jsp.special.logsumexp(ll_site, axis=-1) - jnp.log(S)
+
+    return jax.lax.map(jax.checkpoint(_per_outer), jnp.arange(R)).T
 
 
 @partial(jax.jit, static_argnames=("spec",))
@@ -1432,9 +1526,9 @@ def parse_manual_spec(manual_spec):
     hetro_var_cols = [term.split(":")[0].strip() for term in hetro_var_terms]
     gse_cols = list(manual_spec.get("gse_cols", []))
     gse_scores = manual_spec.get("gse_scores", None)
-    random_ind_dists = [term.split(":")[1] for term in rdm_terms]
-    random_cor_dists = [term.split(":")[1] for term in rdm_cor_terms]
-    grouped_dists = [term.split(":")[1] for term in grouped_terms]
+    random_ind_dists = [split_term(term)[1] for term in rdm_terms]
+    random_cor_dists = [split_term(term)[1] for term in rdm_cor_terms]
+    grouped_dists = [split_term(term)[1] for term in grouped_terms]
     zi_cols = manual_spec.get("zi_terms", [])
 
     return fixed_cols, random_ind, random_cor, grouped_cols, hetro_cols, hetro_var_cols, gse_cols, gse_scores, random_ind_dists, random_cor_dists, grouped_dists, zi_cols
@@ -2188,8 +2282,7 @@ def _prediction_has_one_sided_mixing(spec):
         + list(getattr(spec, "grouped_dists", ()) or ())
     )
     return any(
-        str(distribution).lower()
-        in {"lognormal", "neglognormal", "negative_lognormal"}
+        canonical_distribution(distribution) in {"lognormal", "neglognormal"}
         for distribution in distributions
     )
 
@@ -2222,13 +2315,11 @@ def _prediction_unstable_mean_terms(spec, data):
         ):
             if k >= values.shape[-1]:
                 break
-            distribution = str(distribution).lower()
+            distribution = canonical_distribution(distribution)
             column = values[..., k]
             if distribution == "lognormal" and np.any(column > 0):
                 problems.append((kind, name, distribution))
-            elif distribution in {"neglognormal", "negative_lognormal"} and np.any(
-                column < 0
-            ):
+            elif distribution == "neglognormal" and np.any(column < 0):
                 problems.append((kind, name, distribution))
 
     _check(
@@ -6451,13 +6542,14 @@ class StructureEvaluator:
 
 def generate_draws(dist_name, shape):
 
+    dist_name = canonical_distribution(dist_name)
     if dist_name == "normal":
         return np.random.normal(size=shape)
 
     elif dist_name == "lognormal":
         return np.random.lognormal(mean=0, sigma=1, size=shape)
 
-    elif dist_name == "negative_lognormal":
+    elif dist_name == "neglognormal":
         return -np.random.lognormal(mean=0, sigma=1, size=shape)
 
     elif dist_name == "triangular":
@@ -6466,8 +6558,7 @@ def generate_draws(dist_name, shape):
     elif dist_name == "uniform":
         return np.random.uniform(-1, 1, size=shape)
 
-    else:
-        raise ValueError("Unknown distribution")
+    return truncated_normal(0.0, 1.0, np.random.normal(size=shape))
 
 def unpack_params(params, spec: ModelSpec, model=None):
 
@@ -6786,19 +6877,12 @@ def populate_allowed_distributions(all_variables,
     if default_dist is None:
         default_dist = ["normal", 'uniform', 'lognormal', 'triangular', 'neglognormal']
 
-    full = {}
-
-    for var in all_variables:
-        if allowed_dist_partial is None:
-            full[var] = default_dist
-        else:    
-        
-            full[var] = allowed_dist_partial.get(
-                var,
-                default_dist
-            )
-
-    return full
+    # An unknown name stops here instead of failing every model that uses it.
+    return {
+        var: [canonical_distribution(d)
+              for d in (allowed_dist_partial or {}).get(var, default_dist)]
+        for var in all_variables
+    }
 
 
 def print_from_nsga_result(nsga_result, evaluator):
@@ -8192,43 +8276,13 @@ def build_master_grid(seeds):
 
 
 def e_step(params, data, spec):
-
-    C = spec.latent_classes
-    base_spec = replace(spec, latent_classes=1)
-
-    base_index = build_base_index(base_spec)
-    K = base_index["total_params"]
-
-    params = np.asarray(params)
-
-    theta_all = params[:C*K].reshape(C, K)
-
-    logits = params[C*K:]
+    """Posterior class probabilities of each site (N, C), and class shares."""
+    params = jnp.asarray(params)
+    w = _class_weights(_class_logliks(params, data, spec), data, spec)
+    logits = np.asarray(params[-(spec.latent_classes - 1):])
     logits_full = np.concatenate(([0.0], logits))
     pi = np.exp(logits_full - np.max(logits_full))
-    pi /= pi.sum()
-
-    N = data["N_ids"]
-
-    logL = np.zeros((N, C))
-
-    for c in range(C):
-
-        logL[:, c] = mixed_model_loglik_individual(
-            theta_all[c],
-            data,
-            base_spec
-        )
-
-    # log posterior numerator
-    log_num = logL + np.log(pi)
-
-    # stabilize
-    max_log = log_num.max(axis=1, keepdims=True)
-    w = np.exp(log_num - max_log)
-    w /= w.sum(axis=1, keepdims=True)
-
-    return w, pi
+    return np.asarray(w.sum(axis=2)), pi / pi.sum()
 
 def weighted_objective(theta, data, spec, weights):
 
@@ -8256,14 +8310,6 @@ def fit_em(init_params, data, spec, max_iter=100, tol=1e-6, verbose=True):
     K_base = base_index["total_params"]
 
     params = np.array(init_params)
-    test_ll = _call_loglik(
-    params[:K_base],
-    data,
-    base_spec,
-    indivi=True
-    )
-    
-    N = test_ll.shape[0]
 
     for iteration in range(max_iter):
 
@@ -8274,31 +8320,11 @@ def fit_em(init_params, data, spec, max_iter=100, tol=1e-6, verbose=True):
         # ==========================================================
 
         theta_all = params[:C * K_base].reshape(C, K_base)
-        logits = params[C * K_base:]
 
-        logits_full = np.concatenate(([0.0], logits))
-        pi = np.exp(logits_full - np.max(logits_full))
-        pi /= pi.sum()
-
-        logL = np.zeros((N, C))
-
-        for c in range(C):
-
-            ll_ind = _call_loglik(
-                theta_all[c],
-                data,
-                base_spec,
-                indivi=True
-            )
-
-            logL[:, c] = np.array(ll_ind)
-        #todo bug here, in FIT_EM
-        log_num = logL + np.log(pi)
-
-        # stabilize
-        max_log = log_num.max(axis=1, keepdims=True)
-        w = np.exp(log_num - max_log)
-        w /= w.sum(axis=1, keepdims=True)
+        # Joint weights of class and group draw, (N, C, D)
+        w_draw = np.asarray(_class_weights(
+            _class_logliks(jnp.asarray(params), data, spec), data, spec))
+        w = w_draw.sum(axis=2)
 
         # ==========================================================
         # M-STEP
@@ -8314,16 +8340,11 @@ def fit_em(init_params, data, spec, max_iter=100, tol=1e-6, verbose=True):
 
         for c in range(C):
 
-            weights_c = w[:, c]
+            weights_c = w_draw[:, c]
 
             def weighted_objective(theta_c):
 
-                ll_ind = _call_loglik(
-                    theta_c,
-                    data,
-                    base_spec,
-                    indivi=True
-                )
+                ll_ind = _penalised_by_group_draw(theta_c, data, base_spec)
 
                 return -np.sum(weights_c * np.array(ll_ind))
 
