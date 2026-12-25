@@ -13,10 +13,10 @@ Single-class parameter layout (flat vector, mirrors
     log_alpha? (1 iff NB)]
 
 ``Ktot = Kc + Kr`` (correlated block first, as in JAX shift slicing).
-Hetero shifts are panel-means (mean over P, pads included); the
-correlated Cholesky diagonals carry the global-mean variance shift, as in
-``main_hpc.build_eta``. The correlated path uses the JAX convention
-``transform_draws(z_corr, mean, zeros)`` i.e. fixed scale ``ln 2``.
+Hetero shifts are means over a site's observed years. Variance shifts rescale
+each coefficient of each site, for correlated coefficients the whole Cholesky
+row, as in ``main_hpc.build_eta``. The correlated Cholesky factor is stored in
+units of ``ln 2``: the covariance of the coefficients is ``ln(2)**2 * L L'``.
 
 Deviations from JAX (deliberate, documented):
     * Random-effect scale transforms remain Numba-local, but NB dispersion
@@ -58,7 +58,7 @@ except (ImportError, OSError) as exc:  # pragma: no cover - optional/native guar
 DIST_CODES = {"normal": 0, "lognormal": 1, "triangular": 2, "uniform": 3, "neglognormal": 4}
 CODE_DISTS = {v: k for k, v in DIST_CODES.items()}
 _SQRT2 = math.sqrt(2.0)
-_LN2 = 0.6931471805599453  # softplus(0): correlated-path fixed scale (JAX convention)
+_LN2 = 0.6931471805599453  # unit of the correlated Cholesky factor
 
 
 @njit(cache=True)
@@ -91,6 +91,14 @@ def _sigmoid(value):
 @njit(cache=True)
 def _norm_cdf(z):
     return 0.5 * (1.0 + math.erf(z / _SQRT2))
+
+
+@njit(cache=True)
+def _triangular_inv_cdf(u):
+    """Symmetric triangular distribution on [-1, 1], as in ``main_hpc``."""
+    if u < 0.5:
+        return -1.0 + math.sqrt(2.0 * u)
+    return 1.0 - math.sqrt(2.0 * (1.0 - u))
 
 
 @njit(cache=True)
@@ -171,22 +179,28 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
         inv_alpha = 1.0 / alpha
         log_inv_alpha = math.log(inv_alpha)
 
-    # Correlated-path Cholesky diagonal variance shift (global mean over N).
-    diag_shift = np.empty(Kc, dtype=np.float64)
+    # Marginal SD of each correlated coefficient before heterogeneity.
+    sd_cor = np.empty(Kc, dtype=np.float64)
     for k in range(Kc):
-        s = 0.0
-        for n in range(N):
-            inner = 0.0
-            for j in range(Kv):
-                inner += Xhv_m[n, j] * params[gamma_var_off + j * Ktot + k]
-            s += inner
-        diag_shift[k] = s / N if N > 0 else 0.0
+        row = k * (k + 1) // 2
+        s = math.exp(params[chol_off + row + k]) ** 2
+        for j in range(k):
+            s += params[chol_off + row + j] ** 2
+        sd_cor[k] = math.sqrt(s)
 
     logS = math.log(float(S)) if S > 1 else 0.0
     for n in prange(N):
         fixed = np.empty(P, dtype=np.float64)
         zero = np.zeros(P, dtype=np.float64)
         site = np.empty((P, S), dtype=np.float64)
+        # Variance heterogeneity rescales each correlated coefficient of this
+        # site, exp(omega' w_n); the correlations stay common to all sites.
+        het = np.empty(Kc, dtype=np.float64)
+        for k in range(Kc):
+            s = 0.0
+            for j in range(Kv):
+                s += Xhv_m[n, j] * params[gamma_var_off + j * Ktot + k]
+            het[k] = math.exp(min(max(s, -12.0), 6.0))
         for p in range(P):
             if mask[n, p] == 0.0:
                 continue
@@ -211,19 +225,23 @@ def _rp_ll_ind_core(params, Xf, Xi, Xc, Xg, Xh_m, Xhv_m, Gm, Xzi,
                     for j in range(k + 1):
                         flat = k * (k + 1) // 2 + j
                         if j == k:
-                            z += math.exp(params[chol_off + flat] + diag_shift[k]) * draws_c[n, j, q]
+                            z += math.exp(params[chol_off + flat]) * draws_c[n, j, q]
                         else:
                             z += params[chol_off + flat] * draws_c[n, j, q]
                     code = dist_c[k]
+                    s = _LN2 * het[k]
                     if code == 1:
-                        b = math.exp(m + _LN2 * z)
+                        b = math.exp(m + s * z)
                     elif code == 4:  # neglognormal (strictly negative site effects)
-                        b = -math.exp(m + _LN2 * z)
-                    elif code == 2 or code == 3:
-                        u = _norm_cdf(z)
-                        b = m + _LN2 * (2.0 * u - 1.0)
+                        b = -math.exp(m + s * z)
+                    elif code == 2:
+                        b = m + s * sd_cor[k] * _triangular_inv_cdf(
+                            _norm_cdf(z / sd_cor[k]))
+                    elif code == 3:
+                        b = m + s * sd_cor[k] * (
+                            2.0 * _norm_cdf(z / sd_cor[k]) - 1.0)
                     else:
-                        b = m + _LN2 * z
+                        b = m + s * z
                     eta += Xc[n, p, k] * b
                 for k in range(Kr):
                     kk = Kc + k

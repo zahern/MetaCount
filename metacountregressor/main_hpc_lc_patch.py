@@ -132,6 +132,9 @@ try:
         ensure_3d,
         unpack_params,
         DIST_MAP,
+        _class_weights,
+        _site_marginal,
+        _total_loglik,
     )
 except ImportError:
     import main_hpc as _hpc
@@ -160,6 +163,9 @@ except ImportError:
         ensure_3d,
         unpack_params,
         DIST_MAP,
+        _class_weights,
+        _site_marginal,
+        _total_loglik,
     )
 
 try:
@@ -1196,63 +1202,8 @@ def mixed_model_loglik(params, data, spec: ModelSpec, indivi: bool = False):
 
 @partial(jax.jit, static_argnames=("spec",))
 def _loglik_by_group_draw(params, data, spec):
-    """Single-class log-likelihood of each site given each group draw: (N, D).
-
-    Everything a site has to itself (its years and its own random
-    coefficients) is already integrated out.  What remains is shared by the
-    group, so sites may only be combined draw by draw; see ``_total_loglik``.
-    Without grouped coefficients there is nothing to share and D = 1.
-    """
-    if spec.Kg > 0 and (spec.Kr_ind > 0 or spec.Kr_cor > 0):
-        return _nested_loglik_by_group_draw(params, data, spec)
-
-    blocks = unpack_params(params, spec)
-    eta    = build_eta(params, data, spec)
-    # Linear-predictor models work in data scale — wider clip to preserve gradients.
-    # Survival AFT families also use log(t) scale so their etas are unbounded.
-    if spec.model in {"gaussian", "tobit", "weibull", "loglogistic"}:
-        eta = jnp.clip(eta, -500.0, 500.0)
-    else:
-        eta = jnp.clip(eta, -25.0, 25.0)
-
-    if eta.ndim == 2:
-        eta = eta[..., None]
-
-    ll = _site_loglik(eta, data, spec, blocks)
-    return ll if spec.Kg > 0 else _site_marginal(ll)[:, None]
-
-
-def _site_marginal(ll):
-    """Average (N, D) likelihoods over draws: each site on its own, (N,)."""
-    return jsp.special.logsumexp(ll, axis=-1) - jnp.log(ll.shape[-1])
-
-
-def _total_loglik(ll, data, spec):
-    """Log-likelihood of the data from ``_loglik_by_group_draw`` values."""
-    if spec.Kg > 0:
-        return jnp.sum(_hpc._joint_group_loglik(ll, data))
-    return jnp.sum(ll)
-
-
-def _class_weights(log_joint, data, spec, temperature=1.0):
-    """E-step weights (N, C, D) from ``log pi + log L`` of the same shape.
-
-    The weight of class c and group draw r for site i is
-
-        P(u_j = u_jr | all sites in the group) * P(class c | site i, u_jr)
-
-    and sums to one over c and r.  Without grouped coefficients D = 1 and it is
-    the usual posterior class probability.  ``temperature`` softens the class
-    part only.
-    """
-    log_class = jax.nn.log_softmax(log_joint / temperature, axis=1)
-    if spec.Kg == 0:
-        return jnp.exp(log_class)
-    site = jsp.special.logsumexp(log_joint, axis=1)                 # (N, D)
-    group = jax.ops.segment_sum(site, data["group_ids"],
-                                num_segments=data["draws_g"].shape[0])
-    log_draw = jax.nn.log_softmax(group, axis=-1)[data["group_ids"]]
-    return jnp.exp(log_class + log_draw[:, None, :])
+    """``main_hpc._loglik_by_group_draw`` with this module's site likelihood."""
+    return _hpc._loglik_by_group_draw(params, data, spec, _site_loglik)
 
 
 def _site_loglik(eta, data, spec, blocks):
@@ -1334,50 +1285,6 @@ def _site_loglik(eta, data, spec, blocks):
         ll = ll - (vpen / n_elem)
 
     return jnp.sum(ll * mask, axis=1)
-
-
-_NESTED_INNER_DRAWS = 64
-
-
-def _nested_loglik_by_group_draw(params, data, spec):
-    """Site log-likelihood at each group draw, with the site effects integrated.
-
-        L_j = (1/R) sum_r prod_{i in j} (1/S) sum_s f_i(u_jr, v_is)
-
-    Returns log (1/S) sum_s f_i(u_jr, v_is) as (N, R).
-
-    One joint draw (u_jr, v_ir) per site is unbiased for L_j, but the variance
-    of the product grows exponentially with the number of sites, so log L_j is
-    far too low and falls as the site SD rises: the fit shrinks real random
-    SDs towards zero. Averaging over r per site instead gives every site its
-    own group effect, which is a different model.
-    """
-    blocks = unpack_params(params, spec)
-    # Split the predictor into a part that varies with the group draws and one
-    # that varies with the site draws. Zeroing a design block removes only its
-    # own coefficients, so mixing distributions, correlation and heterogeneity
-    # terms are handled by build_eta as usual.
-    no_site = {**data, "Xr_ind": jnp.zeros_like(data["Xr_ind"]),
-               "Xr_cor": jnp.zeros_like(data["Xr_cor"])}
-    no_group = {**data, "Xg": jnp.zeros_like(data["Xg"])}
-    neither = {**no_site, "Xg": no_group["Xg"]}
-    eta_group = ensure_3d(build_eta(params, no_site, spec))       # (N,P,R)
-    eta_site = (ensure_3d(build_eta(params, no_group, spec))
-                - ensure_3d(build_eta(params, neither, spec)))    # (N,P,R)
-    R = eta_group.shape[-1]
-    S = min(eta_site.shape[-1], _NESTED_INNER_DRAWS)
-    eta_site = eta_site[..., :S]
-    clip = 500.0 if spec.model in {"gaussian", "tobit", "weibull",
-                                   "loglogistic"} else 25.0
-
-    def _per_outer(r):
-        # One group draw at a time, checkpointed: memory is O(N*P*S), not
-        # O(N*P*R*S).
-        eta = jnp.clip(eta_group[..., r][..., None] + eta_site, -clip, clip)
-        ll_site = _site_loglik(eta, data, spec, blocks)           # (N,S)
-        return jsp.special.logsumexp(ll_site, axis=-1) - jnp.log(S)
-
-    return jax.lax.map(jax.checkpoint(_per_outer), jnp.arange(R)).T
 
 
 _hpc.mixed_model_loglik = mixed_model_loglik
