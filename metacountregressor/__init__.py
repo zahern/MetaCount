@@ -180,6 +180,11 @@ __all__ = [
     # Pavement deterioration (clusterwise log-log regression search)
     "PavementCLROptimizer",
     "PavementTemporalComparison",
+    # Joint search over membership, variables and error structure
+    "PavementPanel",
+    "PavementJointSearch",
+    "PavementJointResult",
+    "fit_cluster_structure",
     "log_transform_pavement",
     "fit_cluster_ols",
     "fit_cluster_ar1",
@@ -487,6 +492,10 @@ _EXPORTS = {
     # Pavement deterioration
     "PavementCLROptimizer": ("pavement_clr", "PavementCLROptimizer"),
     "PavementTemporalComparison": ("pavement_clr", "PavementTemporalComparison"),
+    "PavementPanel": ("pavement_joint", "PavementPanel"),
+    "PavementJointSearch": ("pavement_joint", "PavementJointSearch"),
+    "PavementJointResult": ("pavement_joint", "PavementJointResult"),
+    "fit_cluster_structure": ("pavement_joint", "fit_cluster_structure"),
     "log_transform_pavement": ("pavement_clr", "log_transform_pavement"),
     "fit_cluster_ols": ("pavement_clr", "fit_cluster_ols"),
     "fit_cluster_ar1": ("pavement_clr", "fit_cluster_ar1"),
