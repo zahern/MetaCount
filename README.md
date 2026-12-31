@@ -451,6 +451,7 @@ estimators for specialised data structures:
 | `MultivariateCountRegressor` | Several correlated activity counts per person with NB or Poisson marginals and a Gaussian or vine copula | `from metacountregressor import MultivariateCountRegressor` |
 | `PavementCLROptimizer` | Clusterwise log-log pavement deterioration with OLS, AR(1), AR(2), random-walk, or near-unit-root errors | `from metacountregressor import PavementCLROptimizer` |
 | `PavementJointSearch` | Joint search over cluster membership, variables, functional form (`PavementPanel(..., forms=FORMS)`, with `FORMS` from `metacountregressor.pavement_joint`) and error structure, one model per cluster, with standard errors, p-values and an optional rule that every kept term is significant | `from metacountregressor import PavementJointSearch, PavementPanel` |
+| `compare_clusters`, `forecast_future` | Forecasts of a `PavementJointSearch` several inspections ahead, with ranges, and the number of clusters chosen by them against a "no change" benchmark | `from metacountregressor import compare_clusters, forecast_future` |
 | `TemporalRandomParameterRegressor` | Random-parameter models with AR(1), AR(2), random-walk, or random-walk-with-drift dependence | `from metacountregressor import TemporalRandomParameterRegressor` |
 | `RPStructuralSpec` | Random-parameter structural equations for means and variances | `from metacountregressor import RPStructuralSpec` |
 | `BayesianModel` | Rebuild a selected count, CMF, linear, Tobit, or duration structure in PyMC | `from metacountregressor import BayesianModel` |
@@ -458,6 +459,34 @@ estimators for specialised data structures:
 These estimators are documented in their module docstrings and in the worked
 examples. The core search remains the recommended path when you want the
 package to discover the specification.
+
+### Pavement forecasts and the number of clusters
+
+`PavementJointSearch` gives every cluster its own variables, error structure
+(`ols`, `ar1`, `ar2`, `random_walk`, `nur`) and functional form, and compares
+them by BIC. A better BIC does not mean better forecasts, so choose the number
+of clusters on inspections that the search has not seen:
+
+```python
+from metacountregressor import compare_clusters, forecast_future
+
+choice = compare_clusters(
+    df,
+    dict(psi_col="psi", segment_col="sample_id", time_col="age",
+         continuous=["age", "aadt"], categorical=["f_class"]),
+    clusters=(1, 2, 3, 4), hold_back=2, seeds=(0, 1, 2))
+choice.table            # BIC, held-out errors and skill, next to "no change"
+choice.by_step          # the same by inspections ahead
+choice.by_cluster       # ... and by cluster with its error structure
+choice.beats_no_change  # False: do not use the model to forecast
+
+ahead = forecast_future(choice.result, steps=5, gap=1, growth={"aadt": 0.02})
+```
+
+Each cluster feeds its forecast back through its own error structure, with the
+same rule as its one-step prediction. The ranges cover the noise of the fitted
+model, not the uncertainty of its coefficients, of the clusters or of future
+traffic; `inside_range` in the table shows how often they held.
 
 ### Bivariate copula numerical checks
 
