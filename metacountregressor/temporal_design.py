@@ -48,6 +48,8 @@ __all__ = [
     "default_temporal_specs",
     "design",
     "extended_candidates",
+    "no_game_rows",
+    "without_game",
     "temporal_neighbours",
     "validate_temporal_features",
 ]
@@ -76,6 +78,7 @@ HETEROGENEITY_FAMILIES = (
     "grouped",
     "segment_effects",
     "random_coefficients",
+    "segment_event",
 )
 
 
@@ -123,6 +126,12 @@ _SPEC_FAMILIES = (
 
 
 _PHASE_TERMS = (("pre", "pre_game"), ("post", "post_game"))
+
+
+# With days without a game in the data, "no game" is the reference phase and
+# the game itself has its own effect.
+_PHASE_TERMS_WITH_ORDINARY = (
+    ("pre", "pre_game"), ("in", "in_game"), ("post", "post_game"))
 
 
 _DESIGN_COLUMN_FIELDS = (
@@ -178,7 +187,10 @@ class TemporalSpec:
     ``general`` controls clock time, ``calendar`` controls weekday, ``event``
     controls fixture-relative time, ``interaction`` controls a phase/time
     interaction, and ``heterogeneity`` controls how the selected temporal terms
-    enter the count model.
+    enter the count model.  ``heterogeneity="segment_event"`` lets only the
+    event terms (and their interactions) differ between segments; the clock and
+    weekday terms stay common.  It is fitted by Laplace's method (see
+    :mod:`metacountregressor.temporal_segments`), not by simulation.
     """
 
     general: str = "fourier"
@@ -211,6 +223,8 @@ class TemporalSpec:
             )
         if self.interaction == "lanes_clock" and self.general != "fourier":
             raise ValueError("lanes_clock requires general='fourier'")
+        if self.heterogeneity == "segment_event" and self.event == "none":
+            raise ValueError("segment_event requires an event family")
 
     def to_dict(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in _SPEC_FIELDS}
@@ -267,9 +281,12 @@ class TemporalBaseline:
     weekday_reference: int = 0
     road_class_reference: Any = None
     road_class_levels: tuple[Any, ...] = ()
+    # True when the training rows include times without a game effect.
+    ordinary_days: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {"ordinary_days": True} if self.ordinary_days else {}
+        return payload | {
             "hour_reference": int(self.hour_reference),
             "weekday_reference": int(self.weekday_reference),
             "road_class_reference": _json_safe(self.road_class_reference),
@@ -283,12 +300,26 @@ class TemporalBaseline:
             weekday_reference=int(payload.get("weekday_reference", 0)),
             road_class_reference=payload.get("road_class_reference"),
             road_class_levels=tuple(payload.get("road_class_levels", ())),
+            ordinary_days=bool(payload.get("ordinary_days", False)),
         )
 
 
 @dataclass(frozen=True)
 class TemporalDesignConfig:
-    """Column mapping and event-relative threshold for a temporal design."""
+    """Column mapping and event-relative threshold for a temporal design.
+
+    A row without a game has a missing ``relative_hour_col``, or 0 in
+    ``event_col`` when that optional 0/1 column is named; its game effect is
+    zero.  A missing relative hour on a row that ``event_col`` marks as a game
+    is an error.
+
+    ``event_window``: optional ``(first, last)`` hours relative to kick-off.
+    Outside it a game day counts as an ordinary day.  By default a game affects
+    its whole day.
+
+    ``day_col``: optional column that names the day.  It fills the fixture
+    identifier of rows without a game, so that whole days are held out.
+    """
 
     hour_col: str = "hour_of_day"
     weekday_col: str = "weekday"
@@ -298,8 +329,20 @@ class TemporalDesignConfig:
     road_class_col: str = "road_class"
     speed_limit_col: str = "speed_limit"
     post_start_hour: float = 2.0
+    event_col: Optional[str] = None
+    event_window: Optional[tuple[float, float]] = None
+    day_col: Optional[str] = None
 
     def __post_init__(self) -> None:
+        for name in ("event_col", "day_col"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} must be a column name or None")
+        if self.event_window is not None:
+            window = tuple(float(value) for value in self.event_window)
+            if len(window) != 2 or not np.isfinite(window).all() or window[0] >= window[1]:
+                raise ValueError("event_window must be (first, last) in hours, first < last")
+            object.__setattr__(self, "event_window", window)
         post = float(self.post_start_hour)
         if not np.isfinite(post) or post <= 0:
             raise ValueError("post_start_hour must be positive and finite")
@@ -314,6 +357,11 @@ class TemporalDesignConfig:
             name: getattr(self, name) for name in _DESIGN_COLUMN_FIELDS
         }
         payload["post_start_hour"] = float(self.post_start_hour)
+        # Only when used, so that hashes of existing configurations stay valid.
+        for name in ("event_col", "event_window", "day_col"):
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = list(value) if isinstance(value, tuple) else value
         return payload
 
     def canonical_hash(self) -> str:
@@ -387,6 +435,49 @@ def _numeric_column(
     return values
 
 
+def no_game_rows(frame: pd.DataFrame, config: Optional[TemporalDesignConfig] = None) -> np.ndarray:
+    """Which rows have no game: see :class:`TemporalDesignConfig`."""
+    config = config or TemporalDesignConfig()
+    for column in (config.relative_hour_col, config.event_col):
+        if column is not None and column not in frame.columns:
+            raise ValueError(f"temporal design is missing column {column!r}")
+    relative = pd.to_numeric(frame[config.relative_hour_col], errors="raise").to_numpy(dtype=float, na_value=np.nan)
+    if np.isinf(relative).any():
+        raise ValueError(f"temporal design column {config.relative_hour_col!r} has non-finite values")
+    missing = np.isnan(relative)
+    if config.event_col is None:
+        return missing
+    event = pd.to_numeric(frame[config.event_col], errors="raise").to_numpy(dtype=float, na_value=np.nan)
+    if not np.isin(event, (0.0, 1.0)).all():
+        raise ValueError(f"{config.event_col} must be 0 (no game) or 1 (game)")
+    if (missing & (event == 1.0)).any():
+        raise ValueError(
+            f"{config.relative_hour_col!r} has missing values on rows that {config.event_col!r} marks as a game"
+        )
+    return event == 0.0
+
+
+def without_game(frame: pd.DataFrame, config: Optional[TemporalDesignConfig] = None) -> pd.DataFrame:
+    """The same rows as if no game took place."""
+    config = config or TemporalDesignConfig()
+    out = frame.copy()
+    out[config.relative_hour_col] = np.nan
+    if config.event_col is not None:
+        out[config.event_col] = 0
+    return out
+
+
+def _ordinary_rows(frame: pd.DataFrame, config: TemporalDesignConfig) -> tuple[np.ndarray, np.ndarray]:
+    """Rows without a game effect, and relative hours with 0 on those rows."""
+    ordinary = no_game_rows(frame, config)
+    relative = pd.to_numeric(frame[config.relative_hour_col]).to_numpy(dtype=float, na_value=np.nan)
+    if config.event_window is not None:
+        first, last = config.event_window
+        with np.errstate(invalid="ignore"):
+            ordinary = ordinary | (relative < first) | (relative > last)
+    return ordinary, np.where(ordinary, 0.0, relative)
+
+
 def _build_feature_frame(
     frame: pd.DataFrame,
     spec: TemporalSpec,
@@ -411,9 +502,17 @@ def _build_feature_frame(
 
     hour = _numeric_column(frame, config.hour_col, context="temporal design")
     weekday = _numeric_column(frame, config.weekday_col, context="temporal design")
-    relative = _numeric_column(
-        frame, config.relative_hour_col, context="temporal design"
-    )
+    ordinary, relative = _ordinary_rows(frame, config)
+    if baseline is None:
+        base = replace(base, ordinary_days=bool(ordinary.any()))
+    elif ordinary.any() and not base.ordinary_days and spec.event != "none":
+        raise ValueError(
+            "these rows include times without a game, but the model was fitted "
+            "on game days only, so it has no ordinary day to compare with. Fit "
+            "it on data that include days without a game."
+        )
+    game = (~ordinary).astype(float)
+    phase_terms = _PHASE_TERMS_WITH_ORDINARY if base.ordinary_days else _PHASE_TERMS
     if ((hour < 0) | (hour >= 24)).any():
         raise ValueError(
             f"{config.hour_col} must be in [0,24); got values outside that range"
@@ -482,12 +581,16 @@ def _build_feature_frame(
     if spec.event == "phases":
         pre = (relative < 0.0).astype(float)
         post = (relative >= config.post_start_hour).astype(float)
-        phase_arrays = {"pre": pre, "post": post}
-        features["pre_game"] = pre
-        features["post_game"] = post
-        groups["event"].extend(["pre_game", "post_game"])
-        feature_sources["pre_game"] = (config.relative_hour_col,)
-        feature_sources["post_game"] = (config.relative_hour_col,)
+        phase_arrays = {"pre": pre, "in": game - pre - post, "post": post}
+        for suffix, name in phase_terms:
+            features[name] = phase_arrays[suffix]
+            groups["event"].append(name)
+            feature_sources[name] = (config.relative_hour_col,)
+    elif spec.event == "relative_linear" and base.ordinary_days:
+        for name, values in (("game_active", game), ("event_relative_hour", relative)):
+            features[name] = values.astype(float)
+            groups["event"].append(name)
+            feature_sources[name] = (config.relative_hour_col,)
     elif spec.event == "relative_linear":
         features["relative_hour"] = relative.astype(float)
         groups["event"].append("relative_hour")
@@ -496,6 +599,11 @@ def _build_feature_frame(
         pre_basis = np.minimum(relative, 0.0)
         during_basis = np.clip(relative, 0.0, config.post_start_hour)
         post_basis = np.maximum(relative - config.post_start_hour, 0.0)
+        if base.ordinary_days:
+            # the level at kick-off; without a game all four terms are zero
+            features["game_active"] = game
+            groups["event"].append("game_active")
+            feature_sources["game_active"] = (config.relative_hour_col,)
         for name, values in (
             ("event_piecewise_pre", pre_basis),
             ("event_piecewise_during", during_basis),
@@ -514,7 +622,7 @@ def _build_feature_frame(
         values: np.ndarray,
         source_columns: Sequence[str],
     ) -> None:
-        for suffix, phase_name in _PHASE_TERMS:
+        for suffix, phase_name in phase_terms:
             name = f"{prefix}_{suffix}"
             features[name] = (values * phase_arrays[suffix]).astype(float)
             groups["interaction"].append(name)
@@ -593,9 +701,8 @@ def _build_feature_frame(
                     "road_class values are not in the training baseline levels: "
                     + ", ".join(unseen)
                 )
-            base = TemporalBaseline(
-                hour_reference=base.hour_reference,
-                weekday_reference=base.weekday_reference,
+            base = replace(
+                base,
                 road_class_reference=reference,
                 road_class_levels=tuple(model_levels),
             )
@@ -609,7 +716,7 @@ def _build_feature_frame(
                 features[main] = indicator
                 groups["interaction"].append(main)
                 feature_sources[main] = (config.road_class_col,)
-                for suffix, phase_name in _PHASE_TERMS:
+                for suffix, phase_name in phase_terms:
                     name = f"{main}_{suffix}"
                     features[name] = (
                         indicator.to_numpy(float) * phase_arrays[suffix]
@@ -647,8 +754,9 @@ def _build_feature_frame(
         "road_class_reference": base.road_class_reference,
         "road_class_levels": tuple(base.road_class_levels),
         "post_start_hour": float(config.post_start_hour),
-        "phase_reference": "in_game",
-        "phase_levels": ("pre_game", "in_game", "post_game"),
+        "phase_reference": "no_game" if base.ordinary_days else "in_game",
+        "phase_levels": (("no_game",) if base.ordinary_days else ())
+        + ("pre_game", "in_game", "post_game"),
     }
 
     if spec.heterogeneity != "none":
@@ -1105,6 +1213,11 @@ _SEGMENT_DEFAULT_SPEC = _temporal_spec(
 )
 
 
+_SEGMENT_EVENT_SPEC = _temporal_spec(
+    order=2, calendar="weekday", event="phases", heterogeneity="segment_event"
+)
+
+
 _RANDOM_DEFAULT_SPEC = _temporal_spec(
     "none",
     order=1,
@@ -1226,5 +1339,7 @@ def default_temporal_specs(
         and frame[segment_col].nunique(dropna=True) >= 2
     ):
         specs.append(_SEGMENT_DEFAULT_SPEC)
+        if cfg.relative_hour_col in frame.columns and _ordinary_rows(frame, cfg)[0].any():
+            specs.append(_SEGMENT_EVENT_SPEC)
     specs.append(_RANDOM_DEFAULT_SPEC)
     return _unique_specs(specs)
