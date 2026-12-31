@@ -11,7 +11,8 @@ What this adds to :class:`pavement_clr.PavementCLROptimizer`:
   standard error clustered on those blocks. Failing terms are removed one at a time, least significant first, and the cluster is fitted again. Levels of a categorical variable are
   separate terms, so a level that does not differ from the reference is merged with it;
 * fits from cross products, a few milliseconds each, and only for the clusters that a move changes;
-* an exchange step that covers random-walk clusters, and a final pass that adds, drops and exchanges terms and error structures.
+* an exchange step that covers random-walk clusters, and a final pass that adds, drops and exchanges terms and error structures;
+* optionally the functional form of every cluster (``PavementPanel(..., forms=FORMS)``), searched together with the rest.
 
 p-values are conditional on the clusters and terms that the search chose. A search that keeps only significant terms finds "significant" terms in data
 without any effect as well: compare with :meth:`PavementJointSearch.null_data`.
@@ -37,10 +38,12 @@ except ImportError:  # pragma: no cover - numba is optional; without it the sear
     def njit(*args, **kwargs):
         return args[0] if args and callable(args[0]) else (lambda f: f)
 
-__all__ = ["PavementPanel", "PavementJointSearch", "PavementJointResult", "ClusterFit", "fit_cluster_structure", "STRUCTURES"]
+__all__ = ["PavementPanel", "PavementJointSearch", "PavementJointResult", "ClusterFit", "fit_cluster_structure", "STRUCTURES", "FORMS"]
 
 STRUCTURES = {"ols": 0, "ar1": 1, "random_walk": 2, "nur": 3, "ar2": 6}
 NAMES = {v: k for k, v in STRUCTURES.items()}
+FORMS = ("power", "linear", "reciprocal", "exponential_age", "quadratic_age", "age_traffic")
+_FORM = 10                                              # a specification code is structure + _FORM * position of the form in the panel
 
 
 class PavementPanel:
@@ -49,13 +52,22 @@ class PavementPanel:
     log: take logs of the response and the continuous variables (zeros become 0, as in ``log_transform_pavement``); False if they are logged already.
     blocks: optional group of each row's segment, for clustered standard errors: a column name, or a number of neighbouring segment ids per block.
     reference: a training panel whose terms, centring and scaling this panel must use (for held-out data).
+    forms: functional forms that a cluster may take; they need the untransformed data (``log=True``). "power": log response on logged variables. "linear":
+    response and variables as they are; its predictions are put on the log scale before they are scored, so that forms can be compared. "reciprocal": log response on 1/x (0 for
+    zeros). "exponential_age": as power, with ``time_col`` not logged. "quadratic_age": the same plus its square. "age_traffic": as power, plus the
+    product of the logs of ``time_col`` and ``traffic``. The variables are centred before they are squared or multiplied, which leaves the model as it is when both enter
+    but keeps the extra term from being ruled out as collinear.
     """
 
     def __init__(self, df: pd.DataFrame, psi_col: str = "psi", segment_col: str = "sample_id", time_col: Optional[str] = "age", continuous: Sequence[str] = (),
-                 categorical: Sequence[str] = (), log: bool = True, blocks=None, reference: Optional["PavementPanel"] = None):
+                 categorical: Sequence[str] = (), log: bool = True, blocks=None, reference: Optional["PavementPanel"] = None,
+                 forms: Sequence[str] = ("power",), traffic: str = "aadt"):
         if reference is not None:
-            psi_col, segment_col, time_col, continuous, categorical, log, blocks = (reference.args[k] for k in ("psi_col", "segment_col", "time_col", "continuous", "categorical", "log", "blocks"))
-        self.args = dict(psi_col=psi_col, segment_col=segment_col, time_col=time_col, continuous=list(continuous), categorical=list(categorical), log=log, blocks=blocks)
+            psi_col, segment_col, time_col, continuous, categorical, log, blocks, forms, traffic = (
+                reference.args[k] for k in ("psi_col", "segment_col", "time_col", "continuous", "categorical", "log", "blocks", "forms", "traffic"))
+        self.args = dict(psi_col=psi_col, segment_col=segment_col, time_col=time_col, continuous=list(continuous), categorical=list(categorical), log=log, blocks=blocks, forms=tuple(forms), traffic=traffic)
+        self.forms = tuple(forms)
+        self._check_forms(log, time_col, traffic, continuous)
         need = [psi_col, segment_col, *continuous, *categorical] + ([time_col] if time_col else [])
         missing = [c for c in need if c not in df.columns]
         if missing:
@@ -74,12 +86,35 @@ class PavementPanel:
             return np.log(np.where(v == 0, 1.0, v))
         self.y = lg(df[psi_col])
         self.levels = {c: sorted(df[c].unique())[1:] for c in categorical} if reference is None else reference.levels
-        self.terms = list(continuous) + [f"{c}_{int(l) if float(l).is_integer() else l}" if isinstance(l, (int, float, np.integer, np.floating)) else f"{c}_{l}" for c in categorical for l in self.levels[c]]
-        X = np.column_stack([lg(df[c]) for c in continuous] + [(df[c] == l).to_numpy(float) for c in categorical for l in self.levels[c]] or [np.zeros((len(df), 0))])
-        self.n_cont, self.Q = len(continuous), len(self.terms)
-        self.mean, self.sd = (X.mean(0), np.where(X.std(0) > 0, X.std(0), 1.0)) if reference is None else (reference.mean, reference.sd)
-        self.M = np.ascontiguousarray(np.column_stack([np.ones(len(X)), (X - self.mean) / self.sd, self.y]))
-        self.low = self.M.min(0)
+        extra = [n for n, f in ((f"{time_col}_squared", "quadratic_age"), (f"{time_col}_x_{traffic}", "age_traffic")) if f in self.forms]
+        self.terms = list(continuous) + extra + [f"{c}_{int(l) if float(l).is_integer() else l}" if isinstance(l, (int, float, np.integer, np.floating)) else f"{c}_{l}" for c in categorical for l in self.levels[c]]
+        self.n_cont, self.Q = len(continuous) + len(extra), len(self.terms)
+        logs, rows = {c: lg(df[c]) for c in continuous}, len(df)
+        dummies = [(df[c] == l).to_numpy(float) for c in categorical for l in self.levels[c]]
+        both = {"quadratic_age": [df[time_col].to_numpy(float)] * 2 if "quadratic_age" in self.forms else [], "age_traffic": [logs[time_col], logs[traffic]] if "age_traffic" in self.forms else []}
+        self.centres = {f: [float(v.mean()) for v in x] for f, x in both.items()} if reference is None else reference.centres
+        product = {f: (x[0] - self.centres[f][0]) * (x[1] - self.centres[f][1]) for f, x in both.items() if x}
+        self.designs, self.means, self.sds, self.lows = [], [], [], []
+        for i, form in enumerate(self.forms):           # same columns for every form; a column that a form does not have is zero and never enters
+            if form in ("linear", "reciprocal"):
+                x = [df[c].to_numpy(float) for c in continuous]
+                x = [np.divide(1.0, v, out=np.zeros(rows), where=np.abs(v) > 1e-10) for v in x] if form == "reciprocal" else x
+            else:
+                x = [df[c].to_numpy(float) if c == time_col and form in ("exponential_age", "quadratic_age") else logs[c] for c in continuous]
+            if "quadratic_age" in self.forms:
+                x.append(product[form] if form == "quadratic_age" else np.zeros(rows))
+            if "age_traffic" in self.forms:
+                x.append(product[form] if form == "age_traffic" else np.zeros(rows))
+            X = np.column_stack(x + dummies or [np.zeros((rows, 0))])
+            mean, sd = (X.mean(0), np.where(X.std(0) > 0, X.std(0), 1.0)) if reference is None else (reference.means[i], reference.sds[i])
+            M = np.ascontiguousarray(np.column_stack([np.ones(rows), (X - mean) / sd, np.exp(self.y) if form == "linear" else self.y]))
+            for store, v in ((self.designs, M), (self.means, mean), (self.sds, sd), (self.lows, M.min(0))):
+                store.append(v)
+        self.extra = {f: len(continuous) + i for i, f in enumerate(f for f in ("quadratic_age", "age_traffic") if f in self.forms)}
+        self.usable = np.ones((len(self.forms), self.Q), bool)
+        for i, form in enumerate(self.forms):
+            self.usable[i, [j for f, j in self.extra.items() if f != form]] = False
+        self.M, self.mean, self.sd, self.low = self.designs[0], self.means[0], self.sds[0], self.lows[0]
         self.ids, self.start, self.seg = np.unique(df[segment_col].to_numpy(), return_index=True, return_inverse=True)
         self.S, self.n = len(self.ids), len(df)
         self.nobs = np.bincount(self.seg)
@@ -88,6 +123,17 @@ class PavementPanel:
         g = self.ids if blocks is None else (self.ids // int(blocks) if not isinstance(blocks, str) else df[blocks].to_numpy()[self.start])
         self.block_of = np.unique(g, return_inverse=True)[1]
         self.block, self.nb = self.block_of[self.seg], int(self.block_of.max()) + 1
+
+    def _check_forms(self, log, time_col, traffic, continuous):
+        unknown = [f for f in self.forms if f not in FORMS]
+        if unknown or not self.forms or len(set(self.forms)) < len(self.forms):
+            raise ValueError(f"forms must be distinct names from {list(FORMS)}")
+        if self.forms != ("power",) and not log:
+            raise ValueError("functional forms need the untransformed data (log=True)")
+        if {"exponential_age", "quadratic_age", "age_traffic"} & set(self.forms) and time_col not in continuous:
+            raise ValueError("the age forms need time_col among the continuous variables")
+        if "age_traffic" in self.forms and traffic not in continuous:
+            raise ValueError("age_traffic needs the traffic variable among the continuous variables")
 
 
 # ---------------------------------------------------------------- numerical core
@@ -296,8 +342,8 @@ def _row(code, M, t, k, act, r1, r2, x):
 
 
 @njit(cache=True)
-def _one_step(code, M, rows, pos, act, b, r1, r2, cap, lo, hi):
-    """Prediction of each row from its segment's earlier rows (NaN for first observations). With cap 1 a prediction cannot exceed the previous level; 2 exempts independent errors."""
+def _one_step(code, M, rows, pos, act, b, r1, r2, cap, lo, hi, raw=False):
+    """Prediction (log scale) of each row from its segment's earlier rows (NaN for first observations). raw: the response in M is not logged. With cap 1 a prediction cannot exceed the previous level; 2 exempts independent errors."""
     q, y, x, out = len(b), M.shape[1] - 1, np.zeros(len(b)), np.full(len(rows), np.nan)
     for i in range(len(rows)):
         t = rows[i]
@@ -306,15 +352,15 @@ def _one_step(code, M, rows, pos, act, b, r1, r2, cap, lo, hi):
         e = _row(code, M, t, pos[t], act, r1, r2, x)[1]
         for j in range(q):
             e -= x[j] * b[j]
-        out[i] = M[t, y] - e
+        out[i] = math.log(max(M[t, y] - e, 1e-6)) if raw else M[t, y] - e
         if cap == 1 or (cap == 2 and code != 0):
-            out[i] = max(min(out[i], M[t - 1, y], hi), lo)
+            out[i] = max(min(out[i], math.log(M[t - 1, y]) if raw else M[t - 1, y], hi), lo)
     return out
 
 
 @njit(cache=True)
-def _score(code, M, rows, pos, block, act, b, r1, r2, I, nb, cap, lo, hi):
-    """One-step residual sum of squares on the transitions, and the covariance of the coefficients clustered on blocks."""
+def _score(code, M, rows, pos, block, act, b, r1, r2, I, nb, cap, lo, hi, raw):
+    """One-step residual sum of squares (log scale) on the transitions, and the covariance of the coefficients clustered on blocks."""
     q, y, x, rss = len(b), M.shape[1] - 1, np.zeros(len(I)), 0.0
     U = np.zeros((nb, len(I)))
     for t in rows:
@@ -328,8 +374,12 @@ def _score(code, M, rows, pos, block, act, b, r1, r2, I, nb, cap, lo, hi):
         for i in range(len(I)):
             U[block[t], i] += x[i] * e
         if pos[t] > 0:
+            if raw:
+                e, now, before = math.log(M[t, y]) - math.log(max(M[t, y] - e, 1e-6)), math.log(M[t, y]), math.log(M[t - 1, y])
+            else:
+                now, before = M[t, y], M[t - 1, y]
             if cap == 1 or (cap == 2 and code != 0):
-                rss += (M[t, y] - max(min(M[t, y] - e, M[t - 1, y], hi), lo)) ** 2
+                rss += (now - max(min(now - e, before, hi), lo)) ** 2
             else:
                 rss += e * e
     J, B = U @ I, 0
@@ -382,7 +432,7 @@ def _icc(M, rows, pos, act, G, S, m):
 @njit(cache=True)
 def _fit(code, M, rows, pos, block, nb, G, nz, S, m, mask, o):
     """Fit one cluster. o: rule, alpha, max VIF, continuous terms, minimum rows per level, cap, low, high, drift <= 0, rho low, rho high, interior margin,
-    minimum rows, minimum mean length, maximum ICC (the last four for near unit root), largest root of AR(1) and AR(2). Coefficients refer to the standardised terms."""
+    minimum rows, minimum mean length, maximum ICC (the last four for near unit root), largest root of AR(1) and AR(2), response not logged. Coefficients refer to the standardised terms."""
     none, none2, info = np.zeros(0), np.zeros((0, 0)), np.zeros(6)
     bad = (False, np.zeros(0, np.int64), none, info, none2, none2)
     rule, alpha, max_vif, ncont, minlev, cap, lo, hi = o[0] > 0, o[1], o[2], int(o[3]), o[4], int(o[5]), o[6], o[7]
@@ -433,7 +483,7 @@ def _fit(code, M, rows, pos, block, nb, G, nz, S, m, mask, o):
             if math.erfc(z[w] / math.sqrt(2)) > alpha:
                 act.pop(w + 1)
                 continue
-        rss, VB = _score(code, M, rows, pos, block, a, b, r1, r2, I, nb, cap, lo, hi)
+        rss, VB = _score(code, M, rows, pos, block, a, b, r1, r2, I, nb, cap, lo, hi, o[16] > 0)
         if rule and len(a) > 1:                         # then by the one clustered on blocks
             z = np.abs(b[1:len(a)]) / np.sqrt(np.maximum(np.diag(VB)[1:len(a)], 1e-300))
             w = int(np.argmin(z))
@@ -459,14 +509,17 @@ def _fit(code, M, rows, pos, block, nb, G, nz, S, m, mask, o):
 class ClusterFit:
     """One cluster's model. ``rss`` is the one-step sum of squares on ``n_transitions`` observations, ``k`` counts coefficients, persistence and variance."""
 
-    def __init__(self, panel, code, kept, b, info, V, VB, S, m):
+    def __init__(self, panel, code, kept, b, info, V, VB, S, m, form=0):
         self.terms, self.code, self.kept, self.b, self.V, self.V_block = [panel.terms[i] for i in kept], int(code), kept, b, V, VB
         self.structure, self.n_segments, self.n_transitions = NAMES[int(code)], S, m
         self.rho1, self.rho2, self.rss, self.k, self.sigma, self.icc = info[0], info[1], info[2], int(info[3]), math.sqrt(info[4]), info[5]
-        self._mean, self._sd = panel.mean[kept], panel.sd[kept]
+        self.form_index, self.form = form, panel.forms[form]
+        if self.form in panel.extra and panel.extra[self.form] not in kept:      # without its own term the form is the simpler one
+            self.form = {"quadratic_age": "exponential_age", "age_traffic": "power"}[self.form]
+        self._mean, self._sd = panel.means[form][kept], panel.sds[form][kept]
 
     def coefficients(self) -> pd.DataFrame:
-        """Coefficients in the units of the (logged) variables, with model and block-clustered standard errors and p-values."""
+        """Coefficients in the units of the variables as the cluster's functional form transforms them, with model and block-clustered standard errors and p-values."""
         k, T = len(self.kept), np.eye(len(self.b))
         T[range(1, k + 1), range(1, k + 1)] = 1 / self._sd
         if self.code != 2:                              # centring moves only the constant; a random walk has none, its first entry is the drift
@@ -480,44 +533,70 @@ class ClusterFit:
 
 
 class _Cluster:
-    """Cross products of one cluster, so that any specification of it is fitted quickly."""
+    """Cross products of one cluster, so that any specification of it is fitted quickly. They are formed for a functional form when it is first needed."""
 
-    def __init__(self, D, inside, old=None):
+    def __init__(self, D, inside, old=None, form=0):
         """``old``: the cluster before a move; only the segments that changed are then added or removed."""
         self.D, self.inside, self.rows = D, inside, np.flatnonzero(inside[D.seg])
-        if old is None:
-            self.S, self.m, self.G, self.nz = self._sums(self.rows)
+        if old is None or form not in old.sums:
+            self.S, self.m, G, nz = self._sums(self.rows, form)
         else:
-            a, b = (self._sums(np.flatnonzero(w[D.seg])) if w.any() else (0, 0, 0., 0.) for w in (inside & ~old.inside, old.inside & ~inside))
-            self.S, self.m, self.G, self.nz = (o + x - y for o, x, y in zip((old.S, old.m, old.G, old.nz), a, b))
+            a, b = (self._sums(np.flatnonzero(w[D.seg]), form) if w.any() else (0, 0, 0., 0.) for w in (inside & ~old.inside, old.inside & ~inside))
+            self.S, self.m, G, nz = (o + x - y for o, x, y in zip((old.S, old.m, *old.sums[form]), a, b))
+        self.sums = {form: (G, nz)}
 
-    def _sums(self, r):
-        D, M = self.D, self.D.M
+    @property
+    def G(self):
+        return self.of(0)[0]
+
+    @property
+    def nz(self):
+        return self.of(0)[1]
+
+    def of(self, form):
+        if form not in self.sums:
+            self.sums[form] = self._sums(self.rows, form)[2:]
+        return self.sums[form]
+
+    def _sums(self, r, form):
+        D, M = self.D, self.D.designs[form]
         f, c = r[D.pos[r] == 0], r[D.pos[r] > 0]
         e = c[D.pos[c] > 1]
         F, A, P, E, P1, L = M[f], M[c], M[c - 1], M[e], M[e - 1], M[e - 2]
         G = np.ascontiguousarray(np.stack([F.T @ F, A.T @ A, A.T @ P, P.T @ P, E.T @ L, P1.T @ L, L.T @ L]))
         j, nz = slice(1 + D.n_cont, 1 + D.Q), np.zeros((2, M.shape[1]))
         if D.Q > D.n_cont:
-            nz[0, j] = (M[r][:, j] > D.low[j] + 1e-9).sum(0)
+            nz[0, j] = (M[r][:, j] > D.lows[form][j] + 1e-9).sum(0)
             nz[1, j] = (np.abs(A[:, j] - P[:, j]) > 1e-9).sum(0)
         return len(f), len(c), G, nz
 
     def fit(self, code, mask, options):
-        D = self.D
-        o = _fit(code, D.M, self.rows, D.pos, D.block, D.nb, self.G, np.stack([np.minimum(self.nz[0], self.S + self.m - self.nz[0]), self.nz[1]]), self.S, self.m,
+        """code: structure + _FORM * position of the functional form."""
+        D, form, code = self.D, int(code) // _FORM, int(code) % _FORM
+        if D.forms[form] == "linear":
+            options = options.copy()
+            options[16] = 1
+        G, nz = self.of(form)
+        o = _fit(code, D.designs[form], self.rows, D.pos, D.block, D.nb, G, np.stack([np.minimum(nz[0], self.S + self.m - nz[0]), nz[1]]), self.S, self.m,
                  np.asarray(mask, bool), options)
-        return ClusterFit(D, code, *o[1:], self.S, self.m) if o[0] else None
+        return ClusterFit(D, code, *o[1:], self.S, self.m, form) if o[0] else None
+
+
+def _predict(panel, f, rows, o):
+    """One-step predictions (log scale) of rows by one fitted cluster."""
+    return _one_step(f.code, panel.designs[f.form_index], rows, panel.pos, np.append(0, f.kept + 1), f.b, f.rho1, f.rho2, int(o[5]), o[6], o[7], panel.forms[f.form_index] == "linear")
 
 
 def _options(panel, significance=True, alpha=.05, max_vif=10., min_level_rows=10, cap=True, psi_range=(1e-6, 5.), drift_negative=True, rho_bounds=(.85, .999),
              rho_margin=.005, nur_min_rows=800, nur_min_length=4., nur_max_icc=.7, max_root=.98):
     return np.array([significance, alpha, max_vif, panel.n_cont, min_level_rows, 2 if cap == "dynamic" else bool(cap), math.log(psi_range[0]), math.log(psi_range[1]), drift_negative, *rho_bounds, rho_margin,
-                     nur_min_rows, nur_min_length, nur_max_icc, max_root], float)
+                     nur_min_rows, nur_min_length, nur_max_icc, max_root, 0], float)
 
 
-def fit_cluster_structure(panel: PavementPanel, structure: str, variables: Optional[Sequence[str]] = None, segments=None, significance: bool = False, **limits) -> Optional[ClusterFit]:
+def fit_cluster_structure(panel: PavementPanel, structure: str, variables: Optional[Sequence[str]] = None, segments=None, significance: bool = False, form: Optional[str] = None,
+                          **limits) -> Optional[ClusterFit]:
     """Fit one error structure to some segments of a panel (all by default). variables: names of variables or single terms; None for all.
+    form: one of the panel's functional forms, its first by default.
     ``limits`` are the model options of :class:`PavementJointSearch`. Returns None when the model is not admissible."""
     want = set(panel.terms if variables is None else variables)
     dummies = [c for c in panel.args["categorical"] for _ in panel.levels[c]]
@@ -526,7 +605,8 @@ def fit_cluster_structure(panel: PavementPanel, structure: str, variables: Optio
     if unknown:
         raise ValueError(f"unknown variables: {sorted(unknown)}")
     inside = np.ones(panel.S, bool) if segments is None else np.isin(panel.ids, np.asarray(list(segments)))
-    return _Cluster(panel, inside).fit(STRUCTURES[structure], mask, _options(panel, significance, **limits))
+    i = 0 if form is None else panel.forms.index(form)
+    return _Cluster(panel, inside, form=i).fit(STRUCTURES[structure] + _FORM * i, mask, _options(panel, significance, **limits))
 
 
 class PavementJointResult:
@@ -539,7 +619,7 @@ class PavementJointResult:
         return pd.Series(self.labels + 1, index=self.panel.ids, name="cluster")
 
     def coefficients(self) -> pd.DataFrame:
-        return pd.concat([f.coefficients().assign(cluster=k + 1, structure=f.structure) for k, f in enumerate(self.fits)], ignore_index=True)
+        return pd.concat([f.coefficients().assign(cluster=k + 1, structure=f.structure, form=f.form) for k, f in enumerate(self.fits)], ignore_index=True)
 
     def predict_one_step(self, panel: Optional[PavementPanel] = None, labels=None) -> np.ndarray:
         """Predicted log response of every row from the segment's earlier rows; NaN for first observations. Rows follow ``panel.frame``."""
@@ -547,16 +627,17 @@ class PavementJointResult:
         out = np.full(panel.n, np.nan)
         for k, f in enumerate(self.fits):
             r = np.flatnonzero((labels == k)[panel.seg])
-            out[r] = _one_step(f.code, panel.M, r, panel.pos, np.append(0, f.kept + 1), f.b, f.rho1, f.rho2, int(self.options[5]), self.options[6], self.options[7])
+            out[r] = _predict(panel, f, r, self.options)
         return out
 
 
 class PavementJointSearch:
-    """Simulated annealing over membership, variables and error structure, then exchange of segments and a final pass over the specification.
+    """Simulated annealing over membership, variables, error structure and functional form, then exchange of segments and a final pass over the specification.
 
     The schedule (temperature 10, cooling 0.97, three neighbours, scale 80, up to 80 segments moved) is that of the published search. As in
     ``PavementCLROptimizer`` a move is compared with the current state and the number of segments moved shrinks with the temperature.
     significance: keep only terms with p <= alpha (model and block-clustered standard error). Set False to select by BIC alone.
+    forms: functional forms to choose from, all forms of the panel by default (a panel has the power form only unless told otherwise). Each cluster has its own.
     merge_split: attempts, after the other stages, to merge two clusters and split another, which moving single segments cannot do.
     limits: ``max_vif``, ``min_level_rows``, ``cap``, ``psi_range``, ``drift_negative``, ``rho_bounds``, ``rho_margin``, ``nur_min_rows``, ``nur_min_length``, ``nur_max_icc``, ``max_root``.
     cap: no prediction above the segment's previous level (condition does not improve without treatment). True for every error structure; "dynamic" exempts
@@ -566,14 +647,18 @@ class PavementJointSearch:
 
     def __init__(self, panel: PavementPanel, n_clusters: int, seed: int = 0, significance: bool = True, alpha: float = .05, structures: Sequence[str] = tuple(STRUCTURES), min_observations: int = 400,
                  temp_init: float = 10., cooling_rate: float = .97, temp_min: float = 1e-10, n_neighbors: int = 3, boltzmann: float = 80., n_changes: int = 80, shrink_moves: bool = True,
-                 flip_prob: float = .3, structure_prob: float = .15, exchange: bool = True, choose: bool = True, merge_split: int = 0, **limits):
+                 flip_prob: float = .3, structure_prob: float = .15, exchange: bool = True, choose: bool = True, merge_split: int = 0, forms: Optional[Sequence[str]] = None, **limits):
         if n_clusters < 1 or n_clusters * min_observations > panel.n:
             raise ValueError("n_clusters does not fit min_observations and the data")
         unknown = [s for s in structures if s not in STRUCTURES]
         if unknown or not structures:
             raise ValueError(f"structures must come from {list(STRUCTURES)}")
+        forms = panel.forms if forms is None else tuple(forms)
+        if not forms or any(f not in panel.forms for f in forms):
+            raise ValueError(f"forms must come from the panel's {list(panel.forms)}")
+        self.n_forms = len(forms)
         self.D, self.K, self.rng, self.min_obs = panel, int(n_clusters), np.random.default_rng(seed), min_observations
-        self.cand, self.o, self.nfit = [STRUCTURES[s] for s in structures], _options(panel, significance, alpha, **limits), 0
+        self.cand, self.o, self.nfit = [STRUCTURES[s] + _FORM * panel.forms.index(f) for f in forms for s in structures], _options(panel, significance, alpha, **limits), 0
         self.T0, self.cool, self.Tmin, self.nn, self.B, self.n_changes = temp_init, cooling_rate, temp_min, n_neighbors, boltzmann, n_changes
         self.shrink, self.p_flip, self.p_code, self.do_exchange, self.do_choose, self.n_merge = shrink_moves, flip_prob, structure_prob, exchange, choose, merge_split
 
@@ -597,7 +682,7 @@ class PavementJointSearch:
                 out.append(before)
                 continue
             self.nfit += 1
-            C = before.cluster if same else _Cluster(self.D, w, None if before is None else before.cluster)
+            C = before.cluster if same else _Cluster(self.D, w, None if before is None else before.cluster, int(codes[k]) // _FORM)
             f = C.fit(codes[k], masks[k], self.o)
             if f is None:                                # one inadmissible cluster rules the move out
                 return [None] * self.K
@@ -622,6 +707,10 @@ class PavementJointSearch:
             z = r.integers(0, self.K, D.S)
         raise ValueError("no start gives every cluster min_observations rows")
 
+    def _near(self, code):
+        """Specifications that differ from ``code`` in the error structure or in the functional form, not in both."""
+        return [c for c in self.cand if c != code and (c % _FORM == code % _FORM or c // _FORM == code // _FORM)]
+
     def _propose(self, st, scale):
         z, masks, codes = st[1:4]
         r, D, K = self.rng, self.D, self.K
@@ -640,7 +729,12 @@ class PavementJointSearch:
             masks[r.integers(K), r.integers(D.Q)] ^= True
         if len(self.cand) > 1 and r.random() < self.p_code:
             k = r.integers(K)
-            codes[k] = r.choice([c for c in self.cand if c != codes[k]])
+            near = self._near(codes[k])
+            if self.n_forms > 1 and r.random() < .5:     # as often the form as the error structure
+                near = [c for c in near if c % _FORM == codes[k] % _FORM] or near
+            elif self.n_forms > 1:
+                near = [c for c in near if c // _FORM == codes[k] // _FORM] or near
+            codes[k] = r.choice(near)
         f = self._refit(y, masks, codes, st[1:])
         return self.bic(f, D.N), y, masks, codes, f
 
@@ -676,6 +770,12 @@ class PavementJointSearch:
                 if new[0] < best[0] - 1e-6:
                     best = new
             self.trace.append(best[0])
+        while self.n_forms > 1:                         # so far one of the two was changed at a time; now every pair of form and error structure
+            new = self._descend(self._choose(best, every=True))
+            self.trace.append(min(new[0], best[0]))
+            if not new[0] < best[0] - 1e-6:
+                break
+            best = new
         stages["final"] = best[0]
         for f in best[4]:
             del f.cluster
@@ -720,7 +820,7 @@ class PavementJointSearch:
         """One-step squared error of every segment under every cluster's model."""
         D, rows, E = self.D, np.arange(self.D.n), np.zeros((self.D.S, len(fits)))
         for k, f in enumerate(fits):
-            e = (D.y - _one_step(f.code, D.M, rows, D.pos, np.append(0, f.kept + 1), f.b, f.rho1, f.rho2, int(self.o[5]), self.o[6], self.o[7])) ** 2
+            e = (D.y - _predict(D, f, rows, self.o)) ** 2
             E[:, k] = np.bincount(D.seg, np.where(np.isfinite(e), e, 0), minlength=D.S)
         return E
 
@@ -748,14 +848,15 @@ class PavementJointSearch:
             share /= 2
         return st
 
-    def _choose(self, st):
-        """Memberships fixed: add, drop or exchange terms and change the error structure of one cluster at a time while the BIC falls."""
+    def _choose(self, st, every=False):
+        """Memberships fixed: add, drop or exchange terms and change the error structure or functional form of one cluster at a time while the BIC falls."""
         bic, z, masks, codes, fits = st
         masks, codes, fits, N, Q = masks.copy(), codes.copy(), list(fits), self.D.N, self.D.Q
         for k in range(self.K):
             C, memo, others = _Cluster(self.D, z == k), {}, fits[:k] + fits[k + 1:]
 
             def val(m, c):
+                m = m & self.D.usable[c // _FORM]
                 key = (m.tobytes(), c)
                 if key not in memo:
                     g = C.fit(c, m, self.o)
@@ -764,8 +865,18 @@ class PavementJointSearch:
                         g.cluster = C
                     memo[key] = (self.bic(others + [g], N), g)
                 return memo[key]
-            for c in self.cand:
-                for m in (masks[k].copy(), np.zeros(Q, bool)):
+            todo = self.cand
+            if self.n_forms > 1 and not every:           # screen the neighbours by adding and dropping terms; the best one is then searched in full
+                screen = {}
+                for c in self._near(codes[k]):
+                    m, v = masks[k], np.inf
+                    while val(m, c)[0] < v - 1e-7:
+                        v, g = val(m, c)
+                        m = min((np.isin(np.arange(Q), g.kept) ^ e for e in np.eye(Q, dtype=bool)), key=lambda u: val(u, c)[0])
+                    screen[c] = v
+                todo = [codes[k], min(screen, key=screen.get)]
+            for c in todo:
+                for m in (masks[k].copy(), np.zeros(Q, bool)) + ((np.ones(Q, bool),) if every else ()):
                     v, g = val(m, c)
                     while Q:
                         if g is not None:
@@ -796,6 +907,8 @@ class PavementJointSearch:
         y = D.y[D.start][D.seg] + total - total[D.start][D.seg]
         import copy
         P = copy.copy(D)
-        P.y, P.M = y, D.M.copy()
-        P.M[:, -1] = y
+        P.y, P.designs = y, [M.copy() for M in D.designs]
+        for form, M in zip(D.forms, P.designs):
+            M[:, -1] = np.exp(y) if form == "linear" else y
+        P.M = P.designs[0]
         return P
