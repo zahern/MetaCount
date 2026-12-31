@@ -146,6 +146,16 @@ def test_a_missing_level_of_variation_is_zero_and_single_trips_do_not_claim_it()
     assert few.mixed.levels == ["segment"] and np.isnan(few.run().variances().sd["trip"])
 
 
+def test_fits_reach_the_maximum_whatever_the_order_of_the_rows():
+    bic = []
+    for i in range(4):
+        df = simulate(seed=5)
+        s = search(df if i == 0 else df.sample(frac=1, random_state=i), kernels=["exponential"], shapes=["flat"])
+        spec = s.specification("flat", "exponential", ["width", "wet", "heavy", "height"])
+        bic += [s.fit(spec).bic, s.fit(spec, (10., 200.), {"segment": .01, "individual": 50., "trip": .01}).bic]
+    assert np.ptp(bic) < 1e-3
+
+
 def test_folds_keep_corridors_pairs_and_individuals_apart():
     df = simulate(trips=300)
     fold = grouped_folds(df, ["corridor", "pair", "site"], 5)

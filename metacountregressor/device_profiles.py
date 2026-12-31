@@ -587,9 +587,13 @@ class DeviceProfileSearch:
             f = self.mixed.factor(dict(zip(levels, np.exp(t))))
             rss = _solve(self.mixed.gram(f, XX, S), k)[0]
             return (n * math.log(rss / n) + f["logdet"]) / n if np.isfinite(rss) else 1e10
+
+        def slope(t):
+            # Central differences with a wide step: one-sided ones over 1e-8 drown in rounding error and stop the optimiser too early.
+            return np.array([(loss(t + h) - loss(t - h)) / 2e-4 for h in 1e-4 * np.eye(len(t))])
         best = None
         for t0 in [[math.log(max(start[k_], 1e-4)) for k_ in levels]] if start else [[math.log(.3)] * len(levels), [math.log(3.)] * len(levels)]:
-            fit = minimize(loss, t0, method="L-BFGS-B", bounds=[(math.log(1e-7), math.log(1e4))] * len(levels), options=dict(ftol=1e-12, gtol=1e-8))
+            fit = minimize(loss, t0, jac=slope, method="L-BFGS-B", bounds=[(math.log(1e-7), math.log(1e4))] * len(levels), options=dict(ftol=1e-15, gtol=1e-9))
             best = fit if best is None or fit.fun < best.fun else best
         ratio = dict(zip(levels, np.exp(best.x)))
         for k_ in levels:                                   # the likelihood is flat near 0: a variance that adds nothing is 0
