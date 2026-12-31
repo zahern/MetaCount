@@ -184,3 +184,136 @@ def test_autoregression_at_a_unit_root_is_not_admissible():
     assert np.abs(np.roots([1, -f.rho1, -f.rho2])).max() > .98 and fit_cluster_structure(walk, "ar2", **{**loose, "max_root": .98}) is None
     g = fit_cluster_structure(ar2, "ar2", **{**loose, "max_root": .98})
     assert np.abs(np.roots([1, -g.rho1, -g.rho2])).max() == pytest.approx(math.sqrt(.5), abs=.05)
+
+
+# ---------------------------------------------------------------- functional forms
+def raw_panel(form="power", structure="ols", S=250, T=7, seed=0, noise=.01, first=0):
+    """Untransformed panel whose response follows one functional form."""
+    r, rows = np.random.default_rng(seed), []
+    for s in range(S):
+        age = np.arange(T) + float(r.integers(0, 6))
+        aadt, rain = np.exp(r.normal(7, .8) + r.normal(0, .15, T)), np.exp(r.normal(2, .4) + r.normal(0, .1, T))
+        la, lt, e = np.log(np.where(age == 0, 1, age)), np.log(aadt), r.normal(0, noise, T)
+        if structure == "ar1":
+            for t in range(1, T):
+                e[t] += .6 * e[t - 1]
+        level = {"power": 1.4 - .15 * la - .04 * (lt - 7), "linear": 4.4 - .13 * age - .0002 * aadt, "exponential_age": 1.4 - .05 * age - .04 * (lt - 7),
+                 "reciprocal": 1.0 + .3 * np.where(age > 0, 1 / np.maximum(age, 1), 0) + 60 / aadt, "quadratic_age": 1.4 - .006 * age ** 2 - .04 * (lt - 7),
+                 "age_traffic": 1.4 - .03 * la * lt}[form]
+        rows.append(pd.DataFrame(dict(sample_id=first + s, age=age, psi=level + 4 * e if form == "linear" else np.exp(level + e), aadt=aadt, rain=rain, g=int(r.integers(1, 4)))))
+    return pd.concat(rows, ignore_index=True)
+
+
+def forms_panel(df, forms=pj.FORMS, **k):
+    return PavementPanel(df, "psi", "sample_id", "age", ["age", "aadt", "rain"], ["g"], forms=forms, **{"blocks": 10, **k})
+
+
+def test_default_panel_has_the_power_form_only():
+    df = raw_panel()
+    a, b = forms_panel(df, ("power",)), PavementPanel(df, "psi", "sample_id", "age", ["age", "aadt", "rain"], ["g"], blocks=10)
+    assert b.forms == ("power",) and np.array_equal(a.M, b.M) and a.terms == ["age", "aadt", "rain", "g_2", "g_3"]
+    assert set(PavementJointSearch(b, 1).cand) == set(pj.STRUCTURES.values())
+
+
+def test_forms_transform_the_variables_as_documented():
+    df = raw_panel(S=30)
+    D, f = forms_panel(df), forms_panel(df).frame
+    assert D.terms == ["age", "aadt", "rain", "age_squared", "age_x_aadt", "g_2", "g_3"]
+    col = {form: dict(zip(D.terms, (D.designs[i][:, 1:-1] * D.sds[i] + D.means[i]).T)) for i, form in enumerate(D.forms)}
+    la, inv = np.log(f.age.where(f.age > 0, 1)), np.where(f.age > 0, 1 / f.age.where(f.age > 0, 1), 0)
+    assert np.allclose(col["power"]["age"], la) and np.allclose(col["linear"]["age"], f.age) and np.allclose(col["reciprocal"]["age"], inv)
+    assert np.allclose(col["exponential_age"]["age"], f.age) and np.allclose(col["exponential_age"]["aadt"], np.log(f.aadt))
+    lt = np.log(f.aadt)
+    assert np.allclose(col["quadratic_age"]["age_squared"], (f.age - f.age.mean()) ** 2) and np.allclose(col["age_traffic"]["age_x_aadt"], (la - la.mean()) * (lt - lt.mean()))
+    assert not col["power"]["age_squared"].any() and not col["quadratic_age"]["age_x_aadt"].any()
+    assert np.allclose(D.designs[1][:, -1], f.psi) and np.allclose(D.designs[2][:, -1], np.log(f.psi)) and np.allclose(D.y, np.log(f.psi))
+    part = PavementPanel(df[df.sample_id < 10], reference=D)
+    assert part.forms == D.forms and all(np.allclose(a, b[: part.n]) for a, b in zip(part.designs, D.designs))
+
+
+@pytest.mark.parametrize("form", pj.FORMS)
+@pytest.mark.parametrize("structure", ["ols", "ar1"])
+def test_search_recovers_the_form_and_the_error_structure(form, structure):
+    D = forms_panel(raw_panel(form, structure, noise=.008, seed=3))
+    r = PavementJointSearch(D, 1, seed=1, cap=False, cooling_rate=.5, min_observations=50).run()
+    assert (r.fits[0].form, r.fits[0].structure) == (form, structure)
+    assert set(r.coefficients().form) == {form} and ("age_squared" in r.fits[0].terms) == (form == "quadratic_age") and ("age_x_aadt" in r.fits[0].terms) == (form == "age_traffic")
+
+
+def test_a_form_without_its_own_term_is_reported_as_the_simpler_one():
+    D = forms_panel(raw_panel("power", S=60))
+    assert fit_cluster_structure(D, "ols", ["age", "aadt"], form="quadratic_age", **LOOSE).form == "exponential_age"
+    assert fit_cluster_structure(D, "ols", ["age", "aadt"], form="age_traffic", **LOOSE).form == "power"
+    assert fit_cluster_structure(D, "ols", ["age", "age_squared"], form="quadratic_age", **LOOSE).form == "quadratic_age"
+
+
+@pytest.mark.parametrize("form", pj.FORMS)
+@pytest.mark.parametrize("structure", list(pj.STRUCTURES))
+def test_reported_coefficients_give_the_predictions_of_every_form(form, structure):
+    D = forms_panel(raw_panel(form, "ar1", seed=5))
+    f = fit_cluster_structure(D, structure, form=form, **{**LOOSE, "cap": True})
+    i, c = D.forms.index(form), f.coefficients()
+    X = (D.designs[i][:, 1:-1] * D.sds[i] + D.means[i])[:, f.kept]
+    y = D.frame.psi.to_numpy() if form == "linear" else D.y
+    b = c.coefficient.to_numpy()
+    xb, want = X @ b[1:1 + len(f.kept)] + (0 if structure == "random_walk" else b[0]), np.full(D.n, np.nan)
+    for t in np.flatnonzero(D.pos > 0):
+        u = y[t - 1] - xb[t - 1]
+        v = y[t - 2] - xb[t - 2] if D.pos[t] > 1 else 0
+        want[t] = {"ols": xb[t], "ar1": xb[t] + f.rho1 * u, "ar2": xb[t] + f.rho1 * u + f.rho2 * v, "random_walk": y[t - 1] + b[0] + xb[t] - xb[t - 1],
+                   "nur": xb[t] + f.rho1 * y[t - 1] + (1 - f.rho1) * b[-1]}[structure]
+    want = np.log(np.maximum(want, 1e-6)) if form == "linear" else want
+    w = D.pos > 0
+    want[w] = np.minimum(np.minimum(want[w], D.y[np.flatnonzero(w) - 1]), math.log(5))
+    got = pj._predict(D, f, np.arange(D.n), pj._options(D, **{**LOOSE, "cap": True}))
+    assert np.allclose(got[w], want[w], atol=1e-8) and f.rss == pytest.approx(np.sum((D.y[w] - want[w]) ** 2))
+
+
+def test_search_gives_clusters_their_own_forms():
+    D = forms_panel(pd.concat([raw_panel("linear", S=150, seed=1), raw_panel("reciprocal", S=150, seed=2, first=150)]), blocks=5)
+    k = dict(seed=2, min_observations=200, cooling_rate=.8, structures=["ols", "ar1"], cap=False, merge_split=4)
+    r = PavementJointSearch(D, 2, **k).run()
+    truth = D.ids >= 150
+    assert max(np.mean((r.labels == 1) == truth), np.mean((r.labels == 0) == truth)) > .95 and {f.form for f in r.fits} == {"linear", "reciprocal"}
+    assert r.bic == pytest.approx(PavementJointSearch.bic(r.fits, D.N)) and (np.diff(r.trace) <= 1e-9).all()
+    p, w = r.predict_one_step(), D.pos > 0
+    assert np.sum((D.y[w] - p[w]) ** 2) == pytest.approx(r.rss)
+    assert PavementJointSearch(D, 2, forms=["power"], **k).run().bic > r.bic
+
+
+def test_cross_products_of_every_form_are_updated():
+    D, r = forms_panel(raw_panel(S=60)), np.random.default_rng(0)
+    a = r.random(D.S) < .5
+    b = a ^ (r.random(D.S) < .1)
+    for i in range(len(D.forms)):
+        old, new = pj._Cluster(D, b, pj._Cluster(D, a, form=i), form=i), pj._Cluster(D, b)
+        assert np.allclose(old.of(i)[0], new.of(i)[0]) and np.allclose(old.of(i)[1], new.of(i)[1])
+
+
+def test_null_data_keeps_the_scale_of_every_form():
+    N = PavementJointSearch(forms_panel(raw_panel(S=60)), 1, min_observations=50).null_data(1)
+    assert np.allclose(N.designs[N.forms.index("linear")][:, -1], np.exp(N.y)) and np.allclose(N.designs[N.forms.index("reciprocal")][:, -1], N.y)
+
+
+def test_unusable_forms_are_refused():
+    df = raw_panel(S=30)
+    for bad in (dict(forms=("nope",)), dict(forms=()), dict(log=False), dict(traffic="nope")):
+        with pytest.raises(ValueError):
+            forms_panel(df, **bad)
+    with pytest.raises(ValueError):
+        PavementJointSearch(forms_panel(df, ("power",)), 1, forms=["linear"], min_observations=50)
+
+
+def test_no_other_form_or_structure_beats_the_result_when_terms_are_dropped_from_the_full_set():
+    D = forms_panel(pd.concat([raw_panel("age_traffic", S=60, seed=4, noise=.05), raw_panel("reciprocal", S=60, seed=5, noise=.05, first=60)]))
+    s = PavementJointSearch(D, 2, seed=0, min_observations=100, cooling_rate=.5)
+    r, eye = s.run(), np.eye(D.Q, dtype=bool)
+    for k in range(2):
+        C, others = pj._Cluster(D, r.labels == k), r.fits[:k] + r.fits[k + 1:]
+        for code in s.cand:
+            f, last = C.fit(code, np.ones(D.Q, bool), s.o), np.inf
+            while f is not None and s.bic(others + [f], D.N) < last - 1e-7:
+                last = s.bic(others + [f], D.N)
+                assert last >= r.bic - 1e-6
+                near = [g for g in (C.fit(code, np.isin(np.arange(D.Q), f.kept) & ~e, s.o) for e in eye[f.kept]) if g is not None]
+                f = min(near, key=lambda g: s.bic(others + [g], D.N), default=None)
