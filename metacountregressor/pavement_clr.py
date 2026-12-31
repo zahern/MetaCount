@@ -44,6 +44,11 @@ except ImportError:
     jnp = np
     JAX_PRESENT = False
 
+try:
+    from . import pavement_joint as _joint
+except ImportError:  # pragma: no cover - flat source-tree import
+    import pavement_joint as _joint
+
 __all__ = [
     "PavementCLROptimizer",
     "PavementTemporalComparison",
@@ -87,23 +92,6 @@ if JAX_PRESENT:
             0.5 * jnp.log(2.0 * jnp.pi * var_init) + 0.5 * r_first * r_first / var_init
         )
         return ll_transitions + ll_init
-
-    @jax.jit
-    def _jax_nur_neg_ll(beta, rho, log_sig, mu, X, y, seg_starts, seg_ends):
-        sigma2 = jnp.exp(2.0 * log_sig)
-        n = y.shape[0]
-        resid = y - mu - X @ beta
-        rho_clip = jnp.clip(rho, 0.85, 1.0)
-        lagged = jnp.where(jnp.arange(n) > 0, y[jnp.maximum(jnp.arange(n) - 1, 0)], mu)
-        lagged = jnp.where(jnp.isin(jnp.arange(n), seg_starts), mu, lagged)
-        innov = y - rho_clip * lagged - (1.0 - rho_clip) * mu - X @ beta
-        ll_main = 0.5 * n * jnp.log(2.0 * jnp.pi * sigma2) + 0.5 * jnp.sum(innov * innov) / sigma2
-        var_init = sigma2 / jnp.maximum(1.0 - rho_clip * rho_clip, 1e-10)
-        r_init = y[seg_starts] - mu - X[seg_starts] @ beta
-        ll_init = jnp.sum(
-            0.5 * jnp.log(2.0 * jnp.pi * var_init) + 0.5 * r_init * r_init / var_init
-        )
-        return ll_main + ll_init
 
 
 # ============================================================
@@ -151,19 +139,14 @@ def _nur_neg_ll_kernel(params, X, y, seg_starts, seg_ends, lo, hi):
             xb = 0.0
             for k in range(p):
                 xb += X[t, k] * beta[k]
-            if t == i0:
+            if t == i0:  # stationary variance; counted here only
+                var_init = sigma2 / max(1.0 - rho * rho, 1e-10)
                 r = y[t] - mu - xb
+                total += 0.5 * np.log(2.0 * np.pi * var_init) + 0.5 * r * r / var_init
             else:
                 r = y[t] - rho * y[t - 1] - (1.0 - rho) * mu - xb
-            total += r * r / two_sigma2
+                total += r * r / two_sigma2
         total += 0.5 * (T - 1) * log_2pi_sigma2
-        if abs(rho) < 0.999:
-            var_init = sigma2 / max(1.0 - rho * rho, 1e-10)
-            xb0 = 0.0
-            for k in range(p):
-                xb0 += X[i0, k] * beta[k]
-            r0 = y[i0] - mu - xb0
-            total += 0.5 * np.log(2.0 * np.pi * var_init) + 0.5 * r0 * r0 / var_init
     return total
 
 
@@ -377,6 +360,10 @@ def _conditional_rss(fit: dict, temporal_model: str, df_log: pd.DataFrame,
                 else:
                     lag2 = r[t - 2] if t >= 2 else 0.0
                     vals[t] = r[t] - phi1 * r[t - 1] - phi2 * lag2
+        elif model == "random_walk":
+            # residuals accumulate from the segment's first level, so their
+            # change is the error given the observed prior level
+            vals = np.concatenate([[np.nan], np.diff(r)])
         else:
             vals = r.copy()
             vals[0] = np.nan
@@ -385,6 +372,79 @@ def _conditional_rss(fit: dict, temporal_model: str, df_log: pd.DataFrame,
     if not mask.any():
         return np.nan, 0
     return float(np.sum(e[mask] ** 2)), int(mask.sum())
+
+
+def _gls_start(X, y, seg_ids, model, lo=0.85, hi=0.999):
+    """Least-squares coefficients at the best persistence: (beta, phi1, phi2, mu, sigma), or None.
+
+    The likelihoods below are badly scaled, and an optimiser that starts from
+    the static regression can stop long before their maximum.
+    """
+    code = _joint.STRUCTURES[model]
+    order = np.argsort(np.asarray(seg_ids), kind="stable")
+    M, s = np.column_stack([X, y])[order].astype(float), np.asarray(seg_ids)[order]
+    first = np.r_[True, s[1:] != s[:-1]]
+    pos = np.arange(len(s)) - np.maximum.accumulate(np.where(first, np.arange(len(s)), 0))
+    f, c, e = np.flatnonzero(pos == 0), np.flatnonzero(pos > 0), np.flatnonzero(pos > 1)
+    F, A, P, E, P1, L = M[f], M[c], M[c - 1], M[e], M[e - 1], M[e - 2]
+    G = np.ascontiguousarray(np.stack([F.T @ F, A.T @ A, A.T @ P, P.T @ P, E.T @ L, P1.T @ L, L.T @ L]))
+    act = np.arange(X.shape[1])
+    if len(c) <= len(act) + 3:
+        return None
+    r1, r2, ok = _joint._persistence(code, G, act, len(f), len(c), lo, hi, np.nan, np.nan)
+    if not ok:
+        return None
+    _, b, q = _joint._solve(_joint._gram(code, G, act, r1, r2, len(f), len(c)))
+    if not np.isfinite(q):
+        return None
+    n = len(c) if model == "ar2" else len(y)
+    return b[:X.shape[1]], r1, r2, (b[-1] if model == "nur" else 0.0), sqrt(max(q / n, 1e-16))
+
+
+def _temporal_inference(X, y, seg_ids, model, beta, phi1=0.0, phi2=0.0, mu=0.0):
+    """Standard errors and p-values of ``beta`` given the persistence parameters.
+
+    Uses the regression that the error structure implies (quasi-differenced
+    rows). In the AR(1) and AR(2) models the persistence is independent of the
+    coefficients; in the near-unit-root model it is the coefficient of the
+    lagged response, so it enters the regression as one more column.
+    """
+    rows, resp = [], []
+    seg_ids = np.asarray(seg_ids)
+    w = sqrt(max(1.0 - phi1 ** 2, 0.0))
+    if model == "nur":
+        X = np.column_stack([X, np.ones(len(y)), np.zeros(len(y))])
+    for s in np.unique(seg_ids):
+        i = np.where(seg_ids == s)[0]
+        Z, v = X[i], y[i]
+        if model == "random_walk":
+            if len(i) > 1:
+                rows.append(np.column_stack([np.ones(len(i) - 1), np.diff(Z[:, 1:], axis=0)]))
+                resp.append(np.diff(v))
+            continue
+        if model == "nur":
+            D, t = Z.copy(), v.copy()
+            D[1:, -2], t[1:] = 1.0 - phi1, v[1:] - phi1 * v[:-1]
+            D[1:, -1] = v[:-1] - mu
+            D[0], t[0] = w * Z[0], w * v[0]
+        elif model == "ar1":
+            D, t = np.vstack([w * Z[:1], Z[1:] - phi1 * Z[:-1]]), np.r_[w * v[:1], v[1:] - phi1 * v[:-1]]
+        else:
+            D, t = Z[2:] - phi1 * Z[1:-1] - phi2 * Z[:-2], v[2:] - phi1 * v[1:-1] - phi2 * v[:-2]
+        rows.append(D)
+        resp.append(t)
+    p = len(beta)
+    D, t = np.vstack(rows), np.concatenate(resp)
+    if model == "random_walk":
+        D = D[:, :p]
+    df = len(t) - D.shape[1]
+    if df < 1:
+        return np.full(p, np.nan), np.full(p, np.nan)
+    b = np.r_[beta, mu, 0.0] if model == "nur" else np.asarray(beta, float)
+    s2 = float(np.sum((t - D @ b) ** 2)) / df
+    se = np.sqrt(np.maximum(np.diag(np.linalg.pinv(D.T @ D)) * s2, 0.0))[:p]
+    z = np.divide(np.asarray(beta, float), se, out=np.zeros(p), where=se > 0)
+    return se, 2.0 * _tdist.sf(np.abs(z), df=df)
 
 
 def _build_design_matrix(
@@ -590,6 +650,9 @@ def fit_cluster_ar1(
     x0[:p] = beta0
     x0[p] = 0.5
     x0[p + 1] = log(max(sigma0, 1e-4))
+    start = _gls_start(X, y, seg_ids, "ar1")
+    if start is not None:
+        x0[:p], x0[p], x0[p + 1] = np.clip(start[0], -coefficient_bound, coefficient_bound), start[1], log(max(start[4], 1e-4))
 
     if JAX_PRESENT:
         prev_idx, next_idx, seg_start_idx = _build_ar1_seg_indices(seg_ids)
@@ -656,6 +719,7 @@ def fit_cluster_ar1(
         rho = float(np.clip(rho_raw, -0.999, 0.999))
         sigma = float(np.exp(log_sig))
 
+    se, p_values = _temporal_inference(X, y, seg_ids, "ar1", beta, rho)
     resid = y - X @ beta
     rss = float(np.sum(resid ** 2))
     tss = float(np.sum((y - y.mean()) ** 2))
@@ -671,8 +735,8 @@ def fit_cluster_ar1(
         "tss": tss,
         "r2": r2,
         "adj_r2": 1.0 - (1.0 - r2) * (n - 1) / max(n - n_params, 1),
-        "se": np.full(p, np.nan),
-        "p_values": np.full(p, np.nan),
+        "se": se,
+        "p_values": p_values,
         "n": n,
         "col_names": col_names,
         "variables_used": list(variable_names),
@@ -749,6 +813,13 @@ def fit_cluster_ar2(
     x0[p] = np.arctanh(0.5)
     x0[p + 1] = np.arctanh(0.2)
     x0[p + 2] = log(max(sigma0, 1e-4))
+    start = _gls_start(X, y, seg_ids, "ar2")
+    if start is not None:
+        beta0, phi1, phi2, _, sigma0 = start
+        x0[:p] = np.clip(beta0, -coefficient_bound, coefficient_bound)
+        x0[p] = np.arctanh(np.clip(phi1 / (1.0 - phi2), -0.999, 0.999))
+        x0[p + 1] = np.arctanh(np.clip(phi2, -0.999, 0.999))
+        x0[p + 2] = log(max(sigma0, 1e-4))
 
     def neg_ll(params: np.ndarray) -> float:
         beta = params[:p]
@@ -776,7 +847,7 @@ def fit_cluster_ar2(
                 innovations = r[2:] - phi1 * r[1:-1] - phi2 * r[:-2]
                 total += 0.5 * ((length - 2) * log(2.0 * pi * sigma2)
                                 + np.sum(innovations ** 2) / sigma2)
-            return float(total + regularization_strength * np.sum(beta[1:p] ** 2))
+        return float(total + regularization_strength * np.sum(beta[1:p] ** 2))
 
     try:
         res = _scipy_minimize(
@@ -796,6 +867,7 @@ def fit_cluster_ar2(
     beta = params[:p]
     phi1, phi2 = _ar2_phi_from_raw(params[p], params[p + 1])
     sigma = float(np.exp(params[p + 2]))
+    se, p_values = _temporal_inference(X, y, seg_ids, "ar2", beta, phi1, phi2)
     resid = y - X @ beta
     y_hat = np.full(n, np.nan)
     for idx in segment_indices:
@@ -821,8 +893,8 @@ def fit_cluster_ar2(
         "tss": tss,
         "r2": r2,
         "adj_r2": 1.0 - (1.0 - r2) * (n - 1) / max(n - n_params, 1),
-        "se": np.full(p, np.nan),
-        "p_values": np.full(p, np.nan),
+        "se": se,
+        "p_values": p_values,
         "n": n,
         "col_names": col_names,
         "variables_used": list(variable_names),
@@ -901,6 +973,7 @@ def fit_cluster_random_walk(
         return None
 
     drift = float(beta_diff[0])
+    se, p_values = _temporal_inference(X_full, y_full, seg_ids, "random_walk", beta_diff)
     beta_rw = beta_diff[1:]
     resid_diff = Dy - X_diff @ beta_diff
     rss_diff = float(np.sum(resid_diff ** 2))
@@ -941,8 +1014,8 @@ def fit_cluster_random_walk(
         "tss": tss_orig,
         "r2": r2_orig,
         "adj_r2": 1.0 - (1.0 - r2_orig) * (n_valid - 1) / max(n_valid - n_params, 1),
-        "se": np.full(p_diff, np.nan),
-        "p_values": np.full(p_diff, np.nan),
+        "se": se,
+        "p_values": p_values,
         "n": n_diff,
         "n_orig": n_valid,
         "col_names": col_names_rw,
@@ -1023,16 +1096,14 @@ def fit_cluster_nur(
                 i0, i1 = seg_starts[s], seg_ends[s]
                 T = i1 - i0 + 1
                 for t in range(i0, i1 + 1):
-                    if t == i0:
+                    if t == i0:  # stationary variance; counted here only
+                        var_init = sigma2 / max(1.0 - rho ** 2, 1e-10)
                         r = y[t] - mu - X[t] @ beta
+                        total += 0.5 * log(2 * pi * var_init) + 0.5 * r ** 2 / var_init
                     else:
                         r = y[t] - rho * y[t - 1] - (1.0 - rho) * mu - X[t] @ beta
-                    total += r ** 2 / (2 * sigma2)
+                        total += r ** 2 / (2 * sigma2)
                 total += 0.5 * (T - 1) * log(2 * pi * sigma2)
-                if abs(rho) < 0.999:
-                    var_init = sigma2 / max(1.0 - rho ** 2, 1e-10)
-                    r0 = y[i0] - mu - X[i0] @ beta
-                    total += 0.5 * log(2 * pi * var_init) + 0.5 * r0 ** 2 / var_init
             return total + regularization_strength * np.sum(beta[1:p] ** 2)
 
     x0 = np.zeros(p + 3)
@@ -1040,6 +1111,11 @@ def fit_cluster_nur(
     x0[p] = 0.0
     x0[p + 1] = log(max(sigma0, 1e-4))
     x0[p + 2] = float(np.mean(y))
+    start = _gls_start(X, y, seg_ids, "nur", lo, min(hi, 0.9999))
+    if start is not None:
+        share = np.clip((start[1] - lo) / (hi - lo), 1e-4, 1 - 1e-4)
+        x0[:p] = np.clip(start[0], -coefficient_bound, coefficient_bound)
+        x0[p], x0[p + 1], x0[p + 2] = log(share / (1 - share)), log(max(start[4], 1e-4)), start[3]
 
     try:
         res = _scipy_minimize(
@@ -1057,6 +1133,8 @@ def fit_cluster_nur(
     rho = float(lo + (hi - lo) / (1.0 + np.exp(-params[p])))
     sigma = float(np.exp(params[p + 1]))
     mu = float(params[p + 2])
+
+    se, p_values = _temporal_inference(X, y, seg_ids, "nur", beta, rho, mu=mu)
 
     # Reconstruct predictions
     if NUMBA_AVAILABLE:
@@ -1092,8 +1170,8 @@ def fit_cluster_nur(
         "tss": tss,
         "r2": r2,
         "adj_r2": 1.0 - (1.0 - r2) * (valid.sum() - 1) / max(valid.sum() - n_params, 1),
-        "se": np.full(p, np.nan),
-        "p_values": np.full(p, np.nan),
+        "se": se,
+        "p_values": p_values,
         "n": int(valid.sum()),
         "col_names": col_names,
         "variables_used": list(variable_names),
@@ -1307,9 +1385,12 @@ class PavementCLROptimizer:
         Number of parallel workers for cluster fitting (-1 = all cores).
     temporal_model : str
         Per-cluster error structure used by the SA objective:
-        "ols" (default), "ar1", "random_walk", or "nur".  The AR(1) and
-        near-unit-root (NUR) likelihoods are accelerated by the optional
+        "ols" (default), "ar1", "ar2", "random_walk", or "nur".  The AR(1)
+        and near-unit-root (NUR) likelihoods are accelerated by the optional
         Numba kernels.  Forecast helpers assume the default OLS fits.
+        Variables are selected (and kept only if significant) for "ols"
+        only; use ``pavement_joint.PavementJointSearch`` to select variables
+        under every error structure.
     temporal_search : bool
         When True, each cluster's error structure is itself a decision
         variable mutated inside the SA loop and scored with the
