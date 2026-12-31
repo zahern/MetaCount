@@ -1164,6 +1164,38 @@ Full API and worked examples (game-day events with an issue-time forecast, and
 segment crash counts with exposure):
 [docs/spatial_temporal.md](https://github.com/zahern/MetaCount/blob/main/docs/spatial_temporal.md).
 
+### Ordinary days and events (game-day telematics)
+
+`fit_temporal_search` separates two time components of a count or a share: the
+ordinary day (clock and weekday) and what an event adds around its start.
+
+```python
+from metacountregressor import TemporalDesignConfig, fit_temporal_search
+
+# One row per segment and time bin. relative_hour is the time since kick-off;
+# leave it empty on days without a game.
+config = TemporalDesignConfig(day_col="date")
+search = fit_temporal_search(
+    df, "speeding", exposure_col="vehicles", base_terms=["lanes"], family="nb",
+    strategy="stepwise", design_config=config, n_splits=3)
+
+search.selected_spec                                 # clock, weekday, game pattern, ...
+model = search.fitted_model
+model.predict(df)                                    # without a game: the ordinary day only
+model.predict_components(df)                         # ordinary_day, game_extra, game_multiplier
+model.average_ordinary_day(df, day_col="date")       # average daily events without a game
+```
+
+- The data must include days without a game, or hours outside
+  `event_window=(-3, 5)`, to separate the two components. A model fitted on game
+  days only refuses to predict a day without a game.
+- `strategy="stepwise"` changes one decision at a time and scores it on whole
+  held-out fixtures and whole held-out days without a game.
+- `TemporalSpec(heterogeneity="segment_event")` lets the game effect differ
+  between segments while the ordinary day stays common.
+- `family="binomial"` or `"beta_binomial"` models the share, with the number of
+  observed vehicles in `exposure_col`. These have fixed coefficients only.
+
 ### Duration search
 
 ```python

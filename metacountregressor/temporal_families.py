@@ -176,7 +176,11 @@ def fit_temporal_model(
     feature_provenance: Any = None,
     forecast_horizon: Any = None,
 ) -> TemporalFittedModel:
-    """Fit one temporal specification with the production count likelihood.
+    """Fit one temporal specification.
+
+    ``family``: ``poisson``, ``nb`` or ``nb1`` for counts, fitted with the
+    production count likelihood; ``binomial`` or ``beta_binomial`` for a share,
+    with the number of trials in ``exposure_col``.
 
     When ``forecast_issue_time`` or ``feature_provenance`` is supplied, model
     features must be available at the forecast issue time.
@@ -222,8 +226,10 @@ def fit_temporal_search(
     use_cache: bool = True,
     warm_start: bool = True,
     refit: bool = True,
-    min_improvement: float = 1e-9,
+    min_improvement: Optional[float] = None,
     expand_neighbours: bool = False,
+    strategy: str = "inventory",
+    criterion: Optional[str] = None,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
     forecast_horizon: Any = None,
@@ -240,6 +246,18 @@ def fit_temporal_search(
     one-group perturbations from :func:`temporal_neighbours`.  Models whose
     held-out deviance is within ``min_improvement`` of the best deviance are
     compared by complexity, so a simpler specification wins ties.
+
+    ``strategy="stepwise"`` searches instead of comparing a fixed list: from no
+    temporal terms (or from ``specs``) it changes one decision at a time - the
+    clock pattern, the weekday, the game pattern or an interaction - until
+    held-out prediction stops improving, and then compares the heterogeneity
+    options once for the patterns found.  ``criterion`` is ``"deviance"`` (default for the inventory) or ``"log_score"``, the
+    held-out log probability (default for stepwise; prefer it for negative
+    binomials, whose deviance also falls when the dispersion grows).
+
+    Rows without a game have a missing relative hour, see
+    :class:`TemporalDesignConfig`.  Every fold then holds out both whole
+    fixtures and whole days without a game.
 
     A cache hit reuses the stored fold predictions and fitted state without
     calling ``_predict_from_state``.  Pass ``use_cache=False`` or a fresh
@@ -266,6 +284,8 @@ def fit_temporal_search(
         refit=refit,
         min_improvement=min_improvement,
         expand_neighbours=expand_neighbours,
+        strategy=strategy,
+        criterion=criterion,
         forecast_issue_time=forecast_issue_time,
         feature_provenance=feature_provenance,
         forecast_horizon=forecast_horizon,

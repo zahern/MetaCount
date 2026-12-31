@@ -33,6 +33,8 @@ class WarmStartState:
     family: str
     baseline: TemporalBaseline
     fit_summary: dict[str, Any] = field(default_factory=dict)
+    # segment -> (deviations from the mean coefficients, their covariance)
+    segment_effects: dict[str, Any] = field(default_factory=dict)
 
 
 def _serialise_warm_state(state: WarmStartState) -> dict[str, Any]:
@@ -46,6 +48,10 @@ def _serialise_warm_state(state: WarmStartState) -> dict[str, Any]:
         "family": state.family,
         "baseline": state.baseline.to_dict(),
         "fit_summary": _json_safe(state.fit_summary),
+        "segment_effects": {
+            name: [np.asarray(part).tolist() for part in parts]
+            for name, parts in state.segment_effects.items()
+        },
     }
 
 
@@ -63,6 +69,10 @@ def _deserialise_warm_state(payload: Mapping[str, Any]) -> WarmStartState:
             payload.get("baseline", {})
         ),
         fit_summary=dict(payload.get("fit_summary", {})),
+        segment_effects={
+            name: tuple(np.asarray(part, dtype=float) for part in parts)
+            for name, parts in payload.get("segment_effects", {}).items()
+        },
     )
 
 

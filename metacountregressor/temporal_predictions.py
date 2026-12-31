@@ -13,12 +13,14 @@ try:
         TemporalSearchResult,
         _predictive_interval,
     )
+    from .temporal_shares import SHARE_FAMILIES
 except ImportError:  # flat module imports
     from temporal_fitting import (
         TemporalFittedModel,
         TemporalSearchResult,
         _predictive_interval,
     )
+    from temporal_shares import SHARE_FAMILIES
 
 __all__ = [
     "compare_temporal_forecast_surfaces",
@@ -88,6 +90,7 @@ def export_segment_bin_predictions(
     bin_col: str = "bin",
     level: float = 0.90,
     include_uncertainty: bool = True,
+    include_components: bool = False,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
     target_time: Any = None,
@@ -103,6 +106,11 @@ def export_segment_bin_predictions(
     Supplying ``forecast_issue_time``, ``target_time`` or
     ``forecast_horizon`` adds the corresponding forecast metadata columns to
     the export; existing calls without these arguments keep the old columns.
+
+    ``include_components`` adds, for each outcome, the prediction for the same
+    row without a game (``pred_speeding_ordinary_day``) and what the game adds
+    (``pred_speeding_game_extra``); see
+    :meth:`TemporalFittedModel.predict_components`.
     """
     speeding = _coerce_fitted_model(speeding_model, role="speeding")
     braking = _coerce_fitted_model(braking_model, role="braking")
@@ -141,16 +149,22 @@ def export_segment_bin_predictions(
     output["pred_speeding"] = speeding_mean
     output["pred_braking"] = braking_mean
     if include_uncertainty:
-        speeding_lower, speeding_upper = _predictive_interval(
-            speeding_mean, speeding.state, level=level
-        )
-        braking_lower, braking_upper = _predictive_interval(
-            braking_mean, braking.state, level=level
-        )
+        def interval(model: TemporalFittedModel, mean: np.ndarray):
+            if model.state.family in SHARE_FAMILIES:
+                return model.predict_interval(frame, level=level)
+            return _predictive_interval(mean, model.state, level=level)
+
+        speeding_lower, speeding_upper = interval(speeding, speeding_mean)
+        braking_lower, braking_upper = interval(braking, braking_mean)
         output["pred_speeding_lower"] = speeding_lower
         output["pred_speeding_upper"] = speeding_upper
         output["pred_braking_lower"] = braking_lower
         output["pred_braking_upper"] = braking_upper
+    if include_components:
+        for name, model in (("speeding", speeding), ("braking", braking)):
+            parts = model.predict_components(frame)
+            for part in ("ordinary_day", "game_extra"):
+                output[f"pred_{name}_{part}"] = parts[part].to_numpy()
     return output
 
 
