@@ -6,6 +6,7 @@ import hashlib
 import json
 import sys
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any, Callable, Hashable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -16,6 +17,7 @@ try:
     from .experiment_package import ExperimentBuilder
     from .main_hpc import predict_model
     from .main_hpc_lc_patch import (
+        ModelSpec,
         build_model_from_manual_spec,
         build_param_index,
     )
@@ -29,14 +31,21 @@ try:
         _stable_hash,
         build_temporal_design,
         default_temporal_specs,
+        no_game_rows,
         temporal_neighbours,
+        without_game,
     )
     from .temporal_history import TemporalModelHistory, WarmStartState
+    from .temporal_segments import fit_segment_model, segment_log_mean
+    from .temporal_shares import (
+        SHARE_FAMILIES, check_trials, fit_share, share_deviance, share_interval, share_log_pmf,
+    )
     from .validation import ValidationFolds, make_folds
 except ImportError:  # flat module imports
     from experiment_package import ExperimentBuilder
     from main_hpc import predict_model
     from main_hpc_lc_patch import (
+        ModelSpec,
         build_model_from_manual_spec,
         build_param_index,
     )
@@ -50,9 +59,15 @@ except ImportError:  # flat module imports
         _stable_hash,
         build_temporal_design,
         default_temporal_specs,
+        no_game_rows,
         temporal_neighbours,
+        without_game,
     )
     from temporal_history import TemporalModelHistory, WarmStartState
+    from temporal_segments import fit_segment_model, segment_log_mean
+    from temporal_shares import (
+        SHARE_FAMILIES, check_trials, fit_share, share_deviance, share_interval, share_log_pmf,
+    )
     from validation import ValidationFolds, make_folds
 
 try:
@@ -100,7 +115,12 @@ _UNSET = object()
 
 @dataclass
 class TemporalFittedModel:
-    """A temporal count model fitted through the production likelihood."""
+    """A fitted temporal model.
+
+    Counts are fitted through the production likelihood.  For the share
+    families (``binomial``, ``beta_binomial``) the exposure column holds the
+    trials, and predictions are expected counts out of those trials.
+    """
 
     state: WarmStartState
     design: TemporalFamilyDesign
@@ -153,7 +173,10 @@ class TemporalFittedModel:
 
         When ``forecast_issue_time`` or ``feature_provenance`` is supplied,
         feature availability is validated before the design is built.
+
+        Rows without a game get the ordinary daily pattern only.
         """
+        frame = _name_ordinary_days(frame, self.config, self.fixture_col)
         design = build_temporal_design(
             frame,
             self.spec,
@@ -186,15 +209,110 @@ class TemporalFittedModel:
         target_time: Any = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return observation-level predictive intervals for counts."""
-        return _predictive_interval(
-            self.predict(
-                frame,
-                forecast_issue_time=forecast_issue_time,
-                feature_provenance=feature_provenance,
-                target_time=target_time,
-            ),
-            self.state,
-            level=level,
+        mean = self.predict(
+            frame,
+            forecast_issue_time=forecast_issue_time,
+            feature_provenance=feature_provenance,
+            target_time=target_time,
+        )
+        if self.state.family in SHARE_FAMILIES:
+            trials = _trials(frame, self.exposure_col)
+            return share_interval(
+                trials, _share(mean, trials), level, _precision(self.state)
+            )
+        return _predictive_interval(mean, self.state, level=level)
+
+    def predict_components(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Split each prediction into the ordinary day and the game.
+
+        ``ordinary_day`` is the prediction for the same place, clock time and
+        weekday without a game; ``game_extra`` is what the game adds to it and
+        ``game_multiplier`` the ratio (1 without a game).  With
+        ``heterogeneity="segment_event"``, ``segment_game_multiplier`` says how
+        the game multiplier of this segment compares with the average segment.
+        Share models add ``share`` and ``share_ordinary_day``.
+
+        The model must have been fitted on data with days without a game, or
+        have no event terms.
+        """
+        predicted = self.predict(frame)
+        ordinary = self.predict(without_game(frame, self.config))
+
+        def ratio(top: np.ndarray, bottom: np.ndarray) -> np.ndarray:
+            return np.divide(
+                top, bottom, out=np.ones(len(top)), where=bottom > 0
+            )
+
+        out = pd.DataFrame(
+            {
+                "predicted": predicted,
+                "ordinary_day": ordinary,
+                "game_extra": predicted - ordinary,
+                "game_multiplier": ratio(predicted, ordinary),
+            },
+            index=frame.index,
+        )
+        if self.spec.heterogeneity == "segment_event":
+            average = replace(
+                self, state=replace(self.state, segment_effects={})
+            )
+            out["segment_game_multiplier"] = ratio(
+                predicted, average.predict(frame)
+            )
+        if self.state.family in SHARE_FAMILIES:
+            # From the model rather than the ratio, so that rows without
+            # trials have a share as well.
+            one = frame.copy()
+            one[self.exposure_col] = 1
+            out["share"] = self.predict(one)
+            out["share_ordinary_day"] = self.predict(
+                without_game(one, self.config)
+            )
+        return out
+
+    def average_ordinary_day(
+        self,
+        frame: pd.DataFrame,
+        *,
+        day_col: Optional[str] = None,
+        by: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """Average daily predicted events on a day without a game.
+
+        ``frame`` has the rows of one or more whole days.  Predictions are made
+        as if none of those days had a game, summed over each day and averaged
+        over the days.  ``day_col`` names the day (the configured ``day_col``
+        by default); without one the frame is taken to be a single day.
+        ``by``: one row per group, the segment by default; ``()`` for the total.
+        """
+        day_col = day_col or self.config.day_col
+        if by is None:
+            by = [self.segment_col] if self.segment_col in frame.columns else []
+        by = [by] if isinstance(by, str) else list(by)
+        missing = [
+            name for name in by + ([day_col] if day_col else [])
+            if name not in frame.columns
+        ]
+        if missing:
+            raise ValueError(f"frame is missing column(s) {missing}")
+        work = frame[by].reset_index(drop=True).copy()
+        work["__day__"] = frame[day_col].to_numpy() if day_col else 0
+        if work["__day__"].isna().any():
+            raise ValueError(f"day column {day_col!r} has missing values")
+        work["predicted_per_day"] = self.predict(
+            without_game(frame, self.config)
+        )
+        daily = work.groupby(by + ["__day__"], observed=True)[
+            "predicted_per_day"
+        ].sum()
+        if not by:
+            return pd.DataFrame(
+                {"predicted_per_day": [daily.mean()], "n_days": [len(daily)]}
+            )
+        return (
+            daily.groupby(level=by, observed=True)
+            .agg(predicted_per_day="mean", n_days="size")
+            .reset_index()
         )
 
 
@@ -270,6 +388,136 @@ class TemporalSearchResult:
             feature_provenance=feature_provenance,
             target_time=target_time,
         )
+
+
+def _name_ordinary_days(
+    frame: pd.DataFrame, config: TemporalDesignConfig, fixture_col: str
+) -> pd.DataFrame:
+    """Give rows without a game their day as fixture identifier."""
+    if config.day_col is None:
+        return frame
+    ordinary = no_game_rows(frame, config)
+    if not ordinary.any():
+        return frame
+    if config.day_col not in frame.columns:
+        raise ValueError(f"frame is missing day column {config.day_col!r}")
+    day = frame[config.day_col]
+    if day[ordinary].isna().any():
+        raise ValueError(f"day column {config.day_col!r} has missing values")
+    out = frame.copy()
+    fixture = (
+        frame[fixture_col]
+        if fixture_col in frame.columns
+        else pd.Series(np.nan, index=frame.index)
+    )
+    names = fixture.astype(object).to_numpy().copy()
+    names[ordinary] = [f"no game {value}" for value in day[ordinary]]
+    names[~ordinary] = [
+        value if pd.isna(value) else str(value) for value in names[~ordinary]
+    ]
+    out[fixture_col] = names
+    return out
+
+
+def _game_and_ordinary_folds(
+    frame: pd.DataFrame,
+    ordinary: np.ndarray,
+    fixture_col: str,
+    n_splits: int,
+    random_state: int,
+) -> ValidationFolds:
+    """Whole fixtures and whole ordinary days, both kinds in every fold."""
+    labels = np.zeros(len(frame), dtype=int)
+    for rows, kind in ((~ordinary, "games"), (ordinary, "days without a game")):
+        groups = frame.loc[rows, fixture_col]
+        if groups.nunique() < n_splits:
+            raise ValueError(
+                f"{n_splits} folds need at least {n_splits} different {kind}; "
+                f"{fixture_col!r} names {groups.nunique()}. Set day_col in "
+                "TemporalDesignConfig to hold out days without a game by day."
+            )
+        labels[rows] = make_folds(
+            frame.index[rows], groups=groups.to_numpy(), n_splits=n_splits,
+            random_state=random_state,
+        ).assignments
+    return make_folds(
+        frame, fold_ids=labels, groups=frame[fixture_col].to_numpy()
+    )
+
+
+def _trials(frame: pd.DataFrame, exposure_col: Optional[str]) -> np.ndarray:
+    if exposure_col is None:
+        raise ValueError("share families need exposure_col, the number of trials")
+    if exposure_col not in frame.columns:
+        raise ValueError(f"frame is missing trials column {exposure_col!r}")
+    trials = pd.to_numeric(frame[exposure_col], errors="raise").to_numpy(dtype=float)
+    if not np.isfinite(trials).all() or (trials < 0).any():
+        raise ValueError(f"trials column {exposure_col!r} must be finite and non-negative")
+    return trials
+
+
+def _share(mean: np.ndarray, trials: np.ndarray) -> np.ndarray:
+    return np.divide(mean, trials, out=np.zeros(len(trials)), where=trials > 0)
+
+
+def _precision(state: WarmStartState) -> Optional[float]:
+    if state.family != "beta_binomial":
+        return None
+    return float(np.exp(state.params[int(state.param_index["log_precision"])]))
+
+
+def _log_score(
+    y: np.ndarray, mean: np.ndarray, state: WarmStartState, trials: np.ndarray
+) -> float:
+    """Log probability of held-out outcomes at the predicted means."""
+    if state.family in SHARE_FAMILIES:
+        return float(
+            share_log_pmf(
+                y, trials, np.clip(_share(mean, trials), 1e-12, 1 - 1e-12),
+                _precision(state),
+            ).sum()
+        )
+    positive = mean > 0
+    if (y[~positive] > 0).any():
+        return float("-inf")
+    y, mu = y[positive], mean[positive]
+    alpha = _fit_alpha_from_state(state)
+    if state.family == "nb" and alpha > 1e-10:
+        score = scipy_stats.nbinom.logpmf(y, 1 / alpha, 1 / (1 + alpha * mu))
+    elif state.family == "nb1" and alpha > 1e-10:
+        score = scipy_stats.nbinom.logpmf(y, mu / alpha, 1 / (1 + alpha))
+    else:
+        score = scipy_stats.poisson.logpmf(y, mu)
+    return float(np.sum(score))
+
+
+def _segment_parts(
+    state: WarmStartState, work: pd.DataFrame
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Linear predictor at the mean coefficients, the varying columns, their SDs and the segments."""
+    index, params = state.param_index, np.asarray(state.params, dtype=float)
+    fixed = [str(name) for name in state.model_spec.fixed_names]
+    grouped = [str(name) for name in state.model_spec.grouped_names]
+
+    def columns(names: Sequence[str]) -> np.ndarray:
+        return np.column_stack(
+            [
+                np.ones(len(work))
+                if name == "__INTERCEPT__"
+                else work[name].to_numpy(dtype=float)
+                for name in names
+            ]
+            or [np.zeros((len(work), 0))]
+        )
+
+    beta = params[slice(*index["fixed"])]
+    if len(beta) != len(fixed):
+        raise RuntimeError("fixed coefficients do not match their names")
+    varying = columns(grouped)
+    eta = columns(fixed) @ beta + varying @ params[slice(*index["group_mean"])]
+    eta = eta + work[_LOG_EXPOSURE].to_numpy(dtype=float)
+    segments = work[state.manual_spec["group_id_col"]].to_numpy()
+    return eta, varying, np.exp(params[slice(*index["group_sd"])]), segments
 
 
 def _validate_outcome_and_exposure(
@@ -387,6 +635,7 @@ def _build_manual_spec(
     temporal_spec: TemporalSpec,
     family: str,
     group_id_col: Optional[str],
+    event_columns: Sequence[str] = (),
 ) -> dict[str, Any]:
     if temporal_spec.heterogeneity == "none":
         fixed = list(base_terms) + list(design_columns)
@@ -395,6 +644,15 @@ def _build_manual_spec(
     elif temporal_spec.heterogeneity in ("grouped", "segment_effects"):
         fixed = list(base_terms)
         grouped = [f"{column}:normal" for column in design_columns]
+        random_terms = []
+    elif temporal_spec.heterogeneity == "segment_event":
+        varying = set(event_columns)
+        fixed = list(base_terms) + [
+            column for column in design_columns if column not in varying
+        ]
+        grouped = [
+            f"{column}:normal" for column in design_columns if column in varying
+        ]
         random_terms = []
     elif temporal_spec.heterogeneity == "random_coefficients":
         fixed = list(base_terms)
@@ -420,10 +678,10 @@ def _heterogeneity_group_column(
 ) -> Optional[str]:
     if temporal_spec.heterogeneity == "grouped":
         return group_col or fixture_col
-    if temporal_spec.heterogeneity == "segment_effects":
+    if temporal_spec.heterogeneity in ("segment_effects", "segment_event"):
         if segment_col is None:
             raise ValueError(
-                "segment_effects requires segment_col to be set"
+                f"{temporal_spec.heterogeneity} requires segment_col to be set"
             )
         return segment_col
     return None
@@ -723,6 +981,20 @@ def _predict_from_state(
     row_id_col: str,
     R: int,
 ) -> np.ndarray:
+    if state.family in SHARE_FAMILIES:
+        trials = _trials(frame, exposure_col)
+        eta = np.zeros(len(frame))
+        for name, value in zip(state.model_spec.fixed_names, state.params):
+            source = design.features if name in design.features else frame
+            eta += value * (
+                1.0
+                if name == "__INTERCEPT__"
+                else source[name].to_numpy(dtype=float)
+            )
+        prediction = trials / (1.0 + np.exp(-np.clip(eta, -500, 500)))
+        if not np.isfinite(prediction).all():
+            raise RuntimeError("temporal model produced non-finite predictions")
+        return prediction
     _, exposure = _validate_outcome_and_exposure(
         frame, outcome_col, exposure_col, fork="predict"
     )
@@ -756,6 +1028,18 @@ def _predict_from_state(
             f"prediction frame is missing group column {group_id_col!r} "
             f"needed by heterogeneity={state.temporal_spec.heterogeneity!r}"
         )
+    if (
+        state.temporal_spec.heterogeneity == "segment_event"
+        and state.model_spec.grouped_names
+    ):
+        eta, varying, sd, segments = _segment_parts(state, work)
+        prediction = np.exp(
+            eta + segment_log_mean(varying, segments, state.segment_effects, sd)
+        )
+        prediction[exposure == 0.0] = 0.0
+        if not np.isfinite(prediction).all():
+            raise RuntimeError("temporal model produced non-finite predictions")
+        return prediction
     data, data_spec = build_model_from_manual_spec(
         df=work,
         manual_spec=manual_spec,
@@ -854,6 +1138,101 @@ def _fit_manual_with_retry(
     raise RuntimeError("temporal fit did not run")  # pragma: no cover
 
 
+def _terms_matrix(frame: pd.DataFrame, terms: Sequence[Any]) -> tuple[list[str], np.ndarray]:
+    names = [str(term).split(":")[0] for term in terms if term != "__INTERCEPT__"]
+    columns = [frame[name].to_numpy(dtype=float) for name in names]
+    return names, np.column_stack(columns or [np.zeros((len(frame), 0))])
+
+
+def _summary(
+    fit: Mapping[str, Any], n_obs: int, names: Sequence[str]
+) -> dict[str, Any]:
+    """Fit statistics, and ``coefficients``: name -> [estimate, standard error]."""
+    n_params = len(fit["params"])
+    errors = np.sqrt(np.maximum(np.diag(fit["cov"]), 0.0))
+    return {
+        "loglik": fit["loglik"],
+        "num_parm": n_params,
+        "n_obs": n_obs,
+        "aic": 2 * n_params - 2 * fit["loglik"],
+        "bic": float(np.log(n_obs) * n_params - 2 * fit["loglik"]),
+        "coefficients": {
+            name: [float(value), float(error)]
+            for name, value, error in zip(names, fit["params"], errors)
+        },
+    }
+
+
+def _fit_segment_event_model(
+    frame: pd.DataFrame,
+    manual_spec: Mapping[str, Any],
+    outcome_col: str,
+    family: str,
+) -> dict[str, Any]:
+    """Fit game effects that differ between segments, in the count engine's format."""
+    fixed, X = _terms_matrix(frame, manual_spec["fixed_terms"])
+    grouped, Z = _terms_matrix(frame, manual_spec["grouped_terms"])
+    fit = fit_segment_model(
+        frame[outcome_col], frame[_LOG_EXPOSURE],
+        np.column_stack([np.ones(len(frame)), X]), Z,
+        frame[manual_spec["group_id_col"]], family,
+    )
+    names, k = ("__INTERCEPT__", *fixed), len(fixed) + 1
+    p, q = k + len(grouped), k + 2 * len(grouped)
+    index: dict[str, Any] = {
+        "fixed": (0, k), "group_mean": (k, p), "group_sd": (p, q),
+        "total_params": len(fit["params"]),
+    }
+    if family in _NB_FAMILIES:
+        index["dispersion"] = q
+    return {
+        "result": SimpleNamespace(params=fit["params"]),
+        "spec": ModelSpec(
+            Kf=k, Kr_ind=0, Kr_cor=0, Kg=len(grouped), Kh=0, model=family,
+            fixed_names=names, grouped_names=tuple(grouped),
+            grouped_dists=("normal",) * len(grouped),
+        ),
+        "param_index": index,
+        "segment_effects": fit["segment_effects"],
+        "summary": _summary(
+            fit, len(frame),
+            [*names, *grouped, *(f"log_sd:{name}" for name in grouped)],
+        ),
+    }
+
+
+def _fit_share_model(
+    frame: pd.DataFrame,
+    manual_spec: Mapping[str, Any],
+    outcome_col: str,
+    trials_col: str,
+    family: str,
+) -> dict[str, Any]:
+    """Fit a share model and describe it the way the count engine does."""
+    terms, X = _terms_matrix(frame, manual_spec["fixed_terms"])
+    names, k = ("__INTERCEPT__", *terms), len(terms) + 1
+    fit = fit_share(
+        np.column_stack([np.ones(len(frame)), X]),
+        frame[outcome_col], frame[trials_col], family,
+    )
+    params = fit["params"]
+    index: dict[str, Any] = {"fixed": (0, k), "total_params": len(params)}
+    if family == "beta_binomial":
+        index["log_precision"] = k
+    return {
+        "result": SimpleNamespace(params=params),
+        "spec": ModelSpec(
+            Kf=k, Kr_ind=0, Kr_cor=0, Kg=0, Kh=0, model=family, fixed_names=names
+        ),
+        "param_index": index,
+        "summary": {
+            **_summary(fit, fit["n_obs"], names),
+            "precision": fit["precision"],
+            "precision_at_limit": fit["precision_at_limit"],
+        },
+    }
+
+
 _OutcomeFitResult = tuple[
     dict[str, Any],
     Optional[WarmStartState],
@@ -889,8 +1268,20 @@ def _fit_outcome_on_train(
     test_feature_provenance: Any = _UNSET,
 ) -> _OutcomeFitResult:
     spec.validate()
-    if family not in _COUNT_FAMILIES:
-        raise ValueError("family must be 'poisson', 'nb' or 'nb1'")
+    shares = family in SHARE_FAMILIES
+    if family not in _COUNT_FAMILIES and not shares:
+        raise ValueError(
+            "family must be 'poisson', 'nb' or 'nb1' for counts, or "
+            "'binomial' or 'beta_binomial' for shares"
+        )
+    if shares and spec.heterogeneity != "none":
+        raise ValueError(
+            f"family {family!r} supports heterogeneity='none' only; got "
+            f"{spec.heterogeneity!r}"
+        )
+    train_frame = _name_ordinary_days(train_frame, design_config, fixture_col)
+    if test_frame is not None:
+        test_frame = _name_ordinary_days(test_frame, design_config, fixture_col)
     if outcome_col in base_terms:
         raise ValueError(
             f"outcome column {outcome_col!r} cannot also be a base term; "
@@ -901,9 +1292,18 @@ def _fit_outcome_on_train(
             f"exposure column {exposure_col!r} cannot also be a base term; "
             "exposure enters as the offset, not as a free predictor"
         )
-    y, exposure = _validate_outcome_and_exposure(
-        train_frame, outcome_col, exposure_col, fork="fit"
-    )
+    if shares:
+        if outcome_col not in train_frame.columns:
+            raise ValueError(f"frame is missing outcome column {outcome_col!r}")
+        if exposure_col == outcome_col:
+            raise ValueError("the outcome cannot also be the number of trials")
+        exposure = _trials(train_frame, exposure_col)
+        y = pd.to_numeric(train_frame[outcome_col], errors="raise").to_numpy(float)
+        check_trials(y, exposure, outcome_col, str(exposure_col))
+    else:
+        y, exposure = _validate_outcome_and_exposure(
+            train_frame, outcome_col, exposure_col, fork="fit"
+        )
     design = build_temporal_design(
         train_frame,
         spec,
@@ -1020,6 +1420,7 @@ def _fit_outcome_on_train(
         temporal_spec=spec,
         family=family,
         group_id_col=group_id_col,
+        event_columns=design.groups.get("event", ()),
     )
     builder = ExperimentBuilder(
         df=fit_frame,
@@ -1039,7 +1440,7 @@ def _fit_outcome_on_train(
     feature_terms = tuple(list(base_terms) + list(design.columns))
     warm_report: Optional[dict[str, Any]] = None
     init_params: Optional[np.ndarray] = None
-    if warm_start and history is not None:
+    if warm_start and history is not None and not shares:
         previous = history.find_warm_state(warm_context, feature_terms)
         if previous is not None:
             init_params, warm_report = _align_warm_start(
@@ -1092,13 +1493,22 @@ def _fit_outcome_on_train(
         "error": None,
     }
     try:
-        fit, fit_attempts = _fit_manual_with_retry(
-            builder,
-            manual_spec,
-            family=family,
-            R=R,
-            init_params=init_params,
-        )
+        if shares:
+            fit, fit_attempts = _fit_share_model(
+                fit_frame, manual_spec, outcome_col, exposure_col, family
+            ), 1
+        elif spec.heterogeneity == "segment_event" and manual_spec["grouped_terms"]:
+            fit, fit_attempts = _fit_segment_event_model(
+                fit_frame, manual_spec, outcome_col, family
+            ), 1
+        else:
+            fit, fit_attempts = _fit_manual_with_retry(
+                builder,
+                manual_spec,
+                family=family,
+                R=R,
+                init_params=init_params,
+            )
         summary = dict(fit.get("summary", {}))
         loglik = float(summary.get("loglik", float("nan")))
         aic = float(summary.get("aic", float("nan")))
@@ -1118,6 +1528,7 @@ def _fit_outcome_on_train(
             family=family,
             baseline=design.baseline,
             fit_summary=summary,
+            segment_effects=dict(fit.get("segment_effects", {})),
         )
         record.update(
             {
@@ -1144,9 +1555,16 @@ def _fit_outcome_on_train(
         predictions: Optional[pd.Series] = None
         heldout_metrics: Optional[dict[str, Any]] = None
         if test_frame is not None:
-            test_y, test_exposure = _validate_outcome_and_exposure(
-                test_frame, outcome_col, exposure_col, fork="predict"
-            )
+            if shares:
+                test_exposure = _trials(test_frame, exposure_col)
+                test_y = pd.to_numeric(
+                    test_frame[outcome_col], errors="raise"
+                ).to_numpy(float)
+                check_trials(test_y, test_exposure, outcome_col, str(exposure_col))
+            else:
+                test_y, test_exposure = _validate_outcome_and_exposure(
+                    test_frame, outcome_col, exposure_col, fork="predict"
+                )
             test_issue = (
                 forecast_issue_time
                 if test_forecast_issue_time is _UNSET
@@ -1183,9 +1601,14 @@ def _fit_outcome_on_train(
                 name="predicted_mean",
             )
             alpha = _fit_alpha_from_state(state)
-            deviance = _count_deviance(
-                test_y, prediction, family=family, alpha=alpha
-            )
+            if shares:
+                deviance = share_deviance(
+                    test_y, test_exposure, _share(prediction, test_exposure)
+                )
+            else:
+                deviance = _count_deviance(
+                    test_y, prediction, family=family, alpha=alpha
+                )
             if not np.isfinite(deviance):
                 raise RuntimeError(
                     "non-finite held-out deviance from temporal fit"
@@ -1212,6 +1635,9 @@ def _fit_outcome_on_train(
                 "calibration": calibration,
                 "temporal_ranking": ranking,
                 "n_test_rows": int(len(test_frame)),
+                "held_out_log_score": _log_score(
+                    test_y, prediction, state, test_exposure
+                ),
             }
             record.update(heldout_metrics)
         if history is not None:
@@ -1364,6 +1790,7 @@ def _summarise_candidate(
         "mean_bic": float("nan"),
         "held_out_deviance": float("inf"),
         "held_out_deviance_per_row": float("inf"),
+        "held_out_log_score": float("nan"),
         "calibration": float("nan"),
         "temporal_ranking": float("nan"),
         "warm_started": False,
@@ -1399,6 +1826,12 @@ def _summarise_candidate(
                 "held_out_deviance": heldout_total,
                 "held_out_deviance_per_row": (
                     heldout_total / max(heldout_rows, 1)
+                ),
+                "held_out_log_score": float(
+                    sum(
+                        float(entry.get("held_out_log_score", float("nan")))
+                        for entry in fold_records
+                    )
                 ),
                 "calibration": mean_of("calibration", finite_only=True),
                 "temporal_ranking": mean_of(
@@ -1549,8 +1982,10 @@ def fit_temporal_search(
     use_cache: bool = True,
     warm_start: bool = True,
     refit: bool = True,
-    min_improvement: float = 1e-9,
+    min_improvement: Optional[float] = None,
     expand_neighbours: bool = False,
+    strategy: str = "inventory",
+    criterion: Optional[str] = None,
     forecast_issue_time: Any = None,
     feature_provenance: Any = None,
     forecast_horizon: Any = None,
@@ -1569,6 +2004,23 @@ def fit_temporal_search(
     held-out deviance is within ``min_improvement`` of the best deviance are
     compared by complexity, so a simpler specification wins ties.
 
+    ``strategy="stepwise"`` searches instead of comparing a fixed list.  It
+    starts from no temporal terms (or from ``specs``) and changes one decision
+    at a time - the clock pattern, the weekday, the game pattern or an
+    interaction - keeping the best change until none improves held-out
+    prediction by more than ``min_improvement`` (2 by default here, so that
+    noise in the held-out score adds no terms).  Coefficients that vary
+    (heterogeneity) are then compared once for the patterns found.
+
+    ``criterion``: ``"deviance"`` (the default for the inventory) or
+    ``"log_score"``, the held-out log probability (the default for stepwise).
+    Prefer the log score with a negative binomial: each candidate has its own
+    dispersion, and a larger dispersion lowers the deviance by itself.
+
+    Days without a game may be among the rows, see
+    :class:`TemporalDesignConfig`; every fold then holds out both whole
+    fixtures and whole days without a game.
+
     A cache hit reuses the stored fold predictions and fitted state without
     calling ``_predict_from_state``.  Pass ``use_cache=False`` or a fresh
     history to run a patched prediction hook on held-out predictions again.
@@ -1581,6 +2033,8 @@ def fit_temporal_search(
     )
     if not isinstance(frame, pd.DataFrame):
         raise TypeError("frame must be a pandas DataFrame")
+    if min_improvement is None:
+        min_improvement = 2.0 if strategy == "stepwise" else 1e-9
     if not np.isfinite(float(min_improvement)) or float(min_improvement) < 0:
         raise ValueError("min_improvement must be finite and non-negative")
     if frame.empty:
@@ -1592,6 +2046,14 @@ def fit_temporal_search(
             raise ValueError(
                 f"base term {term!r} is not a column of frame"
             )
+    if strategy not in ("inventory", "stepwise"):
+        raise ValueError("strategy must be 'inventory' or 'stepwise'")
+    criterion = criterion or (
+        "log_score" if strategy == "stepwise" else "deviance"
+    )
+    if criterion not in ("deviance", "log_score"):
+        raise ValueError("criterion must be 'deviance' or 'log_score'")
+    frame = _name_ordinary_days(frame, cfg, fixture_col)
     if fixture_col not in frame.columns:
         raise ValueError(f"frame is missing fixture column {fixture_col!r}")
     if frame[fixture_col].isna().any():
@@ -1608,7 +2070,16 @@ def fit_temporal_search(
             n_rows=len(working),
             required_features=tuple(base_terms),
         )
-    if folds is None:
+    ordinary = (
+        no_game_rows(working, cfg)
+        if cfg.relative_hour_col in working.columns
+        else np.zeros(len(working), dtype=bool)
+    )
+    if folds is None and ordinary.any() and not ordinary.all():
+        folds = _game_and_ordinary_folds(
+            working, ordinary, fixture_col, int(n_splits), random_state
+        )
+    elif folds is None:
         folds = make_folds(
             working,
             groups=working[fixture_col],
@@ -1655,7 +2126,11 @@ def fit_temporal_search(
         forecast_horizon=forecast_horizon,
     )
 
-    if specs is None:
+    if specs is None and strategy == "stepwise":
+        candidate_specs = [
+            TemporalSpec("none", calendar="none", event="none")
+        ]
+    elif specs is None:
         candidate_specs = default_specs(
             working,
             fixture_col=fixture_col,
@@ -1663,6 +2138,10 @@ def fit_temporal_search(
             group_col=group_col,
             config=cfg,
         )
+        if family in SHARE_FAMILIES:
+            candidate_specs = [
+                spec for spec in candidate_specs if spec.heterogeneity == "none"
+            ]
     else:
         candidate_specs = list(specs)
         if not candidate_specs:
@@ -1695,11 +2174,13 @@ def fit_temporal_search(
     unique_specs: list[TemporalSpec] = []
     seen_canonical: set[str] = set()
     seen_designs: dict[str, str] = {}
-    for spec in sorted(candidate_specs, key=lambda item: item.complexity_key()):
+
+    def admit(spec: TemporalSpec) -> bool:
+        """Reject a specification that repeats an earlier one."""
         canonical = spec.canonical_hash()
         if canonical in seen_canonical:
             history.add_rejected(spec, "duplicate_canonical_spec")
-            continue
+            return False
         full_design = build_temporal_design(working, spec, cfg, baseline=None)
         signature = full_design.signature()
         # Heterogeneity changes the fitted coefficient structure even when the
@@ -1724,10 +2205,14 @@ def fit_temporal_search(
                 duplicate_of=seen_designs[model_signature],
                 design_signature=signature,
             )
-            continue
+            return False
         seen_canonical.add(canonical)
         seen_designs[model_signature] = canonical
-        unique_specs.append(spec)
+        return True
+
+    for spec in sorted(candidate_specs, key=lambda item: item.complexity_key()):
+        if admit(spec):
+            unique_specs.append(spec)
     if not unique_specs:
         raise ValueError(
             "No valid, non-duplicate temporal specifications remain."
@@ -1736,7 +2221,9 @@ def fit_temporal_search(
     candidate_summaries: list[dict[str, Any]] = []
     selected_predictions: dict[str, pd.Series] = {}
     candidate_frame_rows: list[dict[str, Any]] = []
-    for spec in unique_specs:
+
+    def evaluate(spec: TemporalSpec) -> dict[str, Any]:
+        """Fit one specification on every training fold and score it."""
         fold_records: list[dict[str, Any]] = []
         fold_predictions: list[pd.Series] = []
         all_ok = True
@@ -1810,10 +2297,67 @@ def fit_temporal_search(
                     "n_features",
                     "fit_status",
                     "held_out_deviance",
+                    "held_out_log_score",
                     "mean_bic",
                 )
             }
         )
+        return summary
+
+    def loss(summary: Mapping[str, Any]) -> float:
+        """Smaller is better; infinite when the candidate failed."""
+        if summary["fit_status"] != "ok":
+            return float("inf")
+        value = (
+            float(summary["held_out_deviance"])
+            if criterion == "deviance"
+            else -float(summary["held_out_log_score"])
+        )
+        return value if np.isfinite(value) else float("inf")
+
+    evaluated = [(loss(evaluate(spec)), spec) for spec in unique_specs]
+    if strategy == "stepwise":
+        grouped_by = group_col or fixture_col
+        allowed = {"none"}
+        if family in _COUNT_FAMILIES:
+            allowed.add("random_coefficients")
+            if grouped_by in working and working[grouped_by].nunique() >= 8:
+                allowed.add("grouped")
+            if segment_col in working and working[segment_col].nunique() >= 2:
+                allowed |= {"segment_effects", "segment_event"}
+        best_loss, current = min(evaluated, key=lambda item: item[0])
+
+        def best_change(varying: bool) -> Optional[tuple[float, TemporalSpec]]:
+            """Score the neighbours of the current model."""
+            step = []
+            for proposal in temporal_neighbours(current):
+                changes = proposal.heterogeneity != current.heterogeneity
+                if (
+                    changes != varying
+                    or proposal.heterogeneity not in allowed
+                    or proposal.canonical_hash() in seen_canonical
+                ):
+                    continue
+                try:
+                    fresh = admit(proposal)
+                except ValueError:
+                    continue  # needs a column that this panel lacks
+                if fresh:
+                    step.append((loss(evaluate(proposal)), proposal))
+            return min(step, key=lambda item: item[0]) if step else None
+
+        # The varying coefficients cost several times more to fit, so they
+        # are compared once, for the time patterns that were found.
+        for varying in (False, True):
+            while True:
+                change = best_change(varying)
+                if change is None or not (
+                    change[0] < best_loss - float(min_improvement)
+                ):
+                    break
+                best_loss, current = change
+                if varying:
+                    break
 
     ok_summaries = [
         item for item in candidate_summaries if item["fit_status"] == "ok"
@@ -1826,27 +2370,25 @@ def fit_temporal_search(
     finite_deviance = [
         item
         for item in ok_summaries
-        if np.isfinite(float(item["held_out_deviance"]))
+        if np.isfinite(loss(item))
     ]
     if not finite_deviance:
         raise RuntimeError(
-            "No temporal candidate produced a finite held-out deviance."
+            f"No temporal candidate produced a finite held-out {criterion}."
         )
-    best_deviance = min(
-        float(item["held_out_deviance"]) for item in finite_deviance
-    )
+    best_deviance = min(loss(item) for item in finite_deviance)
     tolerance = float(min_improvement)
     eligible = [
         item
         for item in finite_deviance
-        if float(item["held_out_deviance"])
-        <= best_deviance + tolerance + 1e-12
+        if loss(item) <= best_deviance + tolerance + 1e-12
     ]
     best = min(
         eligible,
         key=lambda item: (
             int(item["n_features"]),
-            float(item["held_out_deviance"]),
+            item["heterogeneity"] != "none",
+            loss(item),
             item["spec_hash"],
         ),
     )

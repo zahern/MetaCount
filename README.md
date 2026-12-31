@@ -450,13 +450,44 @@ estimators for specialised data structures:
 | `BivariateCopulaNB` | Two correlated counts, such as crashes and near-misses, with Frank, Gaussian, Kimeldorf-Sampson, Joe, or Gumbel dependence; supports two-stage, IFM, and joint MLE fits | `from metacountregressor import BivariateCopulaNB` |
 | `MultivariateCountRegressor` | Several correlated activity counts per person with NB or Poisson marginals and a Gaussian or vine copula | `from metacountregressor import MultivariateCountRegressor` |
 | `PavementCLROptimizer` | Clusterwise log-log pavement deterioration with OLS, AR(1), AR(2), random-walk, or near-unit-root errors | `from metacountregressor import PavementCLROptimizer` |
+| `PavementJointSearch` | Joint search over cluster membership, variables, functional form (`PavementPanel(..., forms=FORMS)`, with `FORMS` from `metacountregressor.pavement_joint`) and error structure, one model per cluster, with standard errors, p-values and an optional rule that every kept term is significant | `from metacountregressor import PavementJointSearch, PavementPanel` |
+| `compare_clusters`, `forecast_future` | Forecasts of a `PavementJointSearch` several inspections ahead, with ranges, and the number of clusters chosen by them against a "no change" benchmark | `from metacountregressor import compare_clusters, forecast_future` |
 | `TemporalRandomParameterRegressor` | Random-parameter models with AR(1), AR(2), random-walk, or random-walk-with-drift dependence | `from metacountregressor import TemporalRandomParameterRegressor` |
 | `RPStructuralSpec` | Random-parameter structural equations for means and variances | `from metacountregressor import RPStructuralSpec` |
 | `BayesianModel` | Rebuild a selected count, CMF, linear, Tobit, or duration structure in PyMC | `from metacountregressor import BayesianModel` |
+| `DeviceProfileSearch` | How a roadside device changes speed along the road around it: segment, device, time and individual variables, reach upstream and downstream, and variation between segments, vehicles and trips | `from metacountregressor import DeviceProfileSearch, ProfileRoles` |
 
 These estimators are documented in their module docstrings and in the worked
 examples. The core search remains the recommended path when you want the
 package to discover the specification.
+
+### Pavement forecasts and the number of clusters
+
+`PavementJointSearch` gives every cluster its own variables, error structure
+(`ols`, `ar1`, `ar2`, `random_walk`, `nur`) and functional form, and compares
+them by BIC. A better BIC does not mean better forecasts, so choose the number
+of clusters on inspections that the search has not seen:
+
+```python
+from metacountregressor import compare_clusters, forecast_future
+
+choice = compare_clusters(
+    df,
+    dict(psi_col="psi", segment_col="sample_id", time_col="age",
+         continuous=["age", "aadt"], categorical=["f_class"]),
+    clusters=(1, 2, 3, 4), hold_back=2, seeds=(0, 1, 2))
+choice.table            # BIC, held-out errors and skill, next to "no change"
+choice.by_step          # the same by inspections ahead
+choice.by_cluster       # ... and by cluster with its error structure
+choice.beats_no_change  # False: do not use the model to forecast
+
+ahead = forecast_future(choice.result, steps=5, gap=1, growth={"aadt": 0.02})
+```
+
+Each cluster feeds its forecast back through its own error structure, with the
+same rule as its one-step prediction. The ranges cover the noise of the fitted
+model, not the uncertainty of its coefficients, of the clusters or of future
+traffic; `inside_range` in the table shows how often they held.
 
 ### Bivariate copula numerical checks
 
@@ -488,6 +519,40 @@ extreme-tail auditing) is in
 `metacountregressor/examples/joint_hb_crash_example.py`.
 
 ---
+
+### Speed profiles around roadside devices
+
+`DeviceProfileSearch` models a continuous response, such as speed, at signed
+distances from a device (a raised platform, a sign, a camera). Every variable has
+a role, so the parts of the prediction stay apart:
+
+```python
+from metacountregressor import DeviceProfileSearch, ProfileRoles, validate_profiles
+
+roles = ProfileRoles(
+    response="speed", distance="distance_m", treated="has_device", segment_id="site",
+    segment=["lane_width"], device=["height_mm", "ramp"], time=["wet"],
+    cycles={"hour": 24}, individual=["heavy"], individual_id="vehicle", trip_id="trip")
+result = DeviceProfileSearch(points, roles, group="corridor").run()
+
+result.coefficients()     # by role, with standard errors clustered on the corridor
+result.variances()        # between segments, vehicles, trips and points
+result.decompose(points)  # what each role adds to every prediction
+result.device_effect(at={"height_mm": 100})   # effect along the road, with a band
+result.best_by_kernel     # includes "none": no device effect
+
+validate_profiles(points, roles, groups=["corridor", "pair"], folds=5)
+```
+
+- The search chooses the variables, their interactions with the device, the shape
+  along the road without a device, and how the effect fades: exponential,
+  triangular, plateau, constant, or no effect. An interaction needs its main effects.
+- `validate_profiles` repeats the whole search without each fold. No corridor, pair
+  or vehicle is in both training and test data.
+- The variation between vehicles needs vehicles that made several trips.
+- The device effect compares segments with and without a device. It is causal only
+  if these are comparable. Judge it by the held-out errors: BIC counts every point,
+  and the points of a trip are alike.
 
 ## Worked examples and tutorials
 
@@ -1127,6 +1192,38 @@ design = compiler.transform(new_rows)                      # reuse, never refit
 Full API and worked examples (game-day events with an issue-time forecast, and
 segment crash counts with exposure):
 [docs/spatial_temporal.md](https://github.com/zahern/MetaCount/blob/main/docs/spatial_temporal.md).
+
+### Ordinary days and events (game-day telematics)
+
+`fit_temporal_search` separates two time components of a count or a share: the
+ordinary day (clock and weekday) and what an event adds around its start.
+
+```python
+from metacountregressor import TemporalDesignConfig, fit_temporal_search
+
+# One row per segment and time bin. relative_hour is the time since kick-off;
+# leave it empty on days without a game.
+config = TemporalDesignConfig(day_col="date")
+search = fit_temporal_search(
+    df, "speeding", exposure_col="vehicles", base_terms=["lanes"], family="nb",
+    strategy="stepwise", design_config=config, n_splits=3)
+
+search.selected_spec                                 # clock, weekday, game pattern, ...
+model = search.fitted_model
+model.predict(df)                                    # without a game: the ordinary day only
+model.predict_components(df)                         # ordinary_day, game_extra, game_multiplier
+model.average_ordinary_day(df, day_col="date")       # average daily events without a game
+```
+
+- The data must include days without a game, or hours outside
+  `event_window=(-3, 5)`, to separate the two components. A model fitted on game
+  days only refuses to predict a day without a game.
+- `strategy="stepwise"` changes one decision at a time and scores it on whole
+  held-out fixtures and whole held-out days without a game.
+- `TemporalSpec(heterogeneity="segment_event")` lets the game effect differ
+  between segments while the ordinary day stays common.
+- `family="binomial"` or `"beta_binomial"` models the share, with the number of
+  observed vehicles in `exposure_col`. These have fixed coefficients only.
 
 ### Duration search
 
