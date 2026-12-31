@@ -451,6 +451,7 @@ estimators for specialised data structures:
 | `MultivariateCountRegressor` | Several correlated activity counts per person with NB or Poisson marginals and a Gaussian or vine copula | `from metacountregressor import MultivariateCountRegressor` |
 | `PavementCLROptimizer` | Clusterwise log-log pavement deterioration with OLS, AR(1), AR(2), random-walk, or near-unit-root errors | `from metacountregressor import PavementCLROptimizer` |
 | `PavementJointSearch` | Joint search over cluster membership, variables and error structure, one model per cluster, with standard errors, p-values and an optional rule that every kept term is significant | `from metacountregressor import PavementJointSearch, PavementPanel` |
+| `DeviceProfileSearch` | How a roadside device changes speed along the road around it: segment, device, time and individual variables, reach upstream and downstream, and variation between segments, vehicles and trips | `from metacountregressor import DeviceProfileSearch, ProfileRoles` |
 | `TemporalRandomParameterRegressor` | Random-parameter models with AR(1), AR(2), random-walk, or random-walk-with-drift dependence | `from metacountregressor import TemporalRandomParameterRegressor` |
 | `RPStructuralSpec` | Random-parameter structural equations for means and variances | `from metacountregressor import RPStructuralSpec` |
 | `BayesianModel` | Rebuild a selected count, CMF, linear, Tobit, or duration structure in PyMC | `from metacountregressor import BayesianModel` |
@@ -458,6 +459,40 @@ estimators for specialised data structures:
 These estimators are documented in their module docstrings and in the worked
 examples. The core search remains the recommended path when you want the
 package to discover the specification.
+
+### Speed profiles around roadside devices
+
+`DeviceProfileSearch` models a continuous response, such as speed, at signed
+distances from a device (a raised platform, a sign, a camera). Every variable has
+a role, so the parts of the prediction stay apart:
+
+```python
+from metacountregressor import DeviceProfileSearch, ProfileRoles, validate_profiles
+
+roles = ProfileRoles(
+    response="speed", distance="distance_m", treated="has_device", segment_id="site",
+    segment=["lane_width"], device=["height_mm", "ramp"], time=["wet"],
+    cycles={"hour": 24}, individual=["heavy"], individual_id="vehicle", trip_id="trip")
+result = DeviceProfileSearch(points, roles, group="corridor").run()
+
+result.coefficients()     # by role, with standard errors clustered on the corridor
+result.variances()        # between segments, vehicles, trips and points
+result.decompose(points)  # what each role adds to every prediction
+result.device_effect(at={"height_mm": 100})   # effect along the road, with a band
+result.best_by_kernel     # includes "none": no device effect
+
+validate_profiles(points, roles, groups=["corridor", "pair"], folds=5)
+```
+
+- The search chooses the variables, their interactions with the device, the shape
+  along the road without a device, and how the effect fades: exponential,
+  triangular, plateau, constant, or no effect. An interaction needs its main effects.
+- `validate_profiles` repeats the whole search without each fold. No corridor, pair
+  or vehicle is in both training and test data.
+- The variation between vehicles needs vehicles that made several trips.
+- The device effect compares segments with and without a device. It is causal only
+  if these are comparable. Judge it by the held-out errors: BIC counts every point,
+  and the points of a trip are alike.
 
 ### Bivariate copula numerical checks
 
