@@ -1066,8 +1066,10 @@ def _build_mstep_runners(C, class_data, class_base_specs, Z_mats_jnp,
     ]
     theta_runners = [_make_jitted_runner(obj) for obj in theta_objectives]
 
+    # The gamma objectives receive the membership coefficients on their own
+    # (``gamma_all``), not the full parameter vector, so slices start at 0.
     gamma_slices = []
-    g_off = total_theta
+    g_off = 0
     for _c in range(C - 1):
         Kc = per_class_K_mem[_c]
         gamma_slices.append((g_off, g_off + Kc + 1))
