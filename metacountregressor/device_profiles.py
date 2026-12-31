@@ -593,7 +593,7 @@ class DeviceProfileSearch:
             return np.array([(loss(t + h) - loss(t - h)) / 2e-4 for h in 1e-4 * np.eye(len(t))])
         best = None
         for t0 in [[math.log(max(start[k_], 1e-4)) for k_ in levels]] if start else [[math.log(.3)] * len(levels), [math.log(3.)] * len(levels)]:
-            fit = minimize(loss, t0, jac=slope, method="L-BFGS-B", bounds=[(math.log(1e-7), math.log(1e4))] * len(levels), options=dict(ftol=1e-15, gtol=1e-9))
+            fit = minimize(loss, t0, jac=slope, method="L-BFGS-B", bounds=[(math.log(1e-7), math.log(1e4))] * len(levels), options=dict(ftol=1e-14, gtol=1e-6))
             best = fit if best is None or fit.fun < best.fun else best
         ratio = dict(zip(levels, np.exp(best.x)))
         for k_ in levels:                                   # the likelihood is flat near 0: a variance that adds nothing is 0
